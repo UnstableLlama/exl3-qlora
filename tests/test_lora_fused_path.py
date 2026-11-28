@@ -548,7 +548,7 @@ def test_sliding_attention_padded_mgemm_lora(bsz, q_len, fuse_qg, fuse_kv):
         # with a runtime LoRA loaded the dispatch must not reach it
         multi_qkv=multi,
         _lora_qkvg=True, _lora_qg=True, _lora_kv=True,
-        num_q_heads=1, num_kv_heads=1, head_dim=width, v_norm=None,
+        num_q_heads=1, num_kv_heads=1, head_dim=width, v_norm=None, k_conv=None,
         prealloc_qgh_1=torch.empty(2, 1, padded, dtype=torch.float16),
         prealloc_kvh_1=torch.empty(2, 1, padded, dtype=torch.float16),
         prealloc_qg_1=torch.empty(2, 1, width, dtype=torch.float16),
