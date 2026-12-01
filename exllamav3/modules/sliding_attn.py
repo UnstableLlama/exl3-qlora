@@ -9,7 +9,7 @@ from . import Module, Linear, RMSNorm, LayerNorm
 from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
@@ -423,6 +423,7 @@ class SlidingAttention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -681,6 +682,7 @@ class SlidingAttention(Module):
         # slices (SlicedMultiLinear, see attn.py). Takes precedence over the pairwise bundles at
         # decode. A gate projection must ride along (full, quantized, same K) or there is no bundle
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         gate_ok = self.g_proj is None or (
             self.full_gate and self.g_proj.quant_type == "exl3" and self.g_proj.inner.bias is None
         )
@@ -705,6 +707,14 @@ class SlidingAttention(Module):
                 self.multi_qkv.K, self.multi_qkv.width, self.multi_qkv.mul1, device,
             ):
                 self.multi_qkv = None
+            # The graph path's bundle takes the relative-state projection along, as one more, narrower slice
+            self.multi_qkv_bc = self.multi_qkv
+            rel = getattr(self.rel_bias, "proj", None)
+            if self.multi_qkv is not None and rel is not None and rel.quant_type == "exl3":
+                try:
+                    self.multi_qkv_bc = SlicedMultiLinear(self.device, linears, extra = [rel])
+                except (ValueError, AssertionError):
+                    pass
         if self.multi_qkv is not None:
             mq = self.multi_qkv
             n_q, n_kv = self.num_q_heads * self.head_dim, self.num_kv_heads * self.head_dim
@@ -762,6 +772,7 @@ class SlidingAttention(Module):
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
         self.multi_qkv = None
+        self.multi_qkv_bc = None
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -942,7 +953,10 @@ class SlidingAttention(Module):
         if self.rel_bias is None and self.sink_proj is None:
             return None, self.sinks
         xq = x[0] if isinstance(x, tuple) else x
-        rel = self.rel_bias.forward(xq, params) if self.rel_bias is not None else None
+        if self.rel_bias is not None:
+            rel = self.rel_bias.forward_factored(xq, params) if xq.is_cuda else self.rel_bias.forward(xq, params)
+        else:
+            rel = None
         sinks = self.sinks
         if self.sink_proj is not None:
             sinks = self.sink_proj.forward(xq, params)[..., : self.num_q_heads].float()
@@ -1142,7 +1156,7 @@ class SlidingAttention(Module):
         else:
             rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
         # One graph instance per state layer and input form
-        key = id(rsl) if xk is None else (id(rsl), "split")
+        key = id(rsl) if xk is None else (id(rsl), split_form(x, xk, xv))
         bca = self.bc_attn.get(key)
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_swa(self, rsl, split_inputs = xk is not None) or False)
@@ -1207,11 +1221,13 @@ class SlidingAttention(Module):
             v_new = v,
         )
 
+        # (the gate kernels of the cached path: the gate in half precision ops rounds twice, and the two paths
+        # then differ by more than a rounding, which the output projection amplifies)
         if self.headwise_gate:
-            if self.gate_softplus: o *= torch.nn.functional.softplus(g.float()).to(o.dtype).unsqueeze(-1)
-            else: o *= g.sigmoid().unsqueeze(-1)
+            if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
+            else: ext.mul_sigmoid_broadcast_(o, g)
         o = o.view((bsz, seqlen, self.num_q_heads * self.head_dim))
-        if self.full_gate: o *= g.sigmoid()
+        if self.full_gate: ext.mul_sigmoid_(o, g)
         o = self.project_o(o, bsz, seqlen, params)
         return o
 

@@ -106,8 +106,11 @@ struct BC_Attention
     bool qkv_mcg;
     bool qkv_mul1;
     at::Tensor qkv_size_n, qkv_n_stride, qkv_had_src;   // device int32, per slice
+    at::Tensor qkv_had_src_in;   // separate inputs: qkv_had_src, then the input (0 q, 1 k, 2 v) of each source
     at::Tensor qkv_carrier;   // (slices, MAX_R, width) zero-stride dtype/width carrier for the mgemm C argument
     int qkv_num_src = 0;
+    int qkv_n_div = 0;           // slices of unequal width: a width dividing all of them
+    bool qkv_has_rel = false;    // the relative-state projection rides in the bundle (target 4)
 
     // Head norms, fused into the RoPE kernel
     c10::optional<at::Tensor> q_norm;
@@ -183,7 +186,7 @@ struct BC_Attention
     bool per_query = false;
     std::shared_ptr<BC_LinearEXL3> rel_proj;
     c10::optional<at::Tensor> rel_scale;        // (q heads, d_rel) fp32
-    at::Tensor rel_bank;                        // (d_rel, extent) fp32
+    at::Tensor rel_bank;                        // (d_rel, extent) fp16, reversed along extent for forward loads
     float rel_threshold = 0.0f;
     float rel_log_alpha = 0.0f;
     float rel_log_floor = 0.0f;
@@ -194,6 +197,7 @@ struct BC_Attention
     {
         bool configured = false;
         int runs = 0;
+        int in_form = -1;     // inputs of the runs so far: 0 one, 1 separate, 2 separate and stacked
         int block_n = 0;
         int splits_cap = 0;   // grid height of the split kernel; the live split count is a
                               // runtime argument patched per call, extra splits idle
