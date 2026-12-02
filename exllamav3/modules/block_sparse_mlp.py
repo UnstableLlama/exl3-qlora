@@ -919,7 +919,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if self.batch_recon is None:
             ok = (
                 BATCH_RECON and self.bc is not None and self.support_quant_paths and
-                self.activation_fn != "swiglu_softcap" and      # (no batched activation call for it yet)
                 self.interm_dtype in (torch.half, None, torch.float) and self.multi_up is not None and
                 self.multi_up.in_features == y.shape[1] and
                 self.multi_down.out_features == y.shape[1] and
@@ -938,7 +937,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 (md.in_features, md.out_features, md.K),
                 mg.q_cb() if mg is not None else None, mu.q_cb(), md.q_cb(),
                 self.activation_fn, self.act_limit, self.device, scales,
-                interm_fp32 = self.interm_dtype != torch.half)
+                interm_fp32 = self.interm_dtype != torch.half, act_limit2 = self.act_limit2)
             self.batch_recon.set_static_pointers(
                 mg.ptrs_trellis if mg is not None else None, mu.ptrs_trellis, md.ptrs_trellis)
         return self.batch_recon
@@ -1015,6 +1014,17 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             total = sum(self.prefill_worst_case_parts(rows, A))
         return total
 
+    @staticmethod
+    def _fused_order(counts, lo: int, hi: int, device) -> torch.Tensor:
+        """Processing order for a fused launch over the experts with lo <= rows <= hi: largest first. The
+        widest row tile holds 64 rows and an expert costs about as much per tile as a full one, so this
+        launch's experts differ severalfold in cost, and groups drawing them in index order finish far apart"""
+        import numpy as np
+        c = np.asarray(counts)
+        sel = np.nonzero((c >= lo) & (c <= hi))[0]
+        order = sel[np.argsort(-c[sel], kind = "stable")].astype(np.int32)
+        return host_to_device(torch.from_numpy(order), device)
+
     def _run_batch_recon(self, recon, y, fhs_ext, token_sorted, weight_sorted, expert_count_list, groups,
                          scratch = None, tables = None):
         """Run the planned groups through the batched reconstruct tier. With a slot scratch each
@@ -1022,28 +1032,39 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         each group accumulates into fhs_ext (rows + 1, the last row a padding sink). Returns the
         set of experts handled."""
         rows = y.shape[0]
-        y_ext = torch.cat([y, torch.zeros((1, y.shape[1]), dtype = y.dtype, device = y.device)])
-        tok_ext = torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype, device = y.device)])
-        w_ext = torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half, device = y.device)])
+        if scratch is not None:
+            # Slot mode: exl3_moe_rows handles padded zeros directly and exl3_moe_gather applies weights,
+            # so no sentinel-extended copies of y / token_sorted / weight_sorted are needed
+            y_ext = y if y.is_contiguous() else y.contiguous()
+            tok_ext = token_sorted
+            w_ext = weight_sorted
+        else:
+            y_ext = torch.cat([y, torch.zeros((1, y.shape[1]), dtype = y.dtype, device = y.device)])
+            tok_ext = torch.cat([token_sorted, torch.full((1,), rows, dtype = token_sorted.dtype, device = y.device)])
+            w_ext = torch.cat([weight_sorted.half(), torch.zeros((1,), dtype = torch.half, device = y.device)])
         starts = [0]
         for c in expert_count_list:
             starts.append(starts[-1] + c)
+        layer_meta = recon.pack_groups_meta(groups, starts, expert_count_list)
         handled = set()
         slot = None
         if scratch is not None:
-            # groups were laid out after the fused slots, in plan order, len(grp) * cmax each
+            # groups were laid out after the fused slots, in plan order, each as recon.layout gives it
             slot = sum(c for c in expert_count_list[:self.num_local_experts or self.num_experts]
                        if 0 < c <= self.fused_rows) if self.fused_mode_buffers is not None else 0
+        off = 0
         for grp in groups:
+            B = len(grp)
             out_slab = None
             if scratch is not None:
-                cmax = max(expert_count_list[e] for e in grp)
-                out_slab = scratch[slot : slot + len(grp) * cmax]
-                slot += len(grp) * cmax
+                rows_g = recon.layout([expert_count_list[e] for e in grp])[1]
+                out_slab = scratch[slot : slot + rows_g]
+                slot += rows_g
             recon.run_group(
                 y_ext, fhs_ext, tok_ext, w_ext,
                 grp, [starts[e] for e in grp], [expert_count_list[e] for e in grp],
-                out_slab = out_slab)
+                out_slab = out_slab, meta_d = layer_meta[:, off : off + B])
+            off += B
             handled.update(grp)
         return handled
 
@@ -1093,7 +1114,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         router's weights have arrived; the CPU offload state, which can change later, is checked per call"""
         ok = (
             self.bc is not None and self.is_quantized and not self.config.infer_params.no_reconstruct and
-            self.routing_gate is not None and self.router_type == "dots" and
+            self.routing_gate is not None and self.router_type in ("dots", "std", "std_bias") and
             self.router_pre_norm is None and self.routed_pre_norm is None and self.routed_post_norm is None and
             self.latent_in is None and self.latent_out is None and
             not self.alt_residual_channel and self.routing_device is None and not self.tp_reduce and
@@ -1103,10 +1124,17 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if ok:
             cfg = self.routing_cfg
             _gate_t(cfg)
-            self.bc.set_router(
-                cfg.gate_tensor, _esb_h(cfg), cfg.routed_scaling_factor, cfg.gate_tensor_t,
-                ROUTING_ACT_SIGMOID, cfg.gate_i8, cfg.gate_sb,
-            )
+            if self.router_type == "dots":
+                self.bc.set_router(
+                    cfg.gate_tensor, _esb_h(cfg), cfg.routed_scaling_factor, cfg.gate_tensor_t,
+                    ROUTING_ACT_SIGMOID, cfg.gate_i8, cfg.gate_sb, 0, None,
+                )
+            else:
+                self.bc.set_router(
+                    cfg.gate_tensor,
+                    cfg.router_bias if self.router_type == "std_bias" else None,
+                    1.0, cfg.gate_tensor_t, 0, cfg.gate_i8, cfg.gate_sb, 1, cfg.per_expert_scale,
+                )
         return ok
 
 
@@ -1394,8 +1422,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         lim = max(min_rows, TEMP_ROWS_GRAPH)
                         heavy = np.nonzero((cf > lim) & (cf <= recon.max_rows))[0].tolist()
                         if heavy:
-                            from .moe_batch_recon import plan_groups
-                            groups = plan_groups(heavy, lambda e: expert_count_list[e], recon.cap)
+                            groups = recon.plan(heavy, lambda e: expert_count_list[e])
                 # Deterministic accumulation (FUSED_DET): every assignment of the fused and
                 # batched tiers gets a slot in one fp32 scratch (fused experts: count rows each,
                 # weighted by the kernel; batched experts: their group's padded row count each,
@@ -1429,13 +1456,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             kind[:num_ex] = fmask.astype(np.int64)
                             n_slots = fused_total
                         for grp in groups:
-                            cmax = max(expert_count_list[e] for e in grp)
+                            offs, rows_g = recon.layout([expert_count_list[e] for e in grp])
                             for b, e in enumerate(grp):
-                                base[e] = n_slots + b * cmax; kind[e] = 2
-                            n_slots += len(grp) * cmax
+                                base[e] = n_slots + offs[b]; kind[e] = 2
+                            n_slots += rows_g
                         tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
                     scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
-                def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16):
+                def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16, order = None):
                     # Gateless: the up module stands in for the gate pointer tables (the kernel
                     # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE)
                     multi_gate = self.multi_gate if self.gated else self.multi_up
@@ -1472,7 +1499,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         self.act_limit2,
                         num_active,
                         scratch, tables[0] if tables is not None else None,
-                        count_lo, count_hi, m_tile
+                        count_lo, count_hi, m_tile, order
                     )
                 # num_active -1 = unknown (all fused), kernel launches at max concurrency
                 if fused_ok:
@@ -1486,7 +1513,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             # One launch per row tile over its expert range, largest first
                             t0 = int(cfm.shape[0]) - t1 - t2
                             if t2:
-                                run_fused(t2, MTILE_T2 + 1, self.fused_rows, 64)
+                                run_fused(t2, MTILE_T2 + 1, self.fused_rows, 64,
+                                          self._fused_order(cf, MTILE_T2 + 1, self.fused_rows, y.device))
                             if t1:
                                 run_fused(t1, MTILE_T1 + 1, MTILE_T2, 32)
                             if t0:
@@ -1523,8 +1551,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             lim = max(min_rows, TEMP_ROWS_GRAPH)
                             heavy = [e for e in range(num_ex) if lim < expert_count_list[e] <= recon.max_rows]
                             if heavy:
-                                from .moe_batch_recon import plan_groups
-                                groups = plan_groups(heavy, lambda e: expert_count_list[e], recon.cap)
+                                groups = recon.plan(heavy, lambda e: expert_count_list[e])
 
                     # Deterministic accumulation (FUSED_DET): every assignment of the fused and
                     # batched tiers gets a slot in one fp32 scratch (fused experts: count rows each,
@@ -1560,14 +1587,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                     if 0 < c <= self.fused_rows:
                                         base[e] = n_slots; kind[e] = 1; n_slots += c
                             for grp in groups:
-                                cmax = max(expert_count_list[e] for e in grp)
+                                offs, rows_g = recon.layout([expert_count_list[e] for e in grp])
                                 for b, e in enumerate(grp):
-                                    base[e] = n_slots + b * cmax; kind[e] = 2
-                                n_slots += len(grp) * cmax
+                                    base[e] = n_slots + offs[b]; kind[e] = 2
+                                n_slots += rows_g
                             tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
                         scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
 
-                    def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16):
+                    def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16, order = None):
                         # Gateless: the up module stands in for the gate pointer tables (the kernel
                         # skips the gate GEMM when activation_fn_idx is MOE_ACT_RELU2_NOGATE)
                         multi_gate = self.multi_gate if self.gated else self.multi_up
@@ -1604,7 +1631,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             self.act_limit2,
                             num_active,
                             scratch, tables[0] if tables is not None else None,
-                            count_lo, count_hi, m_tile
+                            count_lo, count_hi, m_tile, order
                         )
 
                     # num_active -1 = unknown (all fused), kernel launches at max concurrency
@@ -1619,7 +1646,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 # One launch per row tile over its expert range, largest first
                                 t0 = len(counts) - t1 - t2
                                 if t2:
-                                    run_fused(t2, MTILE_T2 + 1, self.fused_rows, 64)
+                                    run_fused(t2, MTILE_T2 + 1, self.fused_rows, 64,
+                                              self._fused_order(expert_count_list[:num_ex], MTILE_T2 + 1,
+                                                                self.fused_rows, y.device))
                                 if t1:
                                     run_fused(t1, MTILE_T1 + 1, MTILE_T2, 32)
                                 if t0:

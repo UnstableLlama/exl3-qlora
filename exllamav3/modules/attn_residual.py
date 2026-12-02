@@ -6,6 +6,7 @@ from ..util.tensor import to2, get_for_device, g_tensor_cache
 from ..ext import exllamav3_ext as ext
 from . import Module, RMSNorm
 from .short_conv import CausalConv
+from .attn_residual_triton import gate_many, gate_many_ok, gate_weights_exact
 
 # Block attention residuals (Inkling2 family; reference: transformers models/inkling2,
 # Inkling2BlockAttentionResidual, and models/inkling2_loop for the loop messages).
@@ -36,13 +37,12 @@ SLOT_STATE = 0
 SLOT_BLOCKS = 1
 NUM_PREV = 2
 
-# The gate kernels do their low-rank products per row: decode and speculative steps, batched. Prefill chunks
-# go through torch's matmuls
-MAX_GATE_KERNEL_ROWS = 256
-
 # Decode-sized steps run each half of a site as one call (ext.BC_AttnResidual)
 BC_MAX_BSZ = 8
 BC_MAX_QLEN = 16
+
+# Rows from which the message gates run as tiled kernels (gate_many)
+GATE_MANY_ROWS = 257
 
 
 def stack_slots(max_blocks: int) -> int:
@@ -214,6 +214,8 @@ class AttnResidual(Module):
         self.use_kernels = False
         self.norm_w = None              # (1 or roles, hidden) fp32
         self.gate_w = None              # down (gates, rank, 2 * hidden), forget, gain (gates, rank, hidden) fp32
+        self.gate_w_fp16 = None         # exact fp16 copy of gate_w for gate_many (halves weight bandwidth)
+        self.gate_many = False          # prefill-sized gates through gate_many (weights exact in half precision)
         self.bc = None
         self.bc_scratch = {}
 
@@ -244,6 +246,8 @@ class AttnResidual(Module):
             self.gate_w = tuple(torch.stack([getattr(g, n) for g in self.gates]).contiguous() for n in ("down", "forget_t", "gain_t"))
             for i, g in enumerate(self.gates):
                 g.down, g.forget_t, g.gain_t = (w[i] for w in self.gate_w)
+            self.gate_many = gate_weights_exact(*self.gate_w)
+            self.gate_w_fp16 = tuple(w.half().contiguous() for w in self.gate_w) if self.gate_many else None
 
     @override
     def unload(self):
@@ -253,6 +257,8 @@ class AttnResidual(Module):
         self.use_kernels = False
         self.norm_w = None
         self.gate_w = None
+        self.gate_w_fp16 = None
+        self.gate_many = False
         self.bc = None
         self.bc_scratch = {}
         self.stored = {}
@@ -375,20 +381,18 @@ class AttnResidual(Module):
                 rms0 = rms_a, rms1 = rms_m, rms_eps = gate_eps,
             )
             assert a.shape[0] in (1, m.shape[0])
-            if rows <= MAX_GATE_KERNEL_ROWS:
-                y = torch.empty((m.shape[0], bsz, seq_len, self.hidden_size), dtype = torch.half, device = x.device)
+            y = torch.empty((m.shape[0], bsz, seq_len, self.hidden_size), dtype = torch.half, device = x.device)
+            if (
+                self.gate_many and rows >= GATE_MANY_ROWS and self.norm_w is not None and
+                gate_many_ok(m.shape[0], rows, self.hidden_size, self.gate_w[0].shape[1])
+            ):
+                gate_many(a, m, *(self.gate_w_fp16 or self.gate_w), self.norm_w, y, rms_a, rms_m, self.norms[0].rms_norm_eps)
+            else:
+                # (decode rows: the low-rank products per row in the kernels; more rows: as matrix products)
                 ext.attn_res_gate(
                     a, m, *self.gate_w, self.norm_w, y, gate_eps, self.norms[0].rms_norm_eps,
                     rms_a = rms_a, rms_m = rms_m,
                 )
-            else:
-                y = [
-                    self.norms[min(i, len(self.norms) - 1)].forward(
-                        g.forward(a[min(i, a.shape[0] - 1)], params, message = m[i]), params, out_dtype = torch.half
-                    ).view(bsz, seq_len, self.hidden_size)
-                    for i, g in enumerate(self.gates)
-                ]
-                return y[0] if len(y) == 1 else tuple(y)
         return y[0] if y.shape[0] == 1 else tuple(y.unbind(0))
 
     def mix_norm(self, x: torch.Tensor, params: dict, norm):
@@ -458,12 +462,17 @@ class AttnResidual(Module):
         x = post
         if self._bc_apply(x, y, params):
             return x
+        converting = "quant_preserve" in params or "capture" in params
+        # Convolution and stack update in one pass over the chunk
+        if self.conv is not None and not converting and \
+                self.conv.into_stack(y, params, x, SLOT_BLOCKS + self.num_blocks if self.push_block else -1):
+            return x
         if self.conv is not None:
             y = self.conv.forward(y, params, out_dtype = torch.float)
         else:
             y = y.float()
         # Conversion forwards the same stored state twice, so no in-place update there
-        if "quant_preserve" in params or "capture" in params:
+        if converting:
             x = x.clone()
         if self.push_block:
             x[:, :, SLOT_BLOCKS + self.num_blocks] = x[:, :, SLOT_STATE]
