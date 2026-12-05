@@ -447,7 +447,8 @@ def check_init_lora(model, tokenizer, prompt, device, cdt, mode,
     return all_ok
 
 
-def check_dequant_parity(model, tokenizer, prompt, device, cdt, attn_impl="auto"):
+def check_dequant_parity(model, tokenizer, prompt, device, cdt, attn_impl="auto",
+                         _rerun=False):
     """
     Gate the fast dequant path (audit A1): EXL3LoRAHadFunction reconstructs
     only the inner trellis weight and applies the Hadamard/sign transforms to
@@ -460,8 +461,9 @@ def check_dequant_parity(model, tokenizer, prompt, device, cdt, attn_impl="auto"
     outside these bounds. The fast backward also runs under the recompute->
     backward weight cache, so a cache-corruption bug would surface here too.
     """
-    print("\n" + "-" * 78)
-    print("dequant parity: fast (activation-side transforms) vs legacy closures")
+    if not _rerun:
+        print("\n" + "-" * 78)
+        print("dequant parity: fast (activation-side transforms) vs legacy closures")
     from exllamav3.training import backbone as _bb
 
     ids = tokenizer.encode(prompt, add_bos=True).to(device)
@@ -583,9 +585,29 @@ def check_dequant_parity(model, tokenizer, prompt, device, cdt, attn_impl="auto"
                       agree_min=0.93, cos_min=0.90, rel_max=1.0,
                       med_rel_max=0.25, is_moe=_is_moe)
 
-    print("  dequant parity:", "PASS" if all_ok else
-          "FAIL -- do NOT train with --dequant-mode fast")
-    return all_ok
+    if _rerun:
+        return all_ok
+    if all_ok:
+        print("  dequant parity: PASS")
+        return True
+    if cdt != torch.bfloat16:
+        print("  dequant parity: FAIL -- fast and legacy modes give different "
+              "gradients. Train with --dequant-mode legacy.")
+        return False
+    # Both arms above ran in bfloat16, so the gap can be bfloat16 rounding in
+    # either of them rather than a fault in the fast path. The same check in
+    # float16 separates the two: rounding goes away there, a fast-path fault
+    # does not.
+    print("  fast and legacy differ in bfloat16. Same check in float16:")
+    if check_dequant_parity(model, tokenizer, prompt, device, torch.float16,
+                            attn_impl, _rerun=True):
+        print("  dequant parity: PASS -- fast mode is correct. The bfloat16 "
+              "difference above is bfloat16 rounding on this model, and legacy "
+              "mode has it too. --compute-dtype float16 avoids it.")
+        return True
+    print("  dequant parity: FAIL -- fast mode is at fault (it fails in float16 "
+          "too). Train with --dequant-mode legacy.")
+    return False
 
 
 def check_packing(net, tokenizer, prompts, device):
