@@ -143,7 +143,7 @@ def test_bc_attn_graph_dispatch_guarded(fname):
     cls = _class_src(src, "Attention" if fname == "attn.py" else "SlidingAttention")
     refresh = _lora_refresh_src(cls)
     _forward_refresh_then(
-        cls, r"bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen and self\._lora_bc\b")
+        cls, r"_bc_slot_ok\(bsz, seqlen\) and self\._lora_bc\b")
     if fname == "attn.py":
         # BC_Attention has no stage for a fused kv projection
         assert re.search(

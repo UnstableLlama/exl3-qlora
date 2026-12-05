@@ -158,14 +158,20 @@ def _is_expand_streams(module) -> bool:
 def _is_expand_block_states(module) -> bool:
     """True for the ``ExpandBlockStates`` module that opens a block-attention-
     residual decoder (Inkling2): hidden state -> the fp32 block-state stack."""
-    from ..modules.attn_residual import ExpandBlockStates
+    try:
+        from ..modules.attn_residual import ExpandBlockStates
+    except ImportError:            # pragma: no cover - library without block-state support
+        return False
     return isinstance(module, ExpandBlockStates)
 
 
 def _is_attn_residual(module) -> bool:
     """True for an ``AttnResidual`` (Inkling2): a sublayer site of a block-
     attention-residual stack, or the final collapse module."""
-    from ..modules.attn_residual import AttnResidual
+    try:
+        from ..modules.attn_residual import AttnResidual
+    except ImportError:            # pragma: no cover - library without block-state support
+        return False
     return isinstance(module, AttnResidual)
 
 
