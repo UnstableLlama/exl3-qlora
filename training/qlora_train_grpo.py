@@ -92,6 +92,7 @@ from run_report import RunLogger  # noqa: E402
 from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer  # noqa: E402
 from exllamav3.generator.sampler import ComboSampler  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.realtime import RealtimeQLoRA  # noqa: E402
 from exllamav3.training.grpo import (  # noqa: E402
     GRPO_LOSS_TYPES, SCALE_REWARDS, IS_LEVELS,
     group_advantages, combine_rewards, grpo_loss,
@@ -219,6 +220,11 @@ def generate_and_score(net, batch, args, gen, reward_funcs, reward_weights,
     prompt_rows = [ex["prompt_ids"] for ex in batch for _ in range(G)]
     seed = rng.randrange(1 << 31)
     if gen is not None:
+        # The generator keys its cached pages (and recurrent checkpoints) by
+        # token ids only, so anything left from an earlier rollout was computed
+        # through an older adapter and would be served to a prompt that shares
+        # its prefix. Start every rollout from an empty cache.
+        RealtimeQLoRA.invalidate_generator_cache(gen)
         net.apply_to_native()
         try:
             comps = sample_completions_native(
