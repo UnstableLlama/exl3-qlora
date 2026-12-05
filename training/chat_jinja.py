@@ -135,9 +135,23 @@ def compile_chat_template(source):
     def raise_exception(message):
         raise jinja2.exceptions.TemplateError(message)
 
+    from jinja2.ext import Extension
+
+    class GenerationTag(Extension):
+        """HF's ``{% generation %}...{% endgeneration %}`` block (the
+        AssistantTracker extension: it marks the assistant-generated span for
+        ``return_assistant_tokens_mask``). Rendering is the body unchanged;
+        the supervised spans here come from prefix rendering instead."""
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            return jinja2.nodes.Scope(body, lineno=lineno)
+
     env = ImmutableSandboxedEnvironment(
         trim_blocks=True, lstrip_blocks=True,
-        extensions=["jinja2.ext.loopcontrols"])
+        extensions=["jinja2.ext.loopcontrols", GenerationTag])
     env.filters["tojson"] = (
         lambda x, ensure_ascii=False, indent=None, separators=None,
         sort_keys=False: json.dumps(x, ensure_ascii=ensure_ascii,
