@@ -122,6 +122,7 @@ from .hyperconnections import (
     mhc_mix, mhc_apply, mhc_head,
 )
 from .ple import ple_delta
+from . import inkling as ink
 
 
 def _row_slots(uids, table_uids):
@@ -980,6 +981,15 @@ class NativeLlamaQLoRA(nn.Module):
     # residual. Class defaults so headless test nets take the plain path.
     hc_mult = 0
     final_mixer_spec = None     # the final GatedResidual mixer's spec, or None
+    # Block attention residuals (Inkling2; training.inkling): the block-state
+    # stack width, the final collapse spec + its device, and the order the
+    # blocks execute in as (block index, pass instance) -- a looped model runs
+    # a range of layers several times. None / empty on every other arch.
+    res_max_blocks = 0
+    res_output_spec = None
+    res_output_device = None
+    layer_plan = None
+    has_inkling = False
     # NOTE: no class default for ``_ple`` (the PLE entries, an nn.ModuleDict set
     # in __init__): nn.Module keeps submodules in ``_modules`` and reaches them
     # only through ``__getattr__``, which a class attribute of the same name
@@ -1139,6 +1149,12 @@ class NativeLlamaQLoRA(nn.Module):
         # final GatedResidual mixer collapses them before the head. 0 = the
         # ordinary [b, t, d] residual on every other architecture.
         self.hc_mult = backbone.hc_mult(model)
+        res = backbone.res_layout(model)
+        if res is not None:
+            self.res_max_blocks = res["max_blocks"]
+            self.layer_plan = res["layer_plan"]
+            self.res_output_spec = ink.site_spec(res["output"], backbone.norm_spec)
+            self.res_output_device = res["output"].queries.device
 
         def make_wrap(targets, satisfied_targets):
             def wrap(linear, leaf, aliases=None, r_override=None, use_bias=True):
@@ -1343,6 +1359,29 @@ class NativeLlamaQLoRA(nn.Module):
                 entry.kv_a_norm_spec = backbone.norm_spec(kva_n)
                 entry.q_norm_spec = entry.k_norm_spec = entry.v_norm_spec = None
                 entry.g_proj = None
+            elif meta["kind"] == "inkling":
+                # Inkling2 attention inside a block-attention-residual stack
+                # (see _inkling_forward): q/k/v/o and the full-width output
+                # gate as on any softmax layer; the relative-state projection
+                # (its own target name) and the sink logit projection (frozen);
+                # clips, convs, bias bank and the two residual sites as frozen
+                # specs.
+                self.has_inkling = True
+                assert self.layer_plan is not None, \
+                    f"{getattr(blk, 'key', '?')}: Inkling2 block outside a block-state decoder"
+                q_proj, k_proj, v_proj, o_proj = backbone.attn_projections(blk)
+                entry.q_proj = wrap(q_proj, "q_proj")
+                entry.k_proj = wrap(k_proj, "k_proj")
+                entry.v_proj = wrap(v_proj, "v_proj")
+                entry.o_proj = wrap(o_proj, "o_proj")
+                entry.g_proj = wrap(backbone.attn_gate_linear(blk), "gate_proj",
+                                    ("attn_gate_proj",))
+                rel_l, sink_l = backbone.inkling_projections(blk)
+                entry.rel_proj = wrap(rel_l, "rel_proj", ("rel_proj",))
+                entry.sink_proj = wrap(sink_l, "sink_proj", ())
+                entry.q_norm_spec = entry.k_norm_spec = None
+                entry.v_norm_spec = backbone.norm_spec(backbone.attn_qkv_norms(blk)[2])
+                entry.ink = backbone.inkling_spec(blk)
             elif meta["kind"] == "shortconv":
                 # ShortConv layer (LFM2 / LFM2-MoE gated causal conv). Two
                 # native Linears (in_proj / out_proj), so LoRA / pissa /
@@ -2464,6 +2503,15 @@ class NativeLlamaQLoRA(nn.Module):
 
         act = F.silu if meta["activation"] == "silu" \
             else (lambda z: F.gelu(z, approximate="tanh"))
+        if meta["activation"] == "swiglu_softcap":
+            # Inkling2 routed experts: softcap(g) * sigmoid(g) * softcap(u).
+            lim_g, lim_u = meta["act_limit"], meta["act_limit2"]
+
+            def gated(g, u):
+                return ink.softcap_swiglu(g, u, lim_g, lim_u)
+        else:
+            def gated(g, u):
+                return self._gated_act(act, g, u, meta.get("act_limit", 0.0))
 
         # Group token assignments by expert: one sort, then per-expert
         # contiguous slices (the inference forward's batched layout). The
@@ -2489,9 +2537,8 @@ class NativeLlamaQLoRA(nn.Module):
             row_e = flat_idx[order]
             xs = ye.index_select(0, tok_sorted)                 # [nt*k, d]
             bg, bu, bd = banks
-            h = self._gated_act(act, bg.forward(xs, row_e, hit, counts),
-                                bu.forward(xs, row_e, hit, counts),
-                                meta.get("act_limit", 0.0))
+            h = gated(bg.forward(xs, row_e, hit, counts),
+                      bu.forward(xs, row_e, hit, counts))
             de = bd.forward(h, row_e, hit, counts).to(acc) * w_sorted.unsqueeze(1)
             slots = torch.empty_like(de).index_copy(0, order, de)
             out = slots.view(nt, top_k, d).sum(dim=1)
@@ -2505,8 +2552,7 @@ class NativeLlamaQLoRA(nn.Module):
                 toks = tok_sorted[start:end]
                 w = w_sorted[start:end].unsqueeze(1)            # [c, 1] >=fp32
                 xe = ye.index_select(0, toks)                   # [c, d]
-                h = self._gated_act(act, entry.expert_gates[e](xe), entry.expert_ups[e](xe),
-                                    meta.get("act_limit", 0.0))
+                h = gated(entry.expert_gates[e](xe), entry.expert_ups[e](xe))
                 de = entry.expert_downs[e](h)                   # [c, d] compute dtype
                 out.index_add_(0, toks, de.to(acc) * w)
                 start = end
@@ -2771,6 +2817,63 @@ class NativeLlamaQLoRA(nn.Module):
 
     # --- ShortConv (LFM2 gated causal conv) block forward ------------------
 
+    def _inkling_forward(self, meta, entry, hidden, position_ids, attention_mask=None, inst=0):
+        """One Inkling2 block over the fp32 block-state stack ``[b, t, slots,
+        d]`` (training.inkling; mirrors TransformerBlock.forward with
+        AttnResidual sites and Attention.decode_flash_attn_nc):
+
+        attention site in (mix of the block states per role, loop messages on
+        a later pass, role norms) -> q/k/v/gate projections from their own
+        inputs -> causal convs on k and v -> unweighted RMS on v -> clip on q
+        (learned scale, log position scale) and k -> scores + relative bias on
+        the nearest keys + per-query sink logit -> sigmoid output gate ->
+        o_proj -> attention site out (output conv, add / push block) -> MLP
+        site in -> routed experts -> MLP site out.
+
+        Scores, the stack and every site run in fp32; the Linears run in the
+        compute dtype, as the inference block hands them half inputs."""
+        spec = entry.ink
+        cd = self.compute_dtype
+        bsz, t = hidden.shape[:2]
+        nq, nkv, hd = meta["num_q_heads"], meta["num_kv_heads"], meta["head_dim"]
+        later = inst > 0
+
+        def norm_fn(x, nspec):
+            return self._norm(x, nspec)
+
+        hidden, ins = ink.site_in(hidden, spec["attn_site"], later, norm_fn)
+        ins = [x.to(cd) for x in ins]
+        xq, xk, xv = ins[0], ins[min(1, len(ins) - 1)], ins[min(2, len(ins) - 1)]
+
+        q = entry.q_proj(xq).view(bsz, t, nq, hd)
+        gate = entry.g_proj(xq)                                     # [b, t, nq*hd]
+        k = ink.causal_conv(entry.k_proj(xk), spec["k_conv"], xk).to(cd).view(bsz, t, nkv, hd)
+        v = ink.causal_conv(entry.v_proj(xv), spec["v_conv"], xv).to(cd).view(bsz, t, nkv, hd)
+        if entry.v_norm_spec is not None:
+            v = self._norm(v, entry.v_norm_spec)
+
+        pos = position_ids if position_ids.dim() == 2 else None
+        rel = entry.rel_proj(xq)[..., : nq * spec["d_rel"]].view(bsz, t, nq, spec["d_rel"])
+        rel = ink.head_clip(rel, spec["rel_clip"], pos)
+        sinks = entry.sink_proj(xq)[..., :nq]
+        q = ink.head_clip(q, spec["q_clip"], pos)
+        k = ink.head_clip(k, spec["k_clip"], pos)
+
+        window = meta["sliding_window"]             # query-inclusive, -1 = full
+        o = ink.rel_attention(
+            q, k, v, meta["sm_scale"],
+            window_left=window - 1 if window and window > 0 else -1,
+            sinks=sinks, rel_states=rel, rel_bank=spec["rel_bank"],
+            key_mask=attention_mask.bool() if attention_mask is not None else None,
+        )                                                           # [b, t, nq, hd] fp32
+        ctx = o.reshape(bsz, t, nq * hd)
+        ctx = ctx * torch.sigmoid(gate.to(ctx.dtype))
+        hidden = ink.site_out(hidden, entry.o_proj(ctx), spec["attn_site"])
+
+        hidden, ins = ink.site_in(hidden, spec["mlp_site"], later, norm_fn)
+        mlp_out = self._mlp_out(meta, entry, ins[0].to(cd))
+        return ink.site_out(hidden, mlp_out, spec["mlp_site"])
+
     def _shortconv_forward(self, meta, entry, hidden):
         """One ShortConv decoder block (LFM2 / LFM2-MoE ``conv`` layer):
         pre-norm -> in_proj -> ``b | c | x`` split -> causal depthwise conv over
@@ -2858,12 +2961,14 @@ class NativeLlamaQLoRA(nn.Module):
         mem_eff = (self._flash_ok and is_cuda
                    and self.compute_dtype in (torch.float16, torch.bfloat16))
         counts = Counter(
-            m["kind"] if m.get("kind", "attn") in ("gdn", "shortconv", "dsv4")
+            m["kind"] if m.get("kind", "attn") in ("gdn", "shortconv", "dsv4", "inkling")
             else self._attn_mode_for(m, mem_eff)
             for m in self._block_meta)
         plan = ", ".join(f"{counts[k]}×{k}" for k in
-                         ("flash", "sdpa", "eager", "gdn", "shortconv", "dsv4")
+                         ("flash", "sdpa", "eager", "gdn", "shortconv", "dsv4", "inkling")
                          if counts[k])
+        if self.layer_plan is not None and len(self.layer_plan) != len(self._block_meta):
+            plan += f" ({len(self.layer_plan)} layer executions over the loop)"
         avail = "available" if _flash_attn_func() is not None else "NOT importable"
         why = "" if mem_eff else "  (eager: needs CUDA + fp16/bf16" + \
             ("" if self._flash_ok else " + flash_attn") + ")"
@@ -2990,10 +3095,21 @@ class NativeLlamaQLoRA(nn.Module):
         return hidden
 
 
-    def _run_block(self, meta, entry, hidden, position_ids, dev, ctx, ckpt):
+    def _run_block(self, meta, entry, hidden, position_ids, dev, ctx, ckpt, inst=0):
         """One decoder block (trunk or MTP head) on ``hidden``, dispatching on
         the block kind, with the attention backend / bias / packing descriptor
-        drawn from the per-forward ``ctx`` (built by ``_forward_trunk``)."""
+        drawn from the per-forward ``ctx`` (built by ``_forward_trunk``).
+        ``inst``: the pass instance of a looped layer (Inkling2), 0 elsewhere."""
+        if meta.get("kind", "attn") == "inkling":
+            # Inkling2 block: its own eager attention (relative bias + sink,
+            # no flash kernel for this form), block-state residual sites.
+            am = ctx.get("attention_mask")
+            if ckpt:
+                return torch.utils.checkpoint.checkpoint(
+                    self._inkling_forward, meta, entry, hidden, position_ids, am, inst,
+                    use_reentrant=False,
+                )
+            return self._inkling_forward(meta, entry, hidden, position_ids, am, inst)
         if meta.get("kind", "attn") == "gdn":
             # GatedDeltaNet block: no RoPE, no attention bias, no packing
             # (packing is rejected up front -- the recurrence would carry
@@ -3238,10 +3354,11 @@ class NativeLlamaQLoRA(nn.Module):
         if seg_ids is not None and (getattr(self, "has_gdn", False)
                                     or getattr(self, "has_shortconv", False)
                                     or getattr(self, "has_ple", False)
-                                    or getattr(self, "has_dsv4", False)):
+                                    or getattr(self, "has_dsv4", False)
+                                    or getattr(self, "has_inkling", False)):
             raise ValueError(
                 "sample packing (seg_ids) is not supported on GatedDeltaNet / "
-                "ShortConv / PLE / DeepSeek-V4 models: the recurrence, causal conv, "
+                "ShortConv / PLE / DeepSeek-V4 / Inkling2 models: the recurrence, causal conv, "
                 "n-gram history and compressed-window entries would carry state "
                 "across packed document boundaries. Train unpacked (drop --pack).")
         if mm is not None and seg_ids is not None:
@@ -3292,6 +3409,11 @@ class NativeLlamaQLoRA(nn.Module):
         # the sublayer inputs/outputs are in the compute dtype).
         if self.hc_mult:
             hidden = expand_streams(hidden, self.hc_mult)
+        # Block attention residuals (Inkling2): the fp32 block-state stack,
+        # the state in slot 0; the blocks' sites mix / update it and the final
+        # collapse below turns it back into the head's [b, t, d] input.
+        if self.res_max_blocks:
+            hidden = ink.expand_block_states(hidden, self.res_max_blocks)
 
         if attention_mask is not None:
             attention_mask = attention_mask.to(first_device)
@@ -3384,8 +3506,10 @@ class NativeLlamaQLoRA(nn.Module):
         cur_device = first_device
         ple_entries = getattr(self, "_ple", {})
         with save_ctx:
-            for bi, (meta, entry, dev) in enumerate(
-                    zip(self._block_meta, self.blocks, self._block_devices)):
+            plan = self.layer_plan if self.layer_plan is not None \
+                else [(i, 0) for i in range(len(self.blocks))]
+            for ei, (bi, inst) in enumerate(plan):
+                meta, entry, dev = self._block_meta[bi], self.blocks[bi], self._block_devices[bi]
                 # PLE layer (Qwen3.8-Flash-Next): the hashed n-gram injection
                 # that sits in front of this block in the inference module
                 # list -- streams <- streams + ple(streams, ids). Runs on the
@@ -3403,7 +3527,7 @@ class NativeLlamaQLoRA(nn.Module):
                     hidden = backbone.to_device(hidden, dev)
                     position_ids = backbone.to_device(position_ids, dev)
                     cur_device = dev
-                hidden = self._run_block(meta, entry, hidden, position_ids, dev, ctx, ckpt)
+                hidden = self._run_block(meta, entry, hidden, position_ids, dev, ctx, ckpt, inst)
                 # Deepstack (Qwen3-VL / Qwen3.5-VL): the vision tower's
                 # intermediate feature map for this depth is added onto the
                 # image positions after the block -- the DeepstackEmbed module
@@ -3419,19 +3543,29 @@ class NativeLlamaQLoRA(nn.Module):
                     want, pos = self._collect_spec
                     if bi in want:
                         # Stream stack: tap the stream MEAN, the collapsed
-                        # hidden state the inference block exports.
+                        # hidden state the inference block exports. A looped
+                        # decoder (Inkling2) taps every layer EXECUTION, keyed
+                        # by its position in the layer plan, as the inference
+                        # export appends one state per execution.
                         h = hidden.detach().float()
-                        if h.dim() == 4:
+                        if h.dim() == 4 and self.res_max_blocks:
+                            h = h[:, :, ink.SLOT_STATE]     # the running state
+                        elif h.dim() == 4:
                             h = streams_mean(h)
                         if pos is not None:
                             p = pos.to(h.device).unsqueeze(-1).expand(-1, -1, h.shape[-1])
                             h = h.gather(1, p)
-                        self.collected[bi] = h
+                        self.collected[ei if self.layer_plan is not None else bi] = h
 
         # Final norm + head live on the output device (the last split device).
         # Return fp32 hidden so the head / cross-entropy path keeps its existing
         # dtype contract (the per-block residual stream above is bf16, but this is a
         # single [b, t, d] tensor, so the fp32 cast here is negligible).
+        if self.res_output_spec is not None:
+            # Final collapse of the block-state stack (the AttnResidual module
+            # in front of the final norm), on that module's own device.
+            hidden = backbone.to_device(hidden, self.res_output_device)
+            hidden = ink.collapse(hidden, self.res_output_spec)
         hidden = backbone.to_device(hidden, self.device)
         hh_spec = getattr(self, "hyper_head_spec", None)   # getattr: headless test nets
         if hh_spec is not None:

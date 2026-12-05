@@ -88,6 +88,11 @@ def _decoder_layout(model):
     idxs = [i for i, m in enumerate(mods) if isinstance(m, TransformerBlock)]
     assert idxs, "no TransformerBlock modules found; unsupported architecture"
     first, last = idxs[0], idxs[-1]
+    # Block-attention-residual layout (Inkling2): ``Embedding [RMSNorm]
+    # ExpandBlockStates blocks AttnResidual RMSNorm Linear`` -- the residual is
+    # the block-state stack and the final AttnResidual collapses it in front of
+    # the ordinary final norm (training.inkling; see ``res_layout``).
+    res = _is_expand_block_states(mods[first - 1])
     # The non-block modules allowed between decoder blocks: Qwen-VL's
     # DeepstackEmbed (Qwen3-VL / Qwen3.5-VL text towers build one after each of
     # the first N blocks). It holds no weights and is a pure no-op on text-only
@@ -104,12 +109,21 @@ def _decoder_layout(model):
     assert not bad, \
         f"non-TransformerBlock module(s) interleaved between the decoder " \
         f"blocks: {[type(mods[i]).__name__ for i in bad]}; unsupported architecture"
-    tail = 4 if mhc else 3
+    tail = 4 if (mhc or res) else 3
+    if res:
+        assert _is_attn_residual(mods[-3]), \
+            f"block-state decoder (ExpandBlockStates) without a final AttnResidual " \
+            f"collapse in front of the final norm: got {type(mods[-3]).__name__}"
     assert last == len(mods) - tail, \
         f"unexpected module(s) between the last decoder block and the final " \
         f"norm: {[type(m).__name__ for m in mods[last + 1:-(tail - 1)]]}"
     pre = mods[1:first]
-    if hc:
+    if res:
+        assert len(pre) in (1, 2) and all(isinstance(m, RMSNorm) for m in pre[:-1]), \
+            f"unexpected module(s) between the embedding and ExpandBlockStates: " \
+            f"{[type(m).__name__ for m in pre[:-1]]} (only a single RMSNorm on the " \
+            f"embeddings is understood)"
+    elif hc:
         assert len(pre) == 1, \
             f"unexpected module(s) between ExpandStreams and the first decoder " \
             f"block: {[type(m).__name__ for m in pre[1:]]}"
@@ -139,6 +153,60 @@ def _is_expand_streams(module) -> bool:
     except ImportError:            # pragma: no cover - library without HC support
         return False
     return isinstance(module, ExpandStreams)
+
+
+def _is_expand_block_states(module) -> bool:
+    """True for the ``ExpandBlockStates`` module that opens a block-attention-
+    residual decoder (Inkling2): hidden state -> the fp32 block-state stack."""
+    from ..modules.attn_residual import ExpandBlockStates
+    return isinstance(module, ExpandBlockStates)
+
+
+def _is_attn_residual(module) -> bool:
+    """True for an ``AttnResidual`` (Inkling2): a sublayer site of a block-
+    attention-residual stack, or the final collapse module."""
+    from ..modules.attn_residual import AttnResidual
+    return isinstance(module, AttnResidual)
+
+
+def block_res_sites(block):
+    """The ``(attn, mlp)`` ``AttnResidual`` sites of one Inkling2 block, or
+    ``(None, None)`` on every other block. They occupy the block's
+    ``attn_hc`` / ``mlp_hc`` slots at inference (same site interface) but are a
+    different computation from the hyper-connections ``block_hc_sites`` returns."""
+    a, m = getattr(block, "attn_hc", None), getattr(block, "mlp_hc", None)
+    if _is_attn_residual(a) or _is_attn_residual(m):
+        assert _is_attn_residual(a) and _is_attn_residual(m), \
+            f"{getattr(block, 'key', '?')}: AttnResidual site on one sublayer only"
+        return a, m
+    return None, None
+
+
+def res_layout(model) -> Optional[dict]:
+    """Block-attention-residual layout of a loaded model (Inkling2), or ``None``:
+    ``max_blocks`` (block states in the stack), ``output`` (the final collapse
+    ``AttnResidual``) and ``layer_plan``, the order the decoder blocks execute
+    in as ``(block index, pass instance)`` -- a looped model runs a range of
+    layers several times (``config.layer_map``; a later pass is instance > 0
+    and receives messages from the pass before)."""
+    mods, first, last = _decoder_layout(model)
+    if not _is_expand_block_states(mods[first - 1]):
+        return None
+    layer_map = getattr(model.config, "layer_map", None)
+    n = last - first + 1
+    if not layer_map:
+        layer_map = list(range(n))
+    assert all(0 <= i < n for i in layer_map), "layer_map index out of range"
+    seen: dict = {}
+    plan = []
+    for i in layer_map:
+        plan.append((int(i), seen.get(i, 0)))
+        seen[i] = seen.get(i, 0) + 1
+    return {
+        "max_blocks": int(mods[first - 1].max_blocks),
+        "output": mods[-3],
+        "layer_plan": plan,
+    }
 
 
 def is_gated_residual(module) -> bool:
@@ -297,7 +365,8 @@ def embed_norm(model):
     adapter, mirroring the module order).
     """
     mods, first, _ = _decoder_layout(model)
-    pre = [m for m in mods[1:first] if not _is_expand_streams(m)]
+    pre = [m for m in mods[1:first]
+           if not (_is_expand_streams(m) or _is_expand_block_states(m))]
     return pre[0] if pre else None
 
 
@@ -318,7 +387,10 @@ def block_hc_sites(block):
     sites (Qwen3.8-Flash-Next) or both ``HyperConnection`` sites (mHC:
     DeepSeek-V4 / GLM-5.3-Flash) when present; ``hc_site_spec`` builds the
     matching spec."""
-    return getattr(block, "attn_hc", None), getattr(block, "mlp_hc", None)
+    a, m = getattr(block, "attn_hc", None), getattr(block, "mlp_hc", None)
+    if _is_attn_residual(a) or _is_attn_residual(m):
+        return None, None       # Inkling2 sites: block_res_sites
+    return a, m
 
 
 def hc_site_spec(module) -> dict:
@@ -617,6 +689,41 @@ def is_dsv4_attention(attn) -> bool:
     return isinstance(attn, DSV4Attention)
 
 
+def is_inkling_attention(attn) -> bool:
+    """True for Inkling2-family softmax attention: an ``Attention`` /
+    ``SlidingAttention`` carrying a query-conditioned ``RelativeBias``."""
+    return getattr(attn, "rel_bias", None) is not None
+
+
+def inkling_spec(block, norm_spec_fn=None) -> dict:
+    """Frozen attention-side tensors of one Inkling2 block plus its two
+    ``AttnResidual`` site specs, for ``native_llama._inkling_forward`` (plain
+    dicts; see ``training.inkling``)."""
+    from . import inkling
+    attn = block.attn
+    res_attn, res_mlp = block_res_sites(block)
+    nspec = norm_spec_fn or norm_spec
+    rb = attn.rel_bias
+    return {
+        "q_clip": inkling.clip_spec(attn.q_norm),
+        "k_clip": inkling.clip_spec(attn.k_norm),
+        "rel_clip": inkling.clip_spec(rb.clip),
+        "rel_bank": _frozen_normal(rb.bank),            # (d_rel, extent) fp32
+        "d_rel": int(rb.d_rel),
+        "k_conv": inkling.conv_spec(attn.k_conv),
+        "v_conv": inkling.conv_spec(attn.v_conv),
+        "attn_site": inkling.site_spec(res_attn, nspec),
+        "mlp_site": inkling.site_spec(res_mlp, nspec),
+    }
+
+
+def inkling_projections(block):
+    """The extra frozen-by-default Linears of an Inkling2 attention block:
+    ``(rel_proj, sink_proj)`` -- the relative-state projection (quantized, a
+    LoRA target under ``rel_proj``) and the per-head sink logit projection."""
+    return block.attn.rel_bias.proj, block.attn.sink_proj
+
+
 def is_short_conv(attn) -> bool:
     """True when a block's ``attn`` slot holds a ``ShortConv`` (LFM2 /
     LFM2-MoE gated short causal convolution -- the ``conv`` layers of
@@ -811,8 +918,31 @@ def assert_block_supported(block):
     else:
         assert isinstance(mlp, GatedMLP), \
             f"{key}: only GatedMLP or BlockSparseMLP is supported, got {type(mlp).__name__}"
-    assert mlp.activation_fn in ("silu", "gelu"), \
+    # swiglu_softcap (Inkling2 routed experts): softcap(g, act_limit) *
+    # sigmoid(g) * softcap(u, act_limit2) -- training.inkling.softcap_swiglu.
+    # Routed experts only; a dense MLP with it has no inference counterpart.
+    softcap_act = mlp.activation_fn == "swiglu_softcap" and is_block_sparse_mlp(mlp)
+    if softcap_act:
+        assert float(mlp.act_limit) > 0.0 and float(mlp.act_limit2) > 0.0, \
+            f"{key}: swiglu_softcap needs both act_limit and act_limit2"
+        assert mlp.shared_experts is None, \
+            f"{key}: a shared expert alongside swiglu_softcap routed experts is not supported"
+    assert softcap_act or mlp.activation_fn in ("silu", "gelu"), \
         f"{key}: only SiLU/GeLU gated MLP is supported, got activation {mlp.activation_fn!r}"
+    res_attn, res_mlp = block_res_sites(block)
+    if res_attn is not None:
+        # Block attention residuals (Inkling2): the sites replace the pre-norms
+        # and the residual adds (training.inkling.site_in / site_out).
+        assert getattr(block, "attn_norm", None) is None \
+            and getattr(block, "mlp_norm", None) is None \
+            and getattr(block, "attn_post_norm", None) is None \
+            and getattr(block, "mlp_post_norm", None) is None \
+            and getattr(block, "layer_scalar_f", None) is None \
+            and getattr(block, "attn_resid_scalar", None) is None \
+            and getattr(block, "mlp_resid_scalar", None) is None, \
+            f"{key}: block norms / scalars alongside AttnResidual sites are not supported"
+        assert not (is_block_sparse_mlp(mlp) and getattr(mlp, "alt_residual_channel", False)), \
+            f"{key}: alt_residual_channel MoE on a block-state residual is not supported"
     # act_limit (DeepSeek-V4 / GLM-5.3-Flash swiglu_limit): the clamped gated
     # activation min(act(g), L) * clamp(u, -L, L) -- reproduced by the native
     # forward exactly as the inference act_mul kernel orders it (activation
@@ -940,6 +1070,42 @@ def assert_block_supported(block):
     assert isinstance(attn, (Attention, SlidingAttention)), \
         f"{key}: only softmax Attention/SlidingAttention, GatedDeltaNet or " \
         f"ShortConv is supported, got {type(attn).__name__}"
+    if is_inkling_attention(attn):
+        # Inkling2 attention (native_llama._inkling_forward): no RoPE; a
+        # query-conditioned relative bias and a projected sink logit; clipped
+        # q/k, unweighted RMS on v; causal convs on the key and value
+        # projections; full-width sigmoid output gate. Every piece must be
+        # present -- a partial combination has no training forward.
+        from ..modules.rel_bias import HeadClip, RelativeBias
+        from ..modules import RMSNorm
+        assert res_attn is not None, \
+            f"{key}: Inkling2 attention outside a block-attention-residual stack"
+        assert attn.rope_settings is None and getattr(attn, "rope", None) is None, \
+            f"{key}: Inkling2 attention with a RoPE table is not supported"
+        assert isinstance(attn.rel_bias, RelativeBias) and attn.rel_bias.bank is not None, \
+            f"{key}: relative bias not loaded (load the model first)"
+        assert attn.sink_proj is not None and attn.sinks is None, \
+            f"{key}: Inkling2 attention expects the projected sink logit"
+        assert isinstance(attn.q_norm, HeadClip) and isinstance(attn.k_norm, HeadClip), \
+            f"{key}: Inkling2 attention expects HeadClip on q and k"
+        assert isinstance(attn.v_norm, RMSNorm), f"{key}: Inkling2 attention expects an RMSNorm on v"
+        assert attn.k_conv is not None and attn.v_conv is not None, \
+            f"{key}: Inkling2 attention expects key and value convolutions"
+        assert attn.g_proj is not None and attn.full_gate \
+            and not getattr(attn, "interleaved_gate", False) \
+            and not getattr(attn, "gate_softplus", False), \
+            f"{key}: Inkling2 attention expects the full-width sigmoid output gate"
+        assert not float(getattr(attn, "logit_softcapping", 0.0) or 0.0), \
+            f"{key}: attention logit softcapping alongside a relative bias is not supported"
+        assert getattr(attn, "qsa_indexer", None) is None and getattr(attn, "memt", None) is None \
+            and not getattr(attn, "sink_key0", False) and not getattr(attn, "window_right", 0), \
+            f"{key}: unsupported attention feature alongside a relative bias"
+        assert not getattr(attn, "tp_reduce", False), \
+            f"{key}: tensor-parallel Inkling2 attention is not supported for training"
+        return
+    assert res_attn is None, \
+        f"{key}: AttnResidual sites around an attention form the native forward has no " \
+        f"block-state path for ({type(attn).__name__} without a relative bias)"
     # q/k/v norms and output gating ARE supported (read from the modules):
     # the interleaved gate (Qwen3.5 full-attn layers, folded into q_proj), the
     # separate FULL-width g_proj (AFMoE: sigmoid over the whole flattened
@@ -1026,6 +1192,8 @@ def _mlp_metadata(block) -> dict:
         # Clamped gated activation (DeepSeek-V4 / GLM-5.3-Flash swiglu_limit):
         # min(act(g), L) * clamp(u, -L, L); 0.0 = unclamped.
         "act_limit": float(getattr(mlp, "act_limit", 0.0) or 0.0),
+        # swiglu_softcap's second limit (the up projection's softcap).
+        "act_limit2": float(getattr(mlp, "act_limit2", 0.0) or 0.0),
     }
     if not is_block_sparse_mlp(mlp):
         meta["mlp_kind"] = "dense"
@@ -1224,7 +1392,10 @@ def block_metadata(block) -> dict:
         }
     sw = getattr(attn, "sliding_window", -1)
     return {
-        "kind": "attn",
+        # "inkling": softmax attention with a relative bias / sink / convs inside
+        # a block-attention-residual stack (its own block forward; the keys
+        # below still describe its heads, window and MLP).
+        "kind": "inkling" if is_inkling_attention(attn) else "attn",
         "num_q_heads": attn.num_q_heads,
         "num_kv_heads": attn.num_kv_heads,
         "head_dim": attn.head_dim,
@@ -1919,6 +2090,14 @@ def embed_tokens(embed, input_ids: torch.Tensor) -> torch.Tensor:
     own device (which may be CPU even when the decoder is on GPU).
     """
     table = embed.embedding
+    if not hasattr(table, "weight"):
+        # Row-table embedding (a quantized table, e.g. Inkling2's EXL3 embed):
+        # the table decodes the rows itself and returns them on its device.
+        # Frozen only -- there is no weight tensor to train (``embed_weight``).
+        # The lookup runs through inference kernels, so launder the result.
+        with torch.no_grad():
+            hidden = table(input_ids).clone()
+        return embed_apply(embed, hidden)
     hidden = table(input_ids.to(table.weight.device))
     return embed_apply(embed, hidden)
 

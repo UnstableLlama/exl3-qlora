@@ -916,7 +916,16 @@ def main():
             ids = tokenizer.encode(prompt, add_bos=True).to(args.device)
             # Per-block residual states (the stream mean on hc decoders), the
             # inference block's own export, for a per-layer --load-ref compare.
-            params = {"export_state_layers": set(range(n_layers)), "export_states": []}
+            # A looped model (Inkling2) exports one state per layer EXECUTION:
+            # plain indexes select a layer's first pass, (layer, instance)
+            # pairs its later ones.
+            export = set(range(n_layers))
+            seen: dict = {}
+            for li in (getattr(config, "layer_map", None) or []):
+                if seen.get(li, 0):
+                    export.add((li, seen[li]))
+                seen[li] = seen.get(li, 0) + 1
+            params = {"export_state_layers": export, "export_states": []}
             with torch.inference_mode():
                 ref[prompt] = model.forward(ids, params).float().cpu()
             st = params.get("export_states") or []
