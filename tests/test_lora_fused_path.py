@@ -124,13 +124,13 @@ def test_gated_mlp_fused_branches_guarded():
     assert "self.ups[s].apply_lora(xf" in gu_block, \
         "GatedMLP: multi_gu branch lost its up LoRA delta"
     # the BC bszN graph (v1.2.0: generalized from bsz-1 to bsz*q_len <=
-    # MAX_BSZN) fuses the whole MLP (gate/up/act/down) and cannot take a
+    # DECODE_MAX_BSZ) fuses the whole MLP (gate/up/act/down) and cannot take a
     # post-hoc delta, so it must yield to an unfused branch when ANY of the
     # three carries a LoRA the graph can't take
     assert "self._lora_bc = lora_graphed(*self.gates, *self.ups, *self.downs)" in refresh, \
         "GatedMLP: _lora_refresh lost the BC bszN runtime-LoRA hand-off"
     _forward_refresh_then(
-        cls, r"self\.bc is not None and bsz \* q_len <= MAX_BSZN and self\._lora_bc\b")
+        cls, r"self\.bc is not None and bsz \* q_len <= DECODE_MAX_BSZ and self\._lora_bc\b")
 
 
 @pytest.mark.parametrize("fname", ["attn.py", "sliding_attn.py"])
