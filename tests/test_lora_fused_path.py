@@ -323,7 +323,7 @@ def test_moe_expert_dispatch_guarded():
     # (which emits the LoRA nodes) instead
     bsmlp = _src("exllamav3", "exllamav3_ext", "libtorch", "blocksparse_mlp.cpp")
     assert re.search(
-        r"if \(sh_coop && !shared_experts_lora\(\)\)",
+        r"if \(sh_coop && !shared_experts_lora\(\) && ",
         bsmlp), "BC_BlockSparseMLP::run_bszN: shared-expert fused launch lost its runtime-LoRA check"
     assert re.search(
         r"else if \(shared_experts\)\s*\{[^}]*?shared_experts->run_bszN\(",

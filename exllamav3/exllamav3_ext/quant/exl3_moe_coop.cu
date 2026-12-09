@@ -29,7 +29,7 @@ void exl3_moe_coop_empty_kernel(const MoeCoopParams p)
     exl3_moe_coop_ns::write_empty_row_chunk(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
-static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide)
+static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide, bool a_global)
 {
     const BitsK bk = bits_from_K(K_);
     const int K = bk.bits;
@@ -38,21 +38,21 @@ static MoeCoopKernel moe_coop_kernel_a(float K_, int cb, int Hi, bool wide)
         TORCH_CHECK(cb == 2, "exl3_moe_coop: half-integer bitrates require the mul1 codebook");
         switch (K)
         {
-            case 1: return exl3_moe_coop_kernel_a_h1(Hi, wide);
-            case 2: return exl3_moe_coop_kernel_a_h2(Hi, wide);
-            default: return exl3_moe_coop_kernel_a_h3(Hi, wide);
+            case 1: return exl3_moe_coop_kernel_a_h1(Hi, wide, a_global);
+            case 2: return exl3_moe_coop_kernel_a_h2(Hi, wide, a_global);
+            default: return exl3_moe_coop_kernel_a_h3(Hi, wide, a_global);
         }
     }
     switch (K)
     {
-        case 1: return exl3_moe_coop_kernel_a_k1(cb, Hi, wide);
-        case 2: return exl3_moe_coop_kernel_a_k2(cb, Hi, wide);
-        case 3: return exl3_moe_coop_kernel_a_k3(cb, Hi, wide);
-        case 4: return exl3_moe_coop_kernel_a_k4(cb, Hi, wide);
-        case 5: return exl3_moe_coop_kernel_a_k5(cb, Hi, wide);
-        case 6: return exl3_moe_coop_kernel_a_k6(cb, Hi, wide);
-        case 7: return exl3_moe_coop_kernel_a_k7(cb, Hi, wide);
-        default: return exl3_moe_coop_kernel_a_k8(cb, Hi, wide);
+        case 1: return exl3_moe_coop_kernel_a_k1(cb, Hi, wide, a_global);
+        case 2: return exl3_moe_coop_kernel_a_k2(cb, Hi, wide, a_global);
+        case 3: return exl3_moe_coop_kernel_a_k3(cb, Hi, wide, a_global);
+        case 4: return exl3_moe_coop_kernel_a_k4(cb, Hi, wide, a_global);
+        case 5: return exl3_moe_coop_kernel_a_k5(cb, Hi, wide, a_global);
+        case 6: return exl3_moe_coop_kernel_a_k6(cb, Hi, wide, a_global);
+        case 7: return exl3_moe_coop_kernel_a_k7(cb, Hi, wide, a_global);
+        default: return exl3_moe_coop_kernel_a_k8(cb, Hi, wide, a_global);
     }
 }
 
@@ -123,12 +123,14 @@ static int moe_coop_wide_mode()
     return mode;
 }
 
-static bool moe_coop_pick_wide(int kslices, int slots, int device)
+static bool moe_coop_pick_wide(int kslices, int slots, int wide_blocks, int device, bool force_narrow = false)
 {
     const int mode = moe_coop_wide_mode();
     if (mode >= 0) return mode != 0;
+    if (force_narrow) return false;
     if (DevCtx::instance().get_cc(device) < CC_BLACKWELL) return true;
-    return kslices >= 256 || (kslices >= 128 && slots >= 32);
+    const int sms = DevCtx::instance().get_num_sms(device);
+    return kslices >= 256 || (kslices >= 128 && slots >= 32) || wide_blocks >= 2 * sms;
 }
 
 // Dynamic shared memory above the 48 KB default needs an opt-in per kernel (once per process)
@@ -174,9 +176,11 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
 
 #if !defined(USE_ROCM)
     // Use the scalar/dp4a register-streaming path for single-token decode (guaranteed nrows == 1)
-    // and small-batch sparse MoE where expected rows-per-expert <= 1 (avoids regressing shared
-    // experts or small-E dense batches where FP16 Tensor Core MMA processes up to 8 rows at once).
-    if (p.bsz == 1 || (p.bsz <= 4 && slots <= p.n_local))
+    // and bsz == 2 sparse MoE (where nrows <= 2 stays memory-bound). At bsz >= 3, consecutive
+    // tokens in speculative decoding frequently collide on 3..4 rows per expert (10-16% of runs),
+    // where FP16 Tensor Core MMA processes up to 8 rows in one instruction and beats dp4a on both
+    // Ampere and Blackwell.
+    if (p.bsz == 1 || (p.bsz <= 2 && slots <= p.n_local))
     {
         const int wide_ov = moe_coop_wide_mode();
         MoeCoopDp4aKernel da = exl3_moe_coop_dp4a_select_a(K_gu, cb, p.Hi, p.I, slots, !p.a_global, device, wide_ov);
@@ -186,23 +190,33 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     }
 #endif
 
+    // For n_local == 1 (shared expert), build_runs packs all slots into ceil(slots / ROWS) runs
+    // (1 run for bsz <= 8); sizing the grid by slots wastes most blocks on immediate exits and
+    // under-splits k.
+    const int max_runs = (p.a_global && p.n_local == 1)
+        ? CEIL_DIVIDE(slots, exl3_moe_coop_ns::ROWS)
+        : slots;
+    const bool single_run = (max_runs == 1);
+
     if (!fn_a)
     {
-        const bool wide_a = moe_coop_pick_wide(p.Hi / 16, slots, device);
-        MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a);
-        fn_a = ka.kernel; smem_a = ka.smem; tcols_a = wide_a ? 128 : MOE_COOP_COLS;
+        const int wide_blocks_a = max_runs * nproj * (p.I / 128);
+        const bool wide_a = moe_coop_pick_wide(p.Hi / 16, max_runs, wide_blocks_a, device, single_run && (p.I / 128) * nproj < 16);
+        MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a, p.a_global);
+        fn_a = ka.kernel; smem_a = ka.smem; tcols_a = wide_a ? 128 : MOE_COOP_COLS; threads_a = ka.threads;
     }
     if (!fn_b)
     {
-        const bool wide_b = moe_coop_pick_wide(p.I / 16, slots, device);
+        const int wide_blocks_b = max_runs * (p.Ho / 128);
+        const bool wide_b = moe_coop_pick_wide(p.I / 16, max_runs, wide_blocks_b, device, single_run && (p.Ho / 128) < 32);
         MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b);
-        fn_b = kb.kernel; smem_b = kb.smem; tcols_b = wide_b ? 128 : MOE_COOP_COLS;
+        fn_b = kb.kernel; smem_b = kb.smem; tcols_b = wide_b ? 128 : MOE_COOP_COLS; threads_b = kb.threads;
     }
     moe_coop_smem_optin(fn_a, smem_a);
     moe_coop_smem_optin(fn_b, smem_b);
 
-    const int base_a = slots * nproj * (p.I / tcols_a);
-    const int base_b = slots * (p.Ho / tcols_b);
+    const int base_a = max_runs * nproj * (p.I / tcols_a);
+    const int base_b = max_runs * (p.Ho / tcols_b);
     const int max_split = std::max(1, p.slots_max / slots);
     p.ksplit_a = moe_coop_pick_ksplit(base_a, p.Hi / 16, max_split, device);
     p.ksplit_b = moe_coop_pick_ksplit(base_b, p.I / 16, max_split, device);
