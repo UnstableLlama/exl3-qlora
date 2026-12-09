@@ -232,6 +232,20 @@ def parse_args():
 def main():
     args = parse_args()
 
+    # Validate pure CLI flag combinations before spending minutes loading a
+    # large (or CPU-offloaded MoE) model.
+    if args.mtp_targets is not None and not args.mtp:
+        raise SystemExit(" !! --mtp-targets trains the MTP head: add --mtp to load it")
+    if args.vision and args.mtp:
+        raise SystemExit(" !! --vision is not combinable with --mtp (the "
+                         "generator refuses image embeddings while drafting)")
+    if args.serving_trunk and args.vision:
+        raise SystemExit(" !! --serving-trunk is text-only and cannot be combined with --vision")
+    if args.serving_trunk and (args.targets != [] or not (
+            args.lora_head or args.mtp_targets is not None)):
+        raise SystemExit(" !! --serving-trunk is head-only: pass an empty --targets "
+                         "plus --lora-head and/or --mtp-targets")
+
     # -- ordinary exllamav3 serving setup (nothing realtime-specific yet) --
     config = Config.from_directory(args.model)
     model = Model.from_config(config)
@@ -239,12 +253,6 @@ def main():
     model.load(progressbar=True)
     tokenizer = Tokenizer.from_config(config)
     draft_model, draft_cache = None, None
-    if args.mtp_targets is not None and not args.mtp:
-        raise SystemExit(" !! --mtp-targets trains the MTP head: add --mtp to load it")
-    if args.serving_trunk and (args.targets != [] or not (
-            args.lora_head or args.mtp_targets is not None)):
-        raise SystemExit(" !! --serving-trunk is head-only: pass an empty --targets "
-                         "plus --lora-head and/or --mtp-targets")
     if args.mtp:
         if "mtp" not in config.model_classes:
             raise SystemExit(f" !! --mtp: {config.architecture} does not "
@@ -259,9 +267,6 @@ def main():
     # (MMEmbedding) and training (cached ImageFeatures) alike.
     vdata, encoder = None, None
     if args.vision:
-        if args.mtp:
-            raise SystemExit(" !! --vision is not combinable with --mtp (the "
-                             "generator refuses image embeddings while drafting)")
         if "vision" not in config.model_classes:
             raise SystemExit(f" !! --vision: {config.architecture} has no "
                              f"vision component (text-only model)")
@@ -520,9 +525,11 @@ def main():
                 prompt, rejected = ex
                 # TRL explicit-prompt pair: the history is the prompt, the
                 # model's own reply is rejected, the user's text is chosen.
-                report(ingest([{"prompt": prompt, "chosen": rest,
-                                   "rejected": rejected}]))
-                messages[-1] = {"role": "assistant", "content": rest}
+                stats = ingest([{"prompt": prompt, "chosen": rest,
+                                 "rejected": rejected}])
+                report(stats)
+                if stats is not None:
+                    messages[-1] = {"role": "assistant", "content": rest}
             elif cmd in ("/good", "/bad"):
                 ex = last_exchange()
                 if ex is None:

@@ -393,6 +393,33 @@ def test_head_lora_reaches_the_serving_head():
     print("[serving-trunk] head LoRA: runtime slot reproduces the training head PASSED")
 
 
+def test_lora_head_with_padded_in_features():
+    """An EXL3 LM head pads in_features to a multiple of 128 when hidden_size
+    isn't one; _head_loss and _head_logits must zero-extend the unpadded
+    final-norm state to match w and head_lora_a (mirroring Linear.forward)."""
+    w = _world(seed=13)
+    pad = 4
+    w_pad = torch.cat([w.head_w, torch.zeros(pad, w.V)], dim=0)
+    a_pad = torch.cat([w.lora_a, torch.zeros(pad, w.r)], dim=0)
+    ref = _net(w, serving=True, half=False)
+    padded = _net(w, serving=True, half=False)
+    padded.lm_head_weight_fn = lambda: (lambda: w_pad)
+    padded.head_lora_a = nn.Parameter(a_pad.clone())
+    padded.head_lora_b = nn.Parameter(w.lora_b.clone())
+
+    torch.manual_seed(6)
+    ids, labels, attn = _batch(w)
+    lr, ga_r, gb_r = _loss_and_grads(ref, ids, labels, attn)
+    lp, ga_p, gb_p = _loss_and_grads(padded, ids, labels, attn)
+    assert abs(lr - lp) < 1e-5, (lr, lp)
+    assert (ga_p[:w.d] - ga_r).abs().max().item() < 1e-5
+    assert ga_p[w.d:].abs().max().item() == 0.0, "padded rows must receive zero grad"
+    assert (gb_p - gb_r).abs().max().item() < 1e-5
+    with torch.no_grad():
+        assert (ref.logits(ids, attn) - padded.logits(ids, attn)).abs().max().item() < 1e-5
+    print("[serving-trunk] padded LM head in_features: loss + grads + logits match PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([
@@ -401,6 +428,7 @@ def main():
         test_mtp_head_trains_from_serving_state,
         test_serving_trunk_refusals,
         test_head_lora_reaches_the_serving_head,
+        test_lora_head_with_padded_in_features,
     ], label="serving-trunk")
     print("\nAll serving-trunk head-only checks passed.")
 

@@ -223,7 +223,8 @@ the trunk is only a frozen feature extractor for whichever head does:
   ``serving_trunk=True`` (head-only runs only) takes the trunk's final-norm
   state from the INFERENCE forward instead of the differentiable native one.
   This is what makes realtime training possible on a model loaded with the
-  inference CPU expert offload (``--moe_cpu_offload`` / ``--moe_cpu_split``):
+  inference CPU expert offload (``EXL3_MOE_CPU_OFFLOAD`` /
+  ``EXL3_MOE_CPU_SPLIT``):
   the offloaded experts are neither differentiable nor on the GPU, but a
   head-only run needs neither. Text samples only, and not on a decoder
   without a final RMSNorm (Qwen3.8-Flash-Next's stream-stack mixer). The MTP

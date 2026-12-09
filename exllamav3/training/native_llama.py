@@ -1041,9 +1041,10 @@ class NativeLlamaQLoRA(nn.Module):
         experts live in the CPU worker. It also trains the head on exactly the
         state it is served. Only head-side surfaces may train: ``lora_head`` /
         ``train_head`` (the LM output head) and/or an attached MTP head
-        (``mtp_model``); ``target_modules`` must be empty and the embedding-
-        side options are refused. Text only, unpacked, right-padded batches;
-        not on a stream-stack decoder without a final RMSNorm.
+        (``mtp_model``); ``target_modules`` must be empty (or ``None``, which
+        resolves to ``[]`` here) and the embedding-side options are refused.
+        Text only, unpacked, right-padded batches; not on a stream-stack
+        decoder without a final RMSNorm.
 
         ``train_ple`` / ``train_ngram_rows`` (Qwen3.8-Flash-Next's hashed
         n-gram "Engram" layer, ``PLELayer``): ``train_ple`` fine-tunes the
@@ -3841,12 +3842,18 @@ class NativeLlamaQLoRA(nn.Module):
             parts = []
             for a in range(0, vocab_size, vc):
                 w = slice_fn(a, min(vc, vocab_size - a))
-                parts.append(backbone.to_device(hidden, w.device).to(w.dtype) @ w)
+                h = backbone.to_device(hidden, w.device).to(w.dtype)
+                if h.shape[-1] < w.shape[0]:
+                    h = F.pad(h, (0, w.shape[0] - h.shape[-1]))
+                parts.append(h @ w)
                 del w
             logits = torch.cat(parts, dim=-1)
         else:
             w = self.lm_head_weight_fn()()
-            logits = backbone.to_device(hidden, w.device).to(w.dtype) @ w
+            h = backbone.to_device(hidden, w.device).to(w.dtype)
+            if h.shape[-1] < w.shape[0]:
+                h = F.pad(h, (0, w.shape[0] - h.shape[-1]))
+            logits = h @ w
         if self.final_softcap:
             logits = self.final_softcap * torch.tanh(logits / self.final_softcap)
         return logits
@@ -3939,6 +3946,12 @@ class NativeLlamaQLoRA(nn.Module):
                 return z
 
             hs = backbone.to_device(hs[valid], w.device).to(w.dtype)
+            # Match Linear.forward: an EXL3 LM head pads in_features to a
+            # multiple of 128 when hidden_size isn't one (head_lora_a is sized
+            # to lm_head.in_features as well). Zero-extend hs to match; the
+            # padded weight / LoRA rows are zero, so this is exact.
+            if hs.shape[-1] < w.shape[0]:
+                hs = F.pad(hs, (0, w.shape[0] - hs.shape[-1]))
             # Keep logits in the head's dtype: an extra fp32 copy of [supervised
             # tokens, vocab] doubles the single biggest allocation on the head device
             # (~6.7 GB on a 262k-vocab base) and OOMs. The matmul already accumulates
@@ -3961,7 +3974,9 @@ class NativeLlamaQLoRA(nn.Module):
                 # from the trained rows (out-of-place index_copy keeps the
                 # [tokens, vocab] buffer count at one and is differentiable
                 # w.r.t. the rows). Same dtype rule as the head LoRA above.
-                cols = hs @ htr.to(hs.device).to(hs.dtype).t()        # [tokens, n]
+                # Tied rows carry the unpadded hidden width even when hs was
+                # zero-extended above; crop hs to match (tail is zero).
+                cols = hs[:, :htr.shape[1]] @ htr.to(hs.device).to(hs.dtype).t()  # [tokens, n]
                 logits = logits.index_copy(1, self.token_ids.to(logits.device), cols)
             if self.final_softcap:
 
