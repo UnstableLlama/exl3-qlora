@@ -197,6 +197,39 @@ page cache makes the reload a system-RAM read in practice). Restoration is
 guaranteed even when the ingest itself fails. See ``aux_offload.py`` for
 the mechanism and its limits (no TP-loaded models).
 
+Head-only training (``lora_head`` / ``train_mtp``, optionally over
+``serving_trunk``): with ``target_modules=[]`` nothing in the trunk trains, so
+the trunk is only a frozen feature extractor for whichever head does:
+
+  * ``lora_head=True`` -- a low-rank adapter on the LM OUTPUT head
+    (``logits += scale * (h @ A) @ B``). ``sync_to_inference`` pushes it into
+    the head Linear's runtime LoRA slot like any other adapter, so generation
+    follows every ingest. It never enters the KV cache, so no cache
+    invalidation is needed for it (register no cache callback, or keep the
+    default -- it is merely wasteful).
+  * ``train_mtp=True`` (+ ``RealtimeQLoRA(..., mtp_model=draft_model)``) --
+    adapters inside the MTP draft head (``mtp_targets``; None = the default
+    list + ``fc``), trained with the head's own next-token loss so the draft
+    keeps tracking the trunk it speculates for. The trained head is the SAME
+    loaded component the generator drafts with, so the runtime slots it gets
+    are live at once; it is never parked during an ingest
+    (``attach_aux_models`` skips it).
+
+  Both may be on together, and either may be combined with trunk targets (the
+  trunk then trains as usual and backpropagates normally). Head-only ingests
+  take SFT samples only: the preference objectives score sequences through
+  the frozen head.
+
+  ``serving_trunk=True`` (head-only runs only) takes the trunk's final-norm
+  state from the INFERENCE forward instead of the differentiable native one.
+  This is what makes realtime training possible on a model loaded with the
+  inference CPU expert offload (``--moe_cpu_offload`` / ``--moe_cpu_split``):
+  the offloaded experts are neither differentiable nor on the GPU, but a
+  head-only run needs neither. Text samples only, and not on a decoder
+  without a final RMSNorm (Qwen3.8-Flash-Next's stream-stack mixer). The MTP
+  head itself must be resident (no ``--draft_moe_cpu_layers`` /
+  ``--draft_moe_cpu_split`` when it trains).
+
 CPU-testable: the ingest loop, lock, encoding and checkpoint policy take the
 net/tokenizer through narrow interfaces, so ``tests/test_realtime.py``
 exercises them with stubs -- no CUDA, no model.
@@ -307,6 +340,24 @@ class RealtimeConfig:
                                                 # invalidation needed).
     use_rslora: bool = False
     lora_dropout: float = 0.0
+    lora_head: bool = False                     # low-rank adapter on the LM
+                                                # output head; pushed live into
+                                                # the head's runtime LoRA slot.
+    train_mtp: bool = False                     # adapt the MTP draft head
+                                                # passed as RealtimeQLoRA(...,
+                                                # mtp_model=...).
+    mtp_targets: Optional[list] = None          # leaves adapted inside the MTP
+                                                # head; None = default list +
+                                                # "fc".
+    mtp_loss_weight: float = 1.0                # head loss weight when the
+                                                # trunk trains alongside it.
+    serving_trunk: bool = False                 # head-only: take the trunk
+                                                # state from the inference
+                                                # forward (the only trunk that
+                                                # runs on a CPU-offloaded MoE
+                                                # load). Needs target_modules
+                                                # == [] and lora_head and/or
+                                                # train_mtp.
     compute_dtype: str = "bfloat16"             # "bfloat16" | "float16" | "float32"
     gradient_checkpointing: bool = True
     head_vocab_chunk: int = DEFAULT_VOCAB_CHUNK # LM-head loss in vocab-column
@@ -760,8 +811,21 @@ class RealtimeQLoRA:
         base_model_name_or_path: Optional[str] = None,
         render_prompt: Optional[Callable[[dict], Sequence[tuple]]] = None,
         vision=None,
+        mtp_model=None,
     ):
         self.config = config or RealtimeConfig()
+        # The loaded MTP draft head to TRAIN (config.train_mtp). Kept so
+        # attach_aux_models never parks the component an ingest trains.
+        if self.config.train_mtp and mtp_model is None and net is None:
+            raise ValueError("train_mtp needs the loaded MTP head: "
+                             "RealtimeQLoRA(..., mtp_model=draft_model)")
+        if self.config.serving_trunk and self.config.target_modules != [] \
+                and net is None:
+            raise ValueError(
+                "serving_trunk is head-only: set target_modules=[] (and "
+                "lora_head and/or train_mtp); trunk adapters need the "
+                "differentiable native forward")
+        self._mtp_model = mtp_model if self.config.train_mtp else None
         self.tokenizer = tokenizer
         self.render_segments = render_segments
         # Image service for image+text samples (see the module docstring for
@@ -788,6 +852,12 @@ class RealtimeQLoRA:
                 compute_dtype=self.config.torch_compute_dtype(),
                 gradient_checkpointing=self.config.gradient_checkpointing,
                 head_vocab_chunk=self.config.head_vocab_chunk,
+                lora_head=self.config.lora_head,
+                mtp_model=self._mtp_model,
+                mtp_targets=(self.config.mtp_targets
+                             if self._mtp_model is not None else None),
+                mtp_loss_weight=self.config.mtp_loss_weight,
+                serving_trunk=self.config.serving_trunk,
             )
         self.net = net
         self.net.train()
@@ -899,6 +969,11 @@ class RealtimeQLoRA:
         table after every ingest anyway."""
         for model in models:
             if model is None:
+                continue
+            if model is self._mtp_model:
+                # The MTP head being TRAINED (config.train_mtp) has to stay in
+                # VRAM for the training forwards; hosts pass their draft model
+                # here unconditionally, so skip it rather than refuse.
                 continue
             self._aux_parkers.append(ModelParker(model))
 
@@ -1077,6 +1152,18 @@ class RealtimeQLoRA:
             examples = [e for e in encoded
                         if e is not None and (e["kind"] != "sft" or e["input_ids"])]
             skipped = len(encoded) - len(examples)
+            if cfg.lora_head or cfg.train_mtp:
+                kinds = sorted({e["kind"] for e in examples} - {"sft"})
+                if kinds:
+                    raise ValueError(
+                        f"ingest: preference samples ({', '.join(kinds)}) are not "
+                        f"supported while a head trains (lora_head / train_mtp): "
+                        f"those objectives score sequences through the frozen LM "
+                        f"head. Ingest SFT samples, or train trunk targets only.")
+            if cfg.serving_trunk and any(e.get("images") for e in examples):
+                raise ValueError(
+                    "ingest: image samples are not supported with serving_trunk "
+                    "(the trunk state comes from a text-only inference forward)")
             img_n = sum(1 for e in examples if e.get("images"))
             img_tok = sum(f.n_tokens for e in examples
                           for _, f in e.get("images", ()))

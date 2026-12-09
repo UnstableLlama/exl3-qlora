@@ -196,6 +196,41 @@ python training/qlora_infer_native.py --model /path/to/exl3-model --adapter out/
   for server backends (e.g. tabbyAPI's `backends/exllamav3/model.py`); the
   `[integration]`-marked lines are the complete glue. CPU-tested in
   `tests/test_realtime.py`.
+  **Head-only training, and the inference CPU expert offload.** With an empty
+  `--targets` nothing in the trunk trains and it becomes a frozen feature
+  extractor (no checkpointing, no backward through the blocks) for whichever
+  head does: `--lora-head` (`RealtimeConfig.lora_head`) puts a low-rank
+  adapter on the LM output head, pushed into the head's runtime LoRA slot
+  after every ingest so generation follows; `--mtp --mtp-targets [LEAF ...]`
+  (`train_mtp` + `RealtimeQLoRA(..., mtp_model=draft_model)`) adapts the MTP
+  draft head the generator speculates with, which then stays in VRAM during
+  ingests instead of being parked. Both can be on at once, and either can
+  ride next to ordinary trunk targets. `--serving-trunk` (`serving_trunk`,
+  head-only runs only) goes one step further and takes the trunk's final-norm
+  state from the *inference* forward (`backbone.serving_final_state`, the
+  export hook the generator's MTP draft wiring already reads) instead of the
+  differentiable one. That is the only trunk forward that runs on a model
+  loaded with `EXL3_MOE_CPU_OFFLOAD` / `EXL3_MOE_CPU_SPLIT` -- the offloaded
+  experts are neither differentiable nor on the GPU, and a head-only run
+  needs neither -- so this is how realtime training works on a CPU-offloaded
+  MoE:
+  ```
+  EXL3_MOE_CPU_SPLIT=96 python training/realtime_chat.py --model M \
+      --targets --lora-head --serving-trunk
+  ```
+  Limits: SFT samples only while a head trains (the preference objectives
+  score through the frozen head), text only and unpacked under
+  `--serving-trunk`, no decoder without a final RMSNorm there
+  (Qwen3.8-Flash-Next's stream-stack mixer), and the trained MTP head itself
+  must be GPU-resident. A fully trained head (`train_head`) has no runtime
+  form and is not offered on the realtime path. CPU-tested in
+  `tests/test_serving_trunk.py`: loss and head gradients through the serving
+  route equal the native route's on the same batch (exactly with an fp32
+  state, to rounding with the hook's fp16 one), against a plain-torch
+  stand-in for `Model.forward`. **Not yet box-validated** -- the real
+  inference forward needs the compiled extension; the on-box gate is a
+  same-batch loss comparison of `serving_trunk` on/off on a resident load,
+  then one ingest on a CPU-offloaded one.
 - `qlora_validate_native.py` — the correctness gates: compares the
   differentiable training forward against exllamav3's own inference forward.
   Run this FIRST on any new model/architecture.
@@ -460,7 +495,8 @@ acceptance rate drifts down; `--mtp-targets` retrains it.
   Qwen3.5/3.6 head (two pre-fc norms + `fc` over `[embedding | trunk state]`,
   N TransformerBlocks, final norm); the DeepSeek/GLM pre-norm-residual heads
   and the Qwen3.8 hyper-connection head are rejected loudly. Not wired into
-  the DDP / preference / EBFT trainers or the realtime coordinator; not
+  the DDP / preference / EBFT trainers; the realtime coordinator trains it
+  through `train_mtp` (see `realtime_chat.py` above). Not
   combinable with `--vision` image batches. **Not yet box-validated** -- the
   CPU test (`tests/test_native_llama.py`) checks the forward against an
   independent reference, the `--check-mtp` gate is the on-box proof.

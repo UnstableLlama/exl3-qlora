@@ -992,6 +992,90 @@ def test_internal_net_build_passes_head_vocab_chunk():
     print("internal net build passes head_vocab_chunk: OK")
 
 
+def test_head_only_config_reaches_the_net_build():
+    """lora_head / train_mtp / mtp_targets / serving_trunk travel from
+    RealtimeConfig into the coordinator's own NativeLlamaQLoRA build; the MTP
+    head is handed over only when it trains; and the combinations that cannot
+    work are refused before any model is touched."""
+    captured = []
+
+    class FakeNative(StubNet):
+        def __init__(self, model, **kw):
+            super().__init__()
+            captured.append(kw)
+
+    fake = types.ModuleType("exl3train.native_llama")
+    fake.NativeLlamaQLoRA = FakeNative
+    draft = object()
+    with patch.dict(sys.modules, {"exl3train.native_llama": fake}):
+        RealtimeQLoRA(None, StubTokenizer(), RealtimeConfig())
+        kw = captured[-1]
+        assert kw["lora_head"] is False and kw["serving_trunk"] is False
+        assert kw["mtp_model"] is None and kw["mtp_targets"] is None
+
+        # A draft model passed without train_mtp is NOT trained.
+        RealtimeQLoRA(None, StubTokenizer(), RealtimeConfig(), mtp_model=draft)
+        assert captured[-1]["mtp_model"] is None
+
+        cfg = RealtimeConfig(target_modules=[], lora_head=True, train_mtp=True,
+                             mtp_targets=["fc", "q_proj"], mtp_loss_weight=0.5,
+                             serving_trunk=True)
+        RealtimeQLoRA(None, StubTokenizer(), cfg, mtp_model=draft)
+        kw = captured[-1]
+        assert kw["target_modules"] == [] and kw["lora_head"] is True
+        assert kw["mtp_model"] is draft and kw["mtp_targets"] == ["fc", "q_proj"]
+        assert kw["mtp_loss_weight"] == 0.5 and kw["serving_trunk"] is True
+
+        for bad, match in (
+                (RealtimeConfig(train_mtp=True), "mtp_model"),
+                (RealtimeConfig(serving_trunk=True, lora_head=True), "head-only"),
+                (RealtimeConfig(serving_trunk=True, lora_head=True,
+                                target_modules=["q_proj"]), "head-only")):
+            try:
+                RealtimeQLoRA(None, StubTokenizer(), bad)
+            except ValueError as e:
+                assert match in str(e), str(e)
+            else:
+                raise AssertionError(f"expected ValueError matching {match!r}")
+    assert RealtimeConfig.from_dict(cfg.to_dict()) == cfg
+    print("head-only config reaches the net build: OK")
+
+
+def test_trained_mtp_head_is_never_parked():
+    """attach_aux_models skips the MTP head an ingest trains (it must stay in
+    VRAM for the training forwards) but still parks the other components."""
+    draft, tower = StubAuxModel(["cpu"]), StubAuxModel(["cpu"])
+    rt = make_rt(RealtimeConfig(train_mtp=True, target_modules=[]), mtp_model=draft)
+    rt.attach_aux_models(draft, None, tower)
+    assert [p.model for p in rt._aux_parkers] == [tower]
+    # Without train_mtp the same draft model is an ordinary aux component.
+    rt = make_rt(RealtimeConfig(), mtp_model=draft)
+    rt.attach_aux_models(draft, tower)
+    assert [p.model for p in rt._aux_parkers] == [draft, tower]
+    print("trained MTP head is never parked: OK")
+
+
+def test_head_only_ingest_refuses_preference_samples():
+    """The DPO / KTO objectives score through the frozen LM head, so a
+    head-training run refuses them up front -- before anything is parked or
+    trained -- while SFT samples go through."""
+    for cfg in (RealtimeConfig(lora_head=True, target_modules=[]),
+                RealtimeConfig(train_mtp=True, target_modules=[])):
+        net = StubNet()
+        rt = make_rt(cfg, net=net)
+        pair = {"prompt_ids": [1, 2, 3], "chosen_ids": [4, 5], "rejected_ids": [6]}
+        try:
+            rt.ingest([{"text": "abc"}, pair])
+        except ValueError as e:
+            assert "preference samples (dpo)" in str(e), str(e)
+        else:
+            raise AssertionError("expected the preference sample to be refused")
+        assert net.seen == [] and rt.step == 0
+        stats = rt.ingest([{"text": "abc"}, {"text": "defg"}])
+        assert stats["sft_samples"] == 2 and len(net.seen) == 2
+    print("head-only ingest refuses preference samples: OK")
+
+
 def test_unload_reload():
     net = StubNet()
     rt = make_rt(net=net)
@@ -1637,6 +1721,9 @@ if __name__ == "__main__":
     test_cache_offload_in_ingest()
     test_cache_offload_with_aux_parked_draft()
     test_internal_net_build_passes_head_vocab_chunk()
+    test_head_only_config_reaches_the_net_build()
+    test_trained_mtp_head_is_never_parked()
+    test_head_only_ingest_refuses_preference_samples()
     test_unload_reload()
     test_vision_encode_sft()
     test_vision_mrope_batch()

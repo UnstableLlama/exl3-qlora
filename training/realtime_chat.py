@@ -83,6 +83,20 @@ tower is an aux component: parked out of VRAM for each ingest's training
 forwards (after the samples' features are encoded), restored for serving.
 --vision is not combinable with --mtp (the generator refuses image
 embeddings while drafting).
+
+Head-only training (--lora-head, --mtp-targets, --serving-trunk): with
+`--targets` given EMPTY nothing in the trunk trains. `--lora-head` adapts the
+LM output head (live in generation after every ingest); `--mtp --mtp-targets`
+adapts the MTP draft head the generator speculates with, which then stays in
+VRAM during ingests instead of being parked. `--serving-trunk` (head-only
+runs) takes the trunk state from the inference forward, which is the one
+trunk that runs on a model loaded with the inference CPU expert offload
+(EXL3_MOE_CPU_OFFLOAD / EXL3_MOE_CPU_SPLIT in the environment):
+
+    EXL3_MOE_CPU_SPLIT=96 python training/realtime_chat.py --model M \
+        --targets --lora-head --serving-trunk
+
+Head-only ingests take SFT samples only (no /good, /bad or preference rows).
 """
 
 import argparse
@@ -117,6 +131,20 @@ def parse_args():
     p.add_argument("--targets", nargs="*", default=None,
                    help="LoRA target modules (default: all attn+mlp proj; "
                         "exclude k_proj/v_proj for an adapter-free KV cache)")
+    p.add_argument("--lora-head", action="store_true",
+                   help="also train a low-rank adapter on the LM OUTPUT head "
+                        "(pushed live into generation). With an empty "
+                        "--targets this is head-only training")
+    p.add_argument("--mtp-targets", nargs="*", default=None, metavar="LEAF",
+                   help="TRAIN the --mtp head: leaves adapted inside it (bare "
+                        "flag = the default attn+mlp list + fc). The head then "
+                        "stays in VRAM during ingests")
+    p.add_argument("--serving-trunk", action="store_true",
+                   help="head-only runs (--targets empty, --lora-head and/or "
+                        "--mtp-targets): take the trunk state from the "
+                        "inference forward instead of the differentiable one. "
+                        "Required on a CPU-offloaded MoE load "
+                        "(EXL3_MOE_CPU_OFFLOAD / EXL3_MOE_CPU_SPLIT)")
     p.add_argument("--lr", type=float, default=1e-4,
                    help="constant learning rate (SFT default 1e-4; preference "
                         "training usually wants 5e-6 .. 5e-5)")
@@ -211,6 +239,12 @@ def main():
     model.load(progressbar=True)
     tokenizer = Tokenizer.from_config(config)
     draft_model, draft_cache = None, None
+    if args.mtp_targets is not None and not args.mtp:
+        raise SystemExit(" !! --mtp-targets trains the MTP head: add --mtp to load it")
+    if args.serving_trunk and (args.targets != [] or not (
+            args.lora_head or args.mtp_targets is not None)):
+        raise SystemExit(" !! --serving-trunk is head-only: pass an empty --targets "
+                         "plus --lora-head and/or --mtp-targets")
     if args.mtp:
         if "mtp" not in config.model_classes:
             raise SystemExit(f" !! --mtp: {config.architecture} does not "
@@ -264,6 +298,11 @@ def main():
         model, tokenizer,
         RealtimeConfig(
             r=args.r, alpha=args.alpha, target_modules=args.targets,
+            lora_head=args.lora_head,
+            train_mtp=args.mtp_targets is not None,
+            # a bare --mtp-targets = the default list (+ fc)
+            mtp_targets=args.mtp_targets or None,
+            serving_trunk=args.serving_trunk,
             lr=args.lr, batch_size=args.batch, grad_accum=args.grad_accum,
             seq_len=args.seq_len, checkpoint_dir=args.checkpoint_dir,
             **({} if args.head_vocab_chunk is None
@@ -286,6 +325,7 @@ def main():
         render_segments=render_segments,
         render_prompt=render_prompt,
         base_model_name_or_path=args.model,
+        mtp_model=draft_model if args.mtp_targets is not None else None,
         vision=vdata)                # [integration] image samples train
                                      # with the pixels; None refuses them
     rt.attach_generator(generator)   # page table reset on every adapter update
@@ -294,7 +334,10 @@ def main():
     # ingest's image features are encoded), restored after.
     rt.attach_aux_models(draft_model, encoder.model if encoder else None)
     print(f" -- realtime adapter: {rt.net.num_trainable():,} trainable params, "
-          f"lr {rt.lr:g}, targets {' '.join(rt.net.target_modules)}")
+          f"lr {rt.lr:g}, targets {' '.join(rt.net.target_modules) or '(none)'}"
+          f"{', lora_head' if args.lora_head else ''}"
+          f"{', mtp ' + ' '.join(rt.net.mtp_target_modules) if args.mtp_targets is not None else ''}"
+          f"{', serving trunk' if args.serving_trunk else ''}")
     if vdata is not None:
         vdata.mrope = bool(rt.net.has_mrope)
         print(f" -- vision tower loaded on {encoder.device} (frozen); "
