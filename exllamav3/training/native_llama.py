@@ -110,6 +110,7 @@ from .qlora_linear import EXL3LoRAFunction, EXL3LoRAHadFunction, init_lora_a_
 from .expert_bank import build_bank
 from .fused_ce import (
     fused_linear_cross_entropy, fused_linear_cross_entropy_vocab_chunked,
+    fused_linear_topk_kl, fused_linear_topk_kl_vocab_chunked,
     DEFAULT_CHUNK, DEFAULT_VOCAB_CHUNK, IGNORE_INDEX,
 )
 from .gdn import (
@@ -753,6 +754,17 @@ class DiffLinear(nn.Module):
         # reconstruct kernel emits it directly and suh/svh/had are pre-cast
         # once, so the Function's per-call .to() casts are all no-ops.
         self._trellis_parts = backbone.frozen_trellis_parts(linear, compute_dtype)
+        self._had = None
+        if self._trellis_parts is not None:
+            suh = self._trellis_parts[1]
+            self._had = backbone.hadamard_128(suh.device, suh.dtype)
+
+    def refresh_frozen_base(self) -> None:
+        """Rebuild cached frozen-weight handles (``_trellis_parts``, ``_had``)
+        after the wrapped native ``Linear``'s inner weight was swapped/reloaded
+        in place (e.g. ``bake_mtp``)."""
+        self._trellis_parts = backbone.frozen_trellis_parts(
+            self.linear, self.compute_dtype)
         self._had = None
         if self._trellis_parts is not None:
             suh = self._trellis_parts[1]
@@ -3083,6 +3095,7 @@ class NativeLlamaQLoRA(nn.Module):
         seg_ids: Optional[torch.Tensor] = None,
         mm: Optional[dict] = None,
         mtp: bool = False,
+        trunk_hidden: Optional[torch.Tensor] = None,
     ):
         """Return final-norm hidden states ``[b, t, d]`` in fp32 -- the LM head's
         INPUT: on an arch with a head logit pre-scale (MuseGlimmer's
@@ -3111,12 +3124,27 @@ class NativeLlamaQLoRA(nn.Module):
         head's prediction of token ``i+1`` (see :meth:`_forward_mtp`). When
         nothing outside the head trains (``trunk_trainable()`` False) the trunk
         runs under ``no_grad``: no checkpointing, no saved activations -- it is
-        a frozen feature extractor for the head."""
+        a frozen feature extractor for the head.
+
+        ``trunk_hidden`` (optional ``[b, t, d]``): pre-captured UNSCALED
+        final-norm trunk state (e.g. buffered from live serving). When given
+        and nothing in the trunk trains, skips the trunk forward completely
+        and feeds this state straight into the LM head / MTP head."""
         if mtp and self.mtp is None:
             raise ValueError("forward(mtp=True) but no MTP head is attached")
         if mtp and mm is not None:
             raise ValueError("MTP head training is not supported on image batches (mm)")
-        if getattr(self, "serving_trunk", False):
+        if trunk_hidden is not None:
+            if mm is not None:
+                raise ValueError("trunk_hidden is not supported on image batches (mm)")
+            if self.trunk_needs_grad():
+                raise ValueError(
+                    "trunk_hidden cannot be used while the trunk trains "
+                    "(target_modules / embeddings need gradients through the trunk)")
+            with torch.no_grad():
+                hidden, ctx = self._build_trunk_ctx_from_state(
+                    input_ids, trunk_hidden, attention_mask, position_ids, seg_ids)
+        elif getattr(self, "serving_trunk", False):
             # Head-only over the inference forward: the trunk state comes from
             # model.forward (frozen by construction -- no trunk entries exist).
             with torch.no_grad():
@@ -3689,6 +3717,61 @@ class NativeLlamaQLoRA(nn.Module):
             hidden = hidden * self.head_pre_scale
         return hidden, ctx
 
+    def _build_trunk_ctx_from_state(
+        self,
+        input_ids: torch.Tensor,
+        state: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+        seg_ids: Optional[torch.Tensor] = None,
+    ):
+        """Build the ``(hidden, ctx)`` pair expected by ``_forward_mtp`` and
+        ``_head_loss`` from a pre-computed UNSCALED final-norm trunk state
+        ``[b, t, d]`` (either exported by ``serving_final_state`` or supplied
+        directly via ``trunk_hidden``)."""
+        bsz, t = input_ids.shape
+        if state.dim() != 3 or tuple(state.shape[:2]) != (bsz, t):
+            raise ValueError(
+                f"trunk_hidden must have shape [{bsz}, {t}, hidden], "
+                f"got {tuple(state.shape)}")
+        if torch.is_inference(state):
+            state = state.clone()
+        state = backbone.to_device(state, self.device).float()        # [b, t, d]
+        dev = state.device
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(dev)
+        if seg_ids is not None:
+            seg_ids = seg_ids.to(dev)
+        if position_ids is None:
+            if attention_mask is not None:
+                position_ids = (attention_mask.long().cumsum(-1) - 1).clamp_min(0)
+            else:
+                position_ids = torch.arange(t, device=dev).unsqueeze(0).expand(bsz, t)
+        else:
+            position_ids = position_ids.to(dev)
+        mem_eff = (self._flash_ok and state.is_cuda
+                   and self.compute_dtype in (torch.float16, torch.bfloat16))
+        bias_cache: dict = {}
+
+        def get_bias(window, bdev):
+            key = (int(window), str(bdev))
+            b = bias_cache.get(key)
+            if b is None:
+                am = attention_mask.to(bdev) if attention_mask is not None else None
+                sg = seg_ids.to(bdev) if seg_ids is not None else None
+                b = self._attn_bias(am, t, bdev, torch.float32, window, seg_ids=sg)
+                bias_cache[key] = b
+            return b
+
+        pack_ctx = self._build_pack_context(seg_ids, attention_mask, bsz, t, dev) if (
+            seg_ids is not None and mem_eff) else None
+        ctx = {"mem_eff": mem_eff, "get_bias": get_bias, "pack_ctx": pack_ctx,
+               "attention_mask": attention_mask, "seg_ids": seg_ids,
+               "input_ids": input_ids, "trunk_state": state,
+               "position_ids": position_ids}
+        hidden = state * self.head_pre_scale if self.head_pre_scale != 1.0 else state
+        return hidden, ctx
+
     def _forward_trunk_serving(
         self,
         input_ids: torch.Tensor,
@@ -3716,41 +3799,13 @@ class NativeLlamaQLoRA(nn.Module):
         if position_ids is not None:
             raise ValueError("serving_trunk: explicit position_ids are not supported "
                              "-- the inference forward assigns its own positions")
-        bsz, t = input_ids.shape
         if attention_mask is not None:
             am = attention_mask.bool()
             if bool((am[:, 1:] & ~am[:, :-1]).any()):
                 raise ValueError("serving_trunk: batches must be RIGHT-padded (a real "
                                  "token follows a pad in this attention_mask)")
         state = backbone.serving_final_state(self.model, self.final_norm, input_ids)
-        state = backbone.to_device(state, self.device).float()        # [b, t, d]
-        dev = state.device
-        if attention_mask is not None:
-            attention_mask = attention_mask.to(dev)
-            position_ids = (attention_mask.long().cumsum(-1) - 1).clamp_min(0)
-        else:
-            position_ids = torch.arange(t, device=dev).unsqueeze(0).expand(bsz, t)
-        mem_eff = (self._flash_ok and state.is_cuda
-                   and self.compute_dtype in (torch.float16, torch.bfloat16))
-        bias_cache: dict = {}
-
-        def get_bias(window, bdev):
-            key = (int(window), str(bdev))
-            b = bias_cache.get(key)
-            if b is None:
-                am = attention_mask.to(bdev) if attention_mask is not None else None
-                b = self._attn_bias(am, t, bdev, torch.float32, window)
-                bias_cache[key] = b
-            return b
-
-        # The attention context the MTP head's blocks read (same keys as the
-        # native trunk's; no packing, no image spans).
-        ctx = {"mem_eff": mem_eff, "get_bias": get_bias, "pack_ctx": None,
-               "attention_mask": attention_mask, "seg_ids": None,
-               "input_ids": input_ids, "trunk_state": state,
-               "position_ids": position_ids}
-        hidden = state * self.head_pre_scale if self.head_pre_scale != 1.0 else state
-        return hidden, ctx
+        return self._build_trunk_ctx_from_state(input_ids, state, attention_mask)
 
     def _forward_mtp(self, input_ids: torch.Tensor, ctx: dict) -> torch.Tensor:
         """The MTP head's differentiable forward, reproducing the inference
@@ -3868,8 +3923,14 @@ class NativeLlamaQLoRA(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         seg_ids: Optional[torch.Tensor] = None,
         mm: Optional[dict] = None,
+        trunk_hidden: Optional[torch.Tensor] = None,
+        topk_ids: Optional[torch.Tensor] = None,
+        topk_logprobs: Optional[torch.Tensor] = None,
+        kl_alpha: float = 1.0,
+        kl_temperature: float = 1.0,
     ) -> torch.Tensor:
-        """Shifted causal-LM cross-entropy.
+        """Shifted causal-LM cross-entropy (or top-K KL distillation when
+        ``topk_ids`` + ``topk_logprobs`` are supplied).
 
         Frozen head: the streaming fused head (never materializes ``[tokens,
         vocab]``), which also applies any final-logit softcap (Gemma2) in-tile.
@@ -3884,18 +3945,37 @@ class NativeLlamaQLoRA(nn.Module):
         token, which is always a masked (-100) prompt token, so it contributes no
         loss. ``mm`` is the image splice (see :meth:`forward`).
 
+        ``trunk_hidden`` (optional ``[b, t, d]``): pre-captured unscaled
+        final-norm trunk state (skips the trunk forward on head-only runs).
+
+        ``topk_ids`` / ``topk_logprobs`` (optional ``[b, t, K]``, aligned with
+        ``labels`` so position ``t`` is the target distribution for predicting
+        ``labels[:, t]``): top-K logit distillation with exact full-vocab
+        normalization. ``kl_alpha`` blends ``(1 - kl_alpha) * CE + kl_alpha * KL``
+        (default 1.0 = pure KL in a single head pass).
+
         With an MTP head attached the head's next-token loss (its state at
-        ``i`` vs label ``i+1`` -- the same shifted CE through the same LM head)
+        ``i`` vs label ``i+1`` -- the same shifted CE/KL through the same LM head)
         is added: ``trunk + mtp_loss_weight * mtp`` while the trunk trains,
         the head's loss ALONE when it doesn't (``trunk_trainable()`` False --
         the trunk's loss is then a constant, and skipping it saves a head
         pass). The components land in ``last_losses`` for logging."""
+        if (topk_ids is None) != (topk_logprobs is None):
+            raise ValueError("topk_ids and topk_logprobs must be provided together")
         if self.mtp is None:
-            hidden = self.forward(input_ids, attention_mask, position_ids, seg_ids, mm=mm)
-            return self._head_loss(hidden, labels, chunk, ignore_index)
+            hidden = self.forward(input_ids, attention_mask, position_ids, seg_ids,
+                                  mm=mm, trunk_hidden=trunk_hidden)
+            return self._head_loss(
+                hidden, labels, chunk, ignore_index,
+                topk_ids=topk_ids, topk_logprobs=topk_logprobs,
+                kl_alpha=kl_alpha, kl_temperature=kl_temperature)
         hidden, mtp_hidden = self.forward(input_ids, attention_mask, position_ids,
-                                          seg_ids, mm=mm, mtp=True)
-        mtp_loss = self._head_loss(mtp_hidden, labels, chunk, ignore_index)
+                                          seg_ids, mm=mm, mtp=True,
+                                          trunk_hidden=trunk_hidden)
+        mtp_loss = self._head_loss(
+            mtp_hidden, labels, chunk, ignore_index,
+            topk_ids=topk_ids, topk_logprobs=topk_logprobs,
+            kl_alpha=kl_alpha, kl_temperature=kl_temperature)
         if not self.trunk_trainable():
             self.last_losses = {"mtp": float(mtp_loss.detach())}
             return mtp_loss
@@ -3906,10 +3986,17 @@ class NativeLlamaQLoRA(nn.Module):
 
     def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor,
                    chunk: int = DEFAULT_CHUNK,
-                   ignore_index: int = IGNORE_INDEX) -> torch.Tensor:
-        """Shifted CE of a final-norm state ``[b, t, d]`` through the LM head
-        (frozen fused / chunked heads, or the trainable/LoRA head) -- the
-        trunk's state or the MTP head's, which share the head."""
+                   ignore_index: int = IGNORE_INDEX,
+                   topk_ids: Optional[torch.Tensor] = None,
+                   topk_logprobs: Optional[torch.Tensor] = None,
+                   kl_alpha: float = 1.0,
+                   kl_temperature: float = 1.0) -> torch.Tensor:
+        """Shifted CE (and/or top-K KL distillation) of a final-norm state
+        ``[b, t, d]`` through the LM head (frozen fused / chunked heads, or
+        the trainable/LoRA head) -- the trunk's state or the MTP head's, which
+        share the head."""
+        use_kl = topk_ids is not None and kl_alpha > 0.0
+        use_ce = (not use_kl) or (kl_alpha < 1.0)
         # Materialize logits only at supervised positions when the head trains
         # (train_head OR lora_head) -- the fused heads are frozen-head only (no
         # weight/LoRA gradient). Memory scales with the supervised token count.
@@ -3987,7 +4074,21 @@ class NativeLlamaQLoRA(nn.Module):
                 # tanh_'s backward uses its own output, which the final
                 # out-of-place scalar mul leaves unmodified.
                 logits = logits.div_(self.final_softcap).tanh_() * self.final_softcap
-            return F.cross_entropy(logits, lbl[valid].to(w.device))
+            ce_loss = F.cross_entropy(logits, lbl[valid].to(w.device)) if use_ce else None
+            if not use_kl:
+                return ce_loss
+            t_ids = topk_ids[:, 1:, :].reshape(-1, topk_ids.shape[-1])[valid.to(topk_ids.device)].to(w.device).long()
+            t_lp = topk_logprobs[:, 1:, :].reshape(-1, topk_logprobs.shape[-1])[valid.to(topk_logprobs.device)].to(w.device, torch.float32)
+            temp = float(kl_temperature)
+            zt = logits.float() / temp if temp != 1.0 else logits.float()
+            log_q = F.log_softmax(t_lp / temp if temp != 1.0 else t_lp, dim=-1)
+            q = torch.exp(log_q)
+            lse = torch.logsumexp(zt, dim=-1)
+            tgt_zt = zt.gather(-1, t_ids.clamp(0, zt.shape[-1] - 1))
+            kl_loss = ((temp * temp) * ((q * log_q).sum(-1) + lse - (q * tgt_zt).sum(-1))).mean()
+            if ce_loss is None:
+                return kl_loss
+            return (1.0 - kl_alpha) * ce_loss + kl_alpha * kl_loss
         # The fused head matmuls hidden against the frozen head weight, which
         # lives on the head's device; co-locate them (no-op single-device).
         hidden = backbone.to_device(hidden, self._head_device)
@@ -3996,19 +4097,44 @@ class NativeLlamaQLoRA(nn.Module):
         # full [hidden, vocab] weight is never built at once (frees the output card
         # for big vocabs). Falls through to the single-shot fused head when off or
         # when the head can't slice.
-        if self.head_vocab_chunk > 0 and self._head_slice is not None:
+        use_chunked = self.head_vocab_chunk > 0 and self._head_slice is not None
+        ce_loss = None
+        if use_ce:
+            if use_chunked:
+                slice_fn, vocab_size, granularity = self._head_slice
+                ce_loss = fused_linear_cross_entropy_vocab_chunked(
+                    hidden, slice_fn, labels, vocab_size,
+                    vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
+                    ignore_index=ignore_index, granularity=granularity, shift=True,
+                    softcap=self.final_softcap,
+                )
+            else:
+                ce_loss = fused_linear_cross_entropy(
+                    hidden, self.lm_head_weight_fn(), labels,
+                    chunk=chunk, ignore_index=ignore_index, shift=True,
+                    softcap=self.final_softcap,
+                )
+        if not use_kl:
+            return ce_loss
+        t_ids = topk_ids.to(hidden.device)
+        t_lp = topk_logprobs.to(hidden.device)
+        if use_chunked:
             slice_fn, vocab_size, granularity = self._head_slice
-            return fused_linear_cross_entropy_vocab_chunked(
-                hidden, slice_fn, labels, vocab_size,
+            kl_loss = fused_linear_topk_kl_vocab_chunked(
+                hidden, slice_fn, labels, t_ids, t_lp, vocab_size,
                 vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
                 ignore_index=ignore_index, granularity=granularity, shift=True,
-                softcap=self.final_softcap,
+                softcap=self.final_softcap, temperature=kl_temperature,
             )
-        return fused_linear_cross_entropy(
-            hidden, self.lm_head_weight_fn(), labels,
-            chunk=chunk, ignore_index=ignore_index, shift=True,
-            softcap=self.final_softcap,
-        )
+        else:
+            kl_loss = fused_linear_topk_kl(
+                hidden, self.lm_head_weight_fn(), labels, t_ids, t_lp,
+                chunk=chunk, ignore_index=ignore_index, shift=True,
+                softcap=self.final_softcap, temperature=kl_temperature,
+            )
+        if ce_loss is None:
+            return kl_loss
+        return (1.0 - kl_alpha) * ce_loss + kl_alpha * kl_loss
 
     # --- EBFT feature taps ---------------------------------------------------
 

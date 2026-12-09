@@ -230,7 +230,44 @@ python training/qlora_infer_native.py --model /path/to/exl3-model --adapter out/
   stand-in for `Model.forward`. **Not yet box-validated** -- the real
   inference forward needs the compiled extension; the on-box gate is a
   same-batch loss comparison of `serving_trunk` on/off on a resident load,
-  then one ingest on a CPU-offloaded one.
+  then one ingest on a CPU-offloaded one. Head-only runs also skip main
+  trunk KV-cache invalidation on adapter updates (so with
+  `--no-cache-offload` / `offload_cache_when_training=False`, prefix-cached
+  pages survive ingests untouched).
+  **Continual MTP adaptation & idle EXL3 baking (`ContinualMTP`, `bake_mtp`).**
+  An MTP draft head can continuously adapt to live serving traffic with zero
+  output-quality risk (speculative decoding verifies every drafted token) and
+  periodically bake its adapter back into EXL3 weights so inference runs
+  pure native kernels with zero runtime LoRA overhead:
+  - *Drop-in generator capture (`exllamav3.training.ContinualMTP`):*
+    `cmtp.attach_generator(generator)` installs a lightweight observer on
+    `Generator` (no-op when unset, zero host-side state plumbing) that taps
+    each completed generation's tokens, assistant-only mask, cached
+    `trunk_hidden` (`export_states`, skipping the trunk completely during
+    idle training), optional top-K target logits (`capture_topk` for
+    streaming full-vocab-normalized KL distillation via
+    `fused_linear_topk_kl` / `fused_linear_topk_kl_vocab_chunked`), and
+    per-job draft acceptance stats. Long (50k+) agentic sessions are
+    automatically tail-cropped to `max_window_tokens` while keeping full-50k
+    trunk representations inside `trunk_hidden`; turns sit in a byte-bounded
+    host-RAM ring buffer with rejection-weighted replay.
+  - *ReLoRA-style idle baking (`rt.bake_mtp()` / `exllamav3.training.mtp_bake`):*
+    Merges adapted MTP LoRA deltas into clean fp32 host-RAM masters (never
+    re-quantizing a previously baked quant, eliminating generational drift;
+    persisted as `mtp_master.safetensors`), quantizes them with EXL3's
+    calibration-free trellis encoder (`quantize_exl3`), writes an atomic
+    standalone `mtp.safetensors` overlay, hot-swaps `draft_model` in VRAM
+    (rebuilding all C++ `BC_*` handles), resets MTP LoRA weights + Adam
+    moments, and clears MTP runtime LoRA slots. On restart, call
+    `load_baked_mtp(config, path)` before `draft_model.load(...)`.
+  - *Self-stabilizing idle hook:* `cmtp.step_idle()` runs an idle training
+    burst, auto-bakes every `bake_every_steps`, and monitors post-bake
+    rolling acceptance rate via `MTPAcceptanceWatchdog` — automatically
+    calling `rt.rollback_mtp()` (to the previous overlay or bit-exact base
+    shards) if acceptance regresses. Demo flags on `realtime_chat.py`:
+    `--continual-mtp`, `--mtp-capture-topk K`, `--mtp-bake-dir DIR`,
+    `--mtp-overlay PATH`, and `/mtp-idle`, `/bake-mtp`, `/rollback-mtp`.
+    CPU-tested in `tests/test_continual_mtp.py` (**not yet GPU box-validated**).
 - `qlora_validate_native.py` — the correctness gates: compares the
   differentiable training forward against exllamav3's own inference forward.
   Run this FIRST on any new model/architecture.

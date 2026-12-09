@@ -203,6 +203,19 @@ def parse_args():
                         "is parked out of VRAM during every ingest and "
                         "restored for serving (--no-aux-offload to keep it "
                         "resident)")
+    p.add_argument("--mtp-overlay", default=None,
+                   help="path to a previously baked mtp.safetensors overlay "
+                        "to load on top of the base checkpoint's MTP head")
+    p.add_argument("--mtp-bake-dir", default=None,
+                   help="directory for versioned /bake-mtp EXL3 overlays "
+                        "and clean fp32 host-RAM masters")
+    p.add_argument("--continual-mtp", action="store_true",
+                   help="attach ContinualMTP to the generator so completed "
+                        "replies automatically buffer trunk_hidden + draft "
+                        "acceptance stats for /mtp-idle training & baking")
+    p.add_argument("--mtp-capture-topk", type=int, default=0,
+                   help="with --continual-mtp: capture top-K target logits "
+                        "per assistant token for KL distillation (0 = hard CE)")
     p.add_argument("--no-aux-offload", action="store_true",
                    help="keep aux component models (the --mtp head, the "
                         "--vision tower) in VRAM during ingests instead of "
@@ -236,6 +249,10 @@ def main():
     # large (or CPU-offloaded MoE) model.
     if args.mtp_targets is not None and not args.mtp:
         raise SystemExit(" !! --mtp-targets trains the MTP head: add --mtp to load it")
+    if args.mtp_overlay and not args.mtp:
+        raise SystemExit(" !! --mtp-overlay needs --mtp")
+    if args.continual_mtp and args.mtp_targets is None:
+        raise SystemExit(" !! --continual-mtp needs --mtp --mtp-targets")
     if args.vision and args.mtp:
         raise SystemExit(" !! --vision is not combinable with --mtp (the "
                          "generator refuses image embeddings while drafting)")
@@ -257,6 +274,10 @@ def main():
         if "mtp" not in config.model_classes:
             raise SystemExit(f" !! --mtp: {config.architecture} does not "
                              f"define an MTP head")
+        if args.mtp_overlay:
+            from exllamav3.training import load_baked_mtp
+            n_ovr = load_baked_mtp(config, args.mtp_overlay)
+            print(f" -- loaded baked MTP overlay ({n_ovr} tensors): {args.mtp_overlay}")
         draft_model = Model.from_config(config, component="mtp")
         draft_cache = Cache(draft_model, max_num_tokens=args.cache_size)
         draft_model.load(progressbar=True)
@@ -314,6 +335,7 @@ def main():
                else {"head_vocab_chunk": args.head_vocab_chunk}),
             checkpoint_every=args.checkpoint_every,
             keep_checkpoints=args.keep_checkpoints,
+            mtp_bake_dir=args.mtp_bake_dir,
             offload_when_idle=not args.no_idle_offload,
             offload_aux_when_training=not args.no_aux_offload,
             offload_cache_when_training=not args.no_cache_offload,
@@ -338,6 +360,16 @@ def main():
     # are parked out of VRAM while each ingest trains (the tower after the
     # ingest's image features are encoded), restored after.
     rt.attach_aux_models(draft_model, encoder.model if encoder else None)
+    cmtp = None
+    if args.continual_mtp:
+        from exllamav3.training import ContinualMTP, ContinualMTPConfig
+        cmtp = ContinualMTP(rt, ContinualMTPConfig(
+            max_window_tokens=args.seq_len,
+            capture_topk=args.mtp_capture_topk,
+        ))
+        cmtp.attach_generator(generator)
+        print(f" -- continual MTP attached (window={args.seq_len}, "
+              f"capture_topk={args.mtp_capture_topk})")
     print(f" -- realtime adapter: {rt.net.num_trainable():,} trainable params, "
           f"lr {rt.lr:g}, targets {' '.join(rt.net.target_modules) or '(none)'}"
           f"{', lora_head' if args.lora_head else ''}"
@@ -486,6 +518,49 @@ def main():
             elif cmd == "/stats":
                 print(f" -- step {rt.step}, samples seen {rt.samples_seen}, "
                       f"lr {rt.lr:g}")
+                if cmtp is not None:
+                    st = cmtp.stats()
+                    wd = st["watchdog"]
+                    rate = (f"{wd['rolling_rate']*100:.1f}%"
+                            if wd["rolling_rate"] is not None else "n/a")
+                    print(f" -- continual MTP: buffered {st['buffered_turns']} "
+                          f"turn(s) ({st['buffered_bytes'] / (1 << 20):.1f} MiB), "
+                          f"accept {rate}, steps_since_bake {st['steps_since_bake']}")
+            elif cmd == "/bake-mtp":
+                try:
+                    rec = (cmtp.bake(out_path=rest or None)
+                           if cmtp is not None
+                           else rt.bake_mtp(out_path=rest or None))
+                    print(f" -- baked MTP #{rec['bake_id']}: {rec['num_linears']} "
+                          f"linear(s) in {rec['duration_s']:.2f}s"
+                          + (f" -> {rec['path']}" if rec.get("path") else " (in-memory)"))
+                except Exception as e:
+                    print(f" !! bake failed: {e}")
+            elif cmd == "/rollback-mtp":
+                try:
+                    rec = (cmtp.rollback(overlay_path=rest or None)
+                           if cmtp is not None
+                           else rt.rollback_mtp(overlay_path=rest or None))
+                    print(f" -- rolled back MTP -> {rec['rolled_back_to']}")
+                except Exception as e:
+                    print(f" !! rollback failed: {e}")
+            elif cmd == "/mtp-idle":
+                if cmtp is None:
+                    print(" !! /mtp-idle needs --continual-mtp")
+                    continue
+                res = cmtp.step_idle(force_train=True)
+                if res["rolled_back"] is not None:
+                    print(f" -- watchdog rolled back MTP -> "
+                          f"{res['rolled_back']['rolled_back_to']}")
+                if res["trained"] is not None:
+                    report(res["trained"])
+                elif res["rolled_back"] is None:
+                    print(" -- continual MTP buffer empty")
+                if res["baked"] is not None:
+                    b = res["baked"]
+                    print(f" -- auto-baked MTP #{b['bake_id']} in "
+                          f"{b['duration_s']:.2f}s"
+                          + (f" -> {b['path']}" if b.get("path") else ""))
             elif cmd == "/checkpoint":
                 try:
                     print(f" -- checkpoint: {rt.checkpoint()}")

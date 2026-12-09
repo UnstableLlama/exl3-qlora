@@ -352,6 +352,11 @@ class RealtimeConfig:
                                                 # "fc".
     mtp_loss_weight: float = 1.0                # head loss weight when the
                                                 # trunk trains alongside it.
+    mtp_kl_alpha: float = 1.0                   # top-K KL blend when samples
+                                                # carry topk_ids/topk_logprobs:
+                                                # (1-alpha)*CE + alpha*KL.
+    mtp_kl_temperature: float = 1.0             # distillation temperature for
+                                                # top-K KL (T^2-scaled).
     serving_trunk: bool = False                 # head-only: take the trunk
                                                 # state from the inference
                                                 # forward (the only trunk that
@@ -388,6 +393,10 @@ class RealtimeConfig:
     checkpoint_dir: Optional[str] = None
     checkpoint_every: int = 0                   # optimizer steps; 0 = manual only
     keep_checkpoints: int = 0                   # prune to newest N; 0 = keep all
+    mtp_bake_dir: Optional[str] = None          # optional dir for versioned
+                                                # bake_mtp() overlays + masters
+    keep_mtp_bakes: int = 0                     # prune bake subdirs to newest N;
+                                                # 0 = keep all
 
     # -- idle VRAM --
     offload_when_idle: bool = True              # park training state (fp32
@@ -472,6 +481,12 @@ class RealtimeConfig:
         if self.kto_loss not in KTO_LOSS_TYPES:
             raise ValueError(f"kto_loss must be one of {KTO_LOSS_TYPES}, "
                              f"got {self.kto_loss!r}")
+        if not (0.0 <= float(self.mtp_kl_alpha) <= 1.0):
+            raise ValueError(f"mtp_kl_alpha must be in [0, 1], "
+                             f"got {self.mtp_kl_alpha!r}")
+        if float(self.mtp_kl_temperature) <= 0.0:
+            raise ValueError(f"mtp_kl_temperature must be > 0, "
+                             f"got {self.mtp_kl_temperature!r}")
 
     @classmethod
     def from_dict(cls, d: dict) -> "RealtimeConfig":
@@ -877,6 +892,7 @@ class RealtimeQLoRA:
                                             # models parked during ingests
         self._cache_parkers: list = []      # (generator, CacheParker) for the
                                             # attached generators' KV caches
+        self._mtp_bake_state = None         # lazy MTPBakeState (mtp_bake.py)
 
         pad = getattr(tokenizer, "pad_token_id", None)
         if pad is None:
@@ -928,15 +944,27 @@ class RealtimeQLoRA:
         if tier is not None:
             tier.clear()
 
+    def _needs_trunk_cache_invalidation(self) -> bool:
+        """True when training updates the text trunk (or embeddings), which
+        makes cached trunk KV pages stale on every sync. Head-only runs
+        (``lora_head`` / ``train_mtp`` with ``target_modules=[]``) never alter
+        trunk KVs, so main-cache invalidation can be skipped."""
+        fn = getattr(self.net, "trunk_needs_grad", None)
+        return True if fn is None else bool(fn())
+
     def attach_generator(self, generator) -> None:
         """Wire a generator in: its cached state (page table, CPU page tier,
-        recurrent checkpoints) is invalidated on every adapter update (the
-        default cache-staleness answer), and ``ingest`` refuses to start while
-        it still has jobs in flight (belt and suspenders under the write lock).
-        A generator with a disk cache tier is refused: pages written there
-        outlive the process and are keyed by model, not adapter, so a later
-        run would restore KV computed through a stale adapter."""
-        if getattr(generator, "disk_page_cache", None) is not None:
+        recurrent checkpoints) is invalidated on every adapter update when the
+        trunk trains (skipped for head-only runs -- ``lora_head`` / ``train_mtp``
+        never alter trunk KVs, so with ``offload_cache_when_training=False``
+        prefix-cached pages survive ingests untouched), and ``ingest`` refuses
+        to start while it still has jobs in flight (belt and suspenders under
+        the write lock). A generator with a disk cache tier is refused while
+        the trunk trains: pages written there outlive the process and are keyed
+        by model, not adapter, so a later run would restore KV computed through
+        a stale adapter."""
+        needs_inv = self._needs_trunk_cache_invalidation()
+        if needs_inv and getattr(generator, "disk_page_cache", None) is not None:
             raise ValueError(
                 "RealtimeQLoRA cannot serve from a generator with a disk cache tier: "
                 "cached pages persist across processes and are not keyed by adapter, "
@@ -944,7 +972,8 @@ class RealtimeQLoRA:
                 "without disk_cache_dir."
             )
         self._generators.append(generator)
-        self.add_update_callback(lambda: self.invalidate_generator_cache(generator))
+        if needs_inv:
+            self.add_update_callback(lambda: self.invalidate_generator_cache(generator))
         for cache in (getattr(generator, "cache", None),
                       getattr(generator, "draft_cache", None)):
             if cache is not None:
@@ -1176,15 +1205,18 @@ class RealtimeQLoRA:
                         "duration_s": time.time() - t0, "lr": self.lr,
                         "checkpoints": []}
 
-            # Runs of consecutive same-kind samples: each kind takes a
-            # different forward and loss, so a kind change closes the current
+            # Runs of consecutive same-kind samples: each kind (and whether
+            # SFT samples carry cached trunk_hidden / topk distillation targets)
+            # takes a different forward/loss, so a change closes the current
             # micro-batch AND accumulation window. Order is still preserved.
             runs: list = []
             for e in examples:
-                if runs and runs[-1][0] == e["kind"]:
+                topk_k = int(e["topk_ids"].shape[-1]) if "topk_ids" in e else 0
+                rkey = (e["kind"], "trunk_hidden" in e, topk_k)
+                if runs and runs[-1][0] == rkey:
                     runs[-1][1].append(e)
                 else:
-                    runs.append((e["kind"], [e]))
+                    runs.append((rkey, [e]))
 
             # Aux component models (vision tower, MTP/draft head) leave VRAM
             # first, so the training state and activations land in the space
@@ -1197,7 +1229,7 @@ class RealtimeQLoRA:
                 self._restore_idle()
                 self.net.train()
 
-                for kind, run in runs:
+                for (kind, _, _), run in runs:
                     micro = [run[i:i + cfg.batch_size]
                              for i in range(0, len(run), cfg.batch_size)]
                     windows = [micro[i:i + cfg.grad_accum]
@@ -1230,8 +1262,13 @@ class RealtimeQLoRA:
 
                 self.opt.zero_grad(set_to_none=True)
                 self.sync_to_inference()
-                self._offload_idle()
             finally:
+                # Release grads and park training state BEFORE unparking caches
+                # and aux models: on a mid-ingest failure (e.g. OOM), freeing
+                # training VRAM first prevents cleanup itself from cascading
+                # into a second OOM. Both calls are idempotent on the happy path.
+                self.opt.zero_grad(set_to_none=True)
+                self._offload_idle()
                 self._unpark_caches()
                 self._unpark_aux()
 
@@ -1266,14 +1303,50 @@ class RealtimeQLoRA:
 
     # -- per-window training (gradients accumulate; the caller steps) --------
 
+    def _sft_extra_kwargs(self, mb: Sequence[dict], padded_len: int) -> dict:
+        """Collate optional per-sample ``trunk_hidden`` and ``topk_ids``/
+        ``topk_logprobs`` tensors for one SFT micro-batch (right-padded with
+        zeros to ``padded_len``). Empty dict when absent (stubs untouched)."""
+        kw: dict = {}
+        if all("trunk_hidden" in e for e in mb):
+            d = mb[0]["trunk_hidden"].shape[-1]
+            dtype = mb[0]["trunk_hidden"].dtype
+            th = torch.zeros((len(mb), padded_len, d), dtype=dtype)
+            for i, e in enumerate(mb):
+                h = e["trunk_hidden"]
+                if h.shape[-1] != d:
+                    raise ValueError(
+                        f"trunk_hidden width mismatch in batch: {h.shape[-1]} vs {d}")
+                th[i, :h.shape[0]] = h.to(dtype)
+            kw["trunk_hidden"] = th
+        if all("topk_ids" in e for e in mb):
+            k = mb[0]["topk_ids"].shape[-1]
+            tids = torch.zeros((len(mb), padded_len, k), dtype=torch.long)
+            tlp = torch.zeros((len(mb), padded_len, k), dtype=torch.float32)
+            for i, e in enumerate(mb):
+                ei, el = e["topk_ids"], e["topk_logprobs"]
+                if ei.shape[-1] != k:
+                    raise ValueError(
+                        f"topk K mismatch in batch: {ei.shape[-1]} vs {k}")
+                tids[i, :ei.shape[0]] = ei.long()
+                tlp[i, :el.shape[0]] = el.float()
+            kw["topk_ids"] = tids
+            kw["topk_logprobs"] = tlp
+            kw["kl_alpha"] = self.config.mtp_kl_alpha
+            kw["kl_temperature"] = self.config.mtp_kl_temperature
+        return kw
+
     def _train_window_sft(self, window: Sequence[list]) -> tuple:
         """Backward through one accumulation window of SFT micro-batches.
         Returns ``(window_loss, supervised_tokens, total_tokens)``."""
         batches = [collate(mb, self.pad_id) for mb in window]
-        extras = [self._mm_kwargs([e.get("images", ()) for e in mb],
-                                  [len(e["input_ids"]) for e in mb],
-                                  ids.shape[1])
-                  for mb, (ids, _, _) in zip(window, batches)]
+        extras = []
+        for mb, (ids, _, _) in zip(window, batches):
+            ex = self._mm_kwargs([e.get("images", ()) for e in mb],
+                                 [len(e["input_ids"]) for e in mb],
+                                 ids.shape[1])
+            ex.update(self._sft_extra_kwargs(mb, ids.shape[1]))
+            extras.append(ex)
         # Token-weighted accumulation (the offline trainer's --ga-loss token):
         # weight each micro-batch's mean loss by its share of the window's
         # supervised tokens, counted on the SHIFTED labels to match the CE
@@ -1544,7 +1617,34 @@ class RealtimeQLoRA:
             labels = list(sample.get("labels", ids))[:cfg.seq_len]
             if len(labels) != len(ids):
                 raise ValueError("labels length must match input_ids")
-            return {"kind": "sft", "input_ids": ids, "labels": labels}
+            ex = {"kind": "sft", "input_ids": ids, "labels": labels}
+            if sample.get("trunk_hidden") is not None:
+                th = torch.as_tensor(sample["trunk_hidden"]).detach()
+                if th.dim() == 3 and th.shape[0] == 1:
+                    th = th[0]
+                if th.dim() != 2 or th.shape[0] < len(ids):
+                    raise ValueError(
+                        f"trunk_hidden must be [T, d] (or [1, T, d]) with T >= {len(ids)}, "
+                        f"got {tuple(th.shape)}")
+                ex["trunk_hidden"] = th[:len(ids)].cpu()
+            has_ti = sample.get("topk_ids") is not None
+            has_tl = sample.get("topk_logprobs") is not None
+            if has_ti != has_tl:
+                raise ValueError("topk_ids and topk_logprobs must be provided together")
+            if has_ti:
+                ti = torch.as_tensor(sample["topk_ids"], dtype=torch.long).detach()
+                tl = torch.as_tensor(sample["topk_logprobs"], dtype=torch.float32).detach()
+                if ti.dim() == 3 and ti.shape[0] == 1:
+                    ti = ti[0]
+                if tl.dim() == 3 and tl.shape[0] == 1:
+                    tl = tl[0]
+                if ti.dim() != 2 or tl.shape != ti.shape or ti.shape[0] < len(ids) or ti.shape[1] < 1:
+                    raise ValueError(
+                        f"topk_ids/topk_logprobs must be matching [T, K] tensors with "
+                        f"T >= {len(ids)} and K >= 1, got {tuple(ti.shape)} / {tuple(tl.shape)}")
+                ex["topk_ids"] = ti[:len(ids)].cpu()
+                ex["topk_logprobs"] = tl[:len(ids)].cpu()
+            return ex
         if "prompt_ids" in sample and "chosen_ids" in sample and "rejected_ids" in sample:
             return self._fit_pair(list(sample["prompt_ids"]),
                                   list(sample["chosen_ids"]),
@@ -1762,3 +1862,134 @@ class RealtimeQLoRA:
             self.lr = self.config.lr
         self.sync_to_inference()
         self._offload_idle()
+
+    # -- MTP baking (merge + calibration-free EXL3 requant + hot-swap) --------
+
+    def _get_mtp_bake_state(self):
+        if self._mtp_bake_state is None:
+            from .mtp_bake import MTPBakeState
+            self._mtp_bake_state = MTPBakeState()
+        return self._mtp_bake_state
+
+    def bake_mtp(
+        self,
+        out_path: Optional[str] = None,
+        *,
+        bits: Optional[float] = None,
+        codebook: Optional[str] = None,
+        apply_out_scales: Optional[bool] = None,
+        include_unadapted: bool = False,
+        save_master: bool = True,
+        master_path: Optional[str] = None,
+        seed: int = 0,
+        lock_timeout: Optional[float] = None,
+        quantize_fn: Optional[Callable] = None,
+        reload_fn: Optional[Callable] = None,
+    ) -> dict:
+        """Merge trained MTP LoRA deltas into clean fp32 host-RAM masters,
+        requantize them with EXL3's calibration-free trellis encoder, save an
+        atomic ``mtp.safetensors`` overlay (when ``out_path`` or
+        ``config.mtp_bake_dir`` is set), hot-swap ``draft_model`` in VRAM with
+        zero runtime LoRA overhead, and reset the MTP adapters + optimizer
+        state.
+
+        Blocks under the write lock (in-flight inference drains first).
+        """
+        if not self.config.train_mtp or self._mtp_model is None:
+            raise ValueError(
+                "bake_mtp requires train_mtp=True and a loaded mtp_model")
+        from .mtp_bake import bake_mtp as _bake_mtp
+
+        bake_root = None
+        if out_path is None and self.config.mtp_bake_dir:
+            bake_root = self.config.mtp_bake_dir
+            os.makedirs(bake_root, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            bdir = os.path.join(bake_root, f"bake-{ts}-step{self.step}")
+            out_path = os.path.join(bdir, "mtp.safetensors")
+
+        state = self._get_mtp_bake_state()
+        with self._lock.write(lock_timeout):
+            self._wait_generators_idle()
+            self._restore_idle()
+            try:
+                rec = _bake_mtp(
+                    self.net,
+                    self._mtp_model,
+                    state,
+                    opt=self.opt,
+                    out_path=out_path,
+                    master_path=master_path,
+                    bits=bits,
+                    codebook=codebook,
+                    apply_out_scales=apply_out_scales,
+                    include_unadapted=include_unadapted,
+                    save_master=save_master,
+                    seed=seed,
+                    quantize_fn=quantize_fn,
+                    reload_fn=reload_fn,
+                    step=self.step,
+                    samples_seen=self.samples_seen,
+                )
+                # If nothing outside MTP trains, there are no live runtime
+                # LoRA slots left (pure baked EXL3 serving).
+                if not self._needs_trunk_cache_invalidation() and not self.config.lora_head:
+                    self._synced = False
+            finally:
+                self._offload_idle()
+
+        if bake_root and self.config.keep_mtp_bakes > 0:
+            dirs = sorted(
+                d for d in os.listdir(bake_root)
+                if d.startswith("bake-") and os.path.isdir(os.path.join(bake_root, d))
+            )
+            for stale in dirs[:-self.config.keep_mtp_bakes]:
+                shutil.rmtree(os.path.join(bake_root, stale), ignore_errors=True)
+        return rec
+
+    def rollback_mtp(
+        self,
+        overlay_path: Optional[str] = None,
+        *,
+        master_path: Optional[str] = None,
+        bits: Optional[float] = None,
+        codebook: Optional[str] = None,
+        lock_timeout: Optional[float] = None,
+        quantize_fn: Optional[Callable] = None,
+        reload_fn: Optional[Callable] = None,
+    ) -> dict:
+        """Roll back ``mtp_model`` to a previously baked ``overlay_path`` (or
+        to the original unbaked base weights when ``overlay_path is None``),
+        resetting MTP adapters, optimizer state, and runtime LoRA slots."""
+        if not self.config.train_mtp or self._mtp_model is None:
+            raise ValueError(
+                "rollback_mtp requires train_mtp=True and a loaded mtp_model")
+        from .mtp_bake import rollback_mtp as _rollback_mtp
+        state = self._get_mtp_bake_state()
+        if master_path is None and overlay_path is not None:
+            cand = os.path.join(
+                os.path.dirname(os.path.abspath(overlay_path)),
+                "mtp_master.safetensors")
+            if os.path.isfile(cand):
+                master_path = cand
+        with self._lock.write(lock_timeout):
+            self._wait_generators_idle()
+            self._restore_idle()
+            try:
+                rec = _rollback_mtp(
+                    self.net,
+                    self._mtp_model,
+                    state,
+                    opt=self.opt,
+                    overlay_path=overlay_path,
+                    master_path=master_path,
+                    bits=bits,
+                    codebook=codebook,
+                    quantize_fn=quantize_fn,
+                    reload_fn=reload_fn,
+                )
+                if not self._needs_trunk_cache_invalidation() and not self.config.lora_head:
+                    self._synced = False
+            finally:
+                self._offload_idle()
+        return rec
