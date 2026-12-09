@@ -1683,6 +1683,14 @@ def compute_even_split_budgets(model, config, margin_gb):
         if m.caps.get("prefer_cpu"):
             continue
         b = sum(config.stc.get_tensor_sizes(m.key))
+        # Not VRAM: a submodule that loads to host RAM / streams from disk (the
+        # PLE layer's hashed n-gram table, ~19 GB on Qwen4-35B-A3B)
+        b -= sum(sum(config.stc.get_tensor_sizes(sub.key)) for sub in m
+                 if sub is not m and sub.caps.get("prefer_cpu"))
+        # Not this module's: tensors of another top-level module keyed under
+        # this one's prefix (the PLE layer sits at "<block key>.ple")
+        b -= sum(sum(config.stc.get_tensor_sizes(o.key)) for o in model.modules
+                 if o is not m and o.key.startswith(m.key + "."))
         if b == 0 and m.caps.get("logits_output") and cpu_bytes:
             b = max(cpu_bytes)   # tied head: materialized from the embedding
         if m.caps.get("logits_output"):
