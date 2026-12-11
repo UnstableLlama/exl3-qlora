@@ -5,7 +5,7 @@ if TYPE_CHECKING:
     from .generator import Generator
 from ..constants import PAGE_SIZE
 import numpy as np
-from .pagetable import Sequence, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
+from .pagetable import Sequence, cache_salt_hash, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
 from .filter import Filter
 import random
 import time
@@ -71,6 +71,7 @@ class Job:
         embeddings: list[MMEmbedding] | None = None,
         max_rq_tokens: int | None = None,
         stop_on_loop: bool | dict | tuple = False,
+        cache_salt: str | None = None,
         rq_state: dict | None = None,
         memt_state: dict | None = None,
         memt_key: bytes | None = None,
@@ -159,6 +160,10 @@ class Job:
             a dict passes LoopDetector keyword arguments. The legacy (window_size, min_reps) tuple is accepted and
             treated as True; the detector has no fixed window. See generator/loop_detect.py for what is detected.
 
+        :param cache_salt:
+            Optional tenant/namespace salt mixed into page-0 prefix hashing. Jobs with different salts
+            never share cached KV pages (GPU, CPU, or disk tiers) or recurrent state checkpoints.
+
         :param rq_state:
             Internal, passed when job requeues itself
 
@@ -180,6 +185,8 @@ class Job:
         self.pagetable = None
         self.serial_number = None
         self.identifier = identifier
+        self.cache_salt = cache_salt
+        self.salt_hash = cache_salt_hash(cache_salt)
 
         self.max_skips = max_skips
         self.skips = 0
@@ -227,7 +234,7 @@ class Job:
                 "Input IDs cannot be empty."
             assert ids.shape[0] == 1, \
                 "input_ids must be [1, seq_len] tensor or list of [1, seq_len] tensors"
-            seq = Sequence(ids, seq_ids)
+            seq = Sequence(ids, seq_ids, salt_hash = self.salt_hash)
             self.sequences.append(seq)
         assert len(self.sequences) == 1, \
             "A job holds exactly one sequence (multi-sequence jobs are not supported)"
@@ -326,6 +333,10 @@ class Job:
                 self.memt_key = random_hash()
             for seq in self.sequences:
                 seq.hash_seed = self.memt_key
+                # The seed already makes the page chain private to this job, and a root page that
+                # links to a seed takes no salt (the hash ignores it, and the page table checks that
+                # only unlinked pages carry one)
+                seq.salt_hash = None
 
         # Pinned buffer for IDs during sampling, and its device-resident copy for the current step
         self.current_pinned_ids = None
@@ -692,7 +703,8 @@ class Job:
             last_hash = seq.hash_seed
 
         page_ids = seq.sequence_ids.torch_slice(page_idx * PAGE_SIZE, (page_idx + 1) * PAGE_SIZE)
-        new_hash = tensor_hash_checksum(page_ids, last_hash)
+        new_hash = tensor_hash_checksum(page_ids, last_hash, seq.salt_hash if page_idx == 0 else None)
+        page.salt_hash = seq.salt_hash if page_idx == 0 else None
 
         # A deferred page may already anchor a recurrent checkpoint, stashed under the hash it had when
         # the position crossed the boundary. Move it along so it stays findable under the final hash
@@ -713,6 +725,7 @@ class Job:
                         c.copy_page(c, page.page_index, other.page_index, PAGE_SIZE)
                 other.sequence.copy_(page_ids)
                 other.prev_hash = last_hash
+                other.salt_hash = seq.salt_hash if page_idx == 0 else None
                 other.kv_position = PAGE_SIZE
                 other.can_revert = False
             page.sub_ref()
@@ -1325,6 +1338,7 @@ class Job:
             embeddings = self.embeddings,
             max_rq_tokens = self.orig_max_rq_tokens,
             stop_on_loop = self.stop_on_loop,
+            cache_salt = self.cache_salt,
             rq_state = rq_state,
             memt_state = self.memt_state,
             memt_key = self.memt_key,
@@ -1598,6 +1612,8 @@ class Job:
                 for page in self.pagetable.all_pages:
                     if page.prev_hash != prev_hash or id(page) == id(seq.allocated_pages[p0]):
                         continue
+                    if p0 == 0 and page.salt_hash != seq.salt_hash:
+                        continue
                     match = ext.count_match_tensor(page.sequence, prefill_ids, page.kv_position)
                     if match > best_match:
                         best_match = match
@@ -1621,6 +1637,7 @@ class Job:
                             best_match,
                         )
                     page.prev_hash = best_match_page.prev_hash
+                    page.salt_hash = best_match_page.salt_hash
                     page.sequence[:, :best_match].copy_(prefill_ids[:, :best_match])
                     prefill_ids = prefill_ids[:, best_match:]
                     prefill_start += best_match
@@ -1765,8 +1782,10 @@ class Job:
                     page.kv_position = min(max(prefill_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
                     if local_idx == 0:
                         page.prev_hash = seq.hash_seed
+                        page.salt_hash = seq.salt_hash
                     else:
                         page.prev_hash = seq.allocated_pages[local_idx - 1].phash
+                        page.salt_hash = None
                     pf_a = max(local_idx * PAGE_SIZE, prefill_start)
                     pf_b = min(local_idx * PAGE_SIZE + PAGE_SIZE, prefill_end)
                     pfp_a = pf_a - local_idx * PAGE_SIZE

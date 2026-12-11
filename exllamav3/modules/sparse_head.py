@@ -235,35 +235,36 @@ class SparseHead:
         self.fused = self._fused_available
         if not self.fused or not torch.cuda.is_available():
             return
-        x = torch.randn((1, self.k), dtype = torch.half, device = self.device)
-        flush_elems = min(32 * 1024 * 1024, max(4 * 1024 * 1024, self.k * self.n_alloc))
-        flush = torch.empty((flush_elems,), dtype = torch.int32, device = self.device)
-        n_active = self.n_active
-        self.n_active = self.n_alloc
-        try:
-            def timed(fn, iters = 8):
-                for _ in range(2):
-                    fn()
-                torch.cuda.synchronize(self.device)
-                total_ms = 0.0
-                for _ in range(iters):
-                    flush.zero_()
-                    e0 = torch.cuda.Event(enable_timing = True)
-                    e1 = torch.cuda.Event(enable_timing = True)
-                    e0.record()
-                    fn()
-                    e1.record()
+        with torch.cuda.device(self.device):
+            x = torch.randn((1, self.k), dtype = torch.half, device = self.device)
+            flush_elems = min(32 * 1024 * 1024, max(4 * 1024 * 1024, self.k * self.n_alloc))
+            flush = torch.empty((flush_elems,), dtype = torch.int32, device = self.device)
+            n_active = self.n_active
+            self.n_active = self.n_alloc
+            try:
+                def timed(fn, iters = 8):
+                    for _ in range(2):
+                        fn()
                     torch.cuda.synchronize(self.device)
-                    total_ms += e0.elapsed_time(e1)
-                return total_ms
-            self.fused = True
-            t_fused = timed(lambda: self.argmax(x))
-            self.fused = False
-            t_torch = timed(lambda: self.argmax(x))
-            self.fused = t_fused <= t_torch
-        finally:
-            self.n_active = n_active
-            del flush
+                    total_ms = 0.0
+                    for _ in range(iters):
+                        flush.zero_()
+                        e0 = torch.cuda.Event(enable_timing = True)
+                        e1 = torch.cuda.Event(enable_timing = True)
+                        e0.record()
+                        fn()
+                        e1.record()
+                        torch.cuda.synchronize(self.device)
+                        total_ms += e0.elapsed_time(e1)
+                    return total_ms
+                self.fused = True
+                t_fused = timed(lambda: self.argmax(x))
+                self.fused = False
+                t_torch = timed(lambda: self.argmax(x))
+                self.fused = t_fused <= t_torch
+            finally:
+                self.n_active = n_active
+                del flush
 
 
     # Observation and maintenance
@@ -525,12 +526,12 @@ class SparseHead:
         return logits
 
 
-    def _transform(self, v: torch.Tensor) -> torch.Tensor:
+    def _transform(self, v: torch.Tensor, head_softcap: bool = True) -> torch.Tensor:
         """The Linear's output transforms (scales, softcap), all monotone: applied to scores, never needed for ranks"""
         lin = self.linear
         if lin.pre_scale != 1.0:
             v = v * lin.pre_scale
-        if lin.softcap != 0.0:
+        if lin.softcap != 0.0 and head_softcap:
             v = torch.tanh(v / lin.softcap) * lin.softcap
         if lin.post_scale != 1.0:
             v = v * lin.post_scale
@@ -592,17 +593,34 @@ class SparseHead:
         )
 
 
-    def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+    def topk(
+        self,
+        x: torch.Tensor,
+        k: int,
+        scale: float = 1.0,
+        softcap: float = 0.0,
+        head_softcap: bool = True,
+        vocab_size: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Top-k (scores, vocabulary ids) per position over the subset, scores scaled and softcapped the way the
-        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly
+        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly. head_softcap = False
+        leaves out the head's own softcap (the drafter then applies its own rule, or none); vocab_size filters
+        out padding columns if the subset was built against a padded vocabulary
         """
         shape = x.shape[:-1]
-        logits = self._transform(self._logits(x.reshape(-1, x.shape[-1]))) * scale
+        n = self.n_active
+        logits = self._logits(x.reshape(-1, x.shape[-1]))[:, :n]
+        cols = self.cols[:n]
+        if vocab_size is not None and vocab_size < self.vocab_size:
+            valid = (cols >= 0) & (cols < vocab_size)
+            logits = logits[:, valid]
+            cols = cols[valid]
+        logits = self._transform(logits, head_softcap) * scale
         if softcap > 0.0:
             logits = torch.tanh(logits / softcap) * softcap
         unary, idx = torch.topk(logits, min(k, logits.shape[-1]), dim = -1, sorted = False)
-        return unary.view(*shape, -1), self.cols[idx].view(*shape, -1)
+        return unary.view(*shape, -1), cols[idx].view(*shape, -1)
 
 
     # Persistence

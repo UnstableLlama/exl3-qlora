@@ -92,6 +92,15 @@ shared experts with 128-aligned widths and no post-norm. Under tensor parallelis
 expert is placed whole on one rank (its contribution enters the all-reduce from that rank only)
 rather than split across ranks. Set to `0` to keep the separate graph and the tensor split.
 
+### `EXL3_MOE_SHARED_STREAM` (default: unset / auto)
+
+Whether MoE decode runs the shared expert on a dedicated non-blocking auxiliary stream so it
+overlaps routing and routed MoE execution before joining `main_stream` prior to the routed
+merge. When unset (auto), the aux stream is used for pure-GPU MoE on both CUDA and ROCm, and
+disabled for ROCm CPU-split decode where cross-stream `hipEvent` synchronization stalls behind
+`hipStreamWaitValue64` (issue #706). Set to `0` to force single-stream execution everywhere, or `1`
+to force the aux stream everywhere (including ROCm CPU-split decode).
+
 ### `EXL3_HC_FOLD` (default: `1`)
 
 Launch-count folds for the mHC hyper-connection sites (DeepSeek V4, GLM 5.3) at decode row counts
@@ -288,14 +297,6 @@ kernel that declines to the eager path for lack of shared memory.
 Prefill strategy for MLA layers: `mha` up-projects past latent tiles from the compressed cache
 and attends in MHA form (~2.8× fewer FLOPs per query-past pair); `absorbed` restores the
 single-kernel absorbed-form prefill for A/B testing.
-
-### `EXL3_PREFER_FA2` (default: `0`)
-
-Put the flash-attn-2 backends ahead of the built-in Triton attention kernels in the dispatch
-order. flash-attn is an optional dependency; when it is not installed, this switch is ignored
-(with a warning) and the built-in kernels serve everything. The Triton kernels match or beat
-FA2 across supported hardware and cover more cases (quantized caches, head dims > 256,
-attention sinks); this switch exists for A/B comparison.
 
 ## EXL3 GEMM / GEMV
 
@@ -657,7 +658,7 @@ can first occur when packed experts stream to the GPU. This is why fractional pa
 explicit and default-off. Set the flag before starting both parent and worker; changing this
 load-time policy requires fresh processes and a model reload.
 
-### `EXL3_MOE_MEMOPS` (default: `1`)
+### `EXL3_MOE_MEMOPS` (default: `1`, ROCm: `0`)
 
 The parent enqueues its wait/publish handshake with the worker as CUDA stream memory operations
 (`cuStreamWaitValue32`/`WriteValue32`, front-end executed: no SM occupancy, no per-op launch
@@ -665,6 +666,10 @@ cost) rather than the older spin-wait kernels. Set to `0` to force the kernel fa
 around specifically because the memop path is not yet exercised on Windows. The kernel path's
 30-second stall timeout does not apply to the memop path; a dead worker there is instead detected
 by a host-side watchdog that unblocks any pending wait.
+
+On ROCm the default is `0`: with `hipStreamWriteValue64`/`hipStreamWaitValue64` the slot copies are not reliably
+ordered against the flags, so the worker or the GPU can read data from before the handoff (wrong logits under
+whole-layer offload, test_moe_offload `layer`). The flag kernels are exact there and no slower.
 
 ### `EXL3_MOE_STREAM_DEBUG` (default: `0`)
 
@@ -1030,10 +1035,14 @@ Enable GPU/CPU handoff profiling, for debug purposes.
 
 ## Model loading
 
-### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`)
+### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`, ROCm: `0`)
 
 Use expandable segments for all Torch allocations. Opt out with a value of 0 or by explicitly
 setting `PYTORCH_CUDA_ALLOC_CONF`.
+
+On ROCm it is off unless set to `1`: where the driver cannot reserve virtual address ranges, every
+allocation after the first fails as out of memory. With `1` it is turned on like on CUDA, unless the
+allocator is configured through `PYTORCH_HIP_ALLOC_CONF` or `PYTORCH_ALLOC_CONF`.
 
 ### `EXL3_LOAD_ARENA` (default: `1`)
 
@@ -1055,7 +1064,10 @@ is tens of GB, and streaming costs little on SSD-class storage (decode is latenc
 ~30 rows/token; prefill gathers are batched). Set to `0` to hold the table in RAM — worthwhile
 only when the table lives on high-latency storage (e.g. HDD, where per-row seeks make streaming
 unusable). Also settable per load via `config.infer_params.ngram_stream_from_disk` or
-`--ngram_ram` in `model_init`-based scripts.
+`--ngram_ram` in `model_init`-based scripts. Under tensor parallelism the rank that owns the table
+follows the main process's setting (and `EXL3_NGRAM_LOCK` / `--ngram_lock`): it reads the table into its
+own RAM at load. Under TP decode the owner's row gathers sit on the critical path (the other ranks wait at
+the PLE broadcast), so holding the table in RAM can pay off there even on fast storage.
 
 ### `EXL3_NGRAM_LOCK` (default: `0`)
 
@@ -1178,6 +1190,22 @@ two ranks, fp16-level rounding beyond, at the same PCIe traffic as the bf16 wire
 always use the bf16 wire (fp16 lacks the range for residual-stream outliers). Set to `1` to
 force the bf16 wire for fp16 payloads too, e.g. for A/B comparison.
 
+### `EXL3_TP_DIRECT_AR` (default: `1`)
+
+Bypass the CPU reduce helper process for decode-size all-reduces in the native TP backend on small
+world sizes (2 GPUs up to 128 KB wire, 3 GPUs up to 16 KB, 4 GPUs up to 8 KB). Each GPU writes its
+16-byte-vectorized wire slice into a dedicated 8-slot pinned host ring, polls peer stage flags
+directly, and sums contributing ranks in canonical ascending rank order in fp32 (bit-exact across
+ranks). Larger payloads and larger world sizes fall back to the CPU helper path. Set to `0` to
+force the CPU helper path everywhere.
+
+### `EXL3_TP_FUSED_AR_NORM` (default: `1`)
+
+Fuse direct GPU-SHM decode all-reduces in `TransformerBlock` with the following residual add and
+`RMSNorm` (`x += reduced; y = rms_norm(x)`) into a single kernel, eliminating the intermediate
+residual-add and norm launches on standard pre-norm blocks. Requires `EXL3_TP_DIRECT_AR=1`. Set
+to `0` to run direct all-reduce and `RMSNorm` as separate launches.
+
 ### `EXL3_TP_NCCL_FP32` (default: `0`)
 
 NCCL backend only: reduce fp32 payloads in fp32 instead of over a bf16 wire (which is what the
@@ -1244,6 +1272,13 @@ from the first device operation until the process exits, including while it is i
 `exllamav3` therefore sets it to `0` when it is not already in the environment. Export
 `ROCPROFILER_REGISTER_ENABLED=1` for profiling runs: without registration `torch.profiler` records
 no device events. Ignored by CUDA builds.
+
+### `TRITON_DEFAULT_FP_FUSION` (set to `1` on import unless already set)
+
+Not an ExLlamaV3 variable: Triton 3.9 warns when this is unset and plans to flip its default to
+disabled in Triton 3.10 (disabling FP contraction / passing `--fmad=false`). Importing `exllamav3`
+sets it to `1` unless already set in the environment so FMA fusion stays enabled in Triton kernels
+and the deprecation warning is silenced. Export `TRITON_DEFAULT_FP_FUSION=0` to disable FP fusion.
 
 ### `EXL3_NGRAM_GATHER_PROF` (default: unset)
 
