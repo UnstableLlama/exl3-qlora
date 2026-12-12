@@ -103,8 +103,10 @@ from chat_turns import (extract_turns, single_turn_shape,  # noqa: E402
                         make_segment_builder, encode_segments,
                         encode_completion, AUTO_SINGLE_TURN_HINT)
 
+import math  # noqa: E402
 from exllamav3 import Config, Model, Tokenizer  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
 from exllamav3.training.preference import (  # noqa: E402
     dpo_loss, kto_loss, simpo_loss, orpo_loss, mismatched_kl_shift,
     ORPO_NLL_MODES,
@@ -1268,10 +1270,14 @@ def _run_main():
             window = [next(bgen) for _ in range(args.grad_accum)]
             total_n = max(sum(len(b) for b in window), 1)
             timer.mark("data")
+            step_finite = True
             for batch in window:
                 loss, m = batch_metrics(net, batch, pad_id, args)
                 loss_val = loss.item()
                 timer.mark("fwd")
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
                 w_i = m["n"] / total_n
                 with _backbone.backward_dequant_cache(
                         enable=args.dequant_cache and not args.no_grad_ckpt):
@@ -1286,9 +1292,17 @@ def _run_main():
                         s, n = step_m.get(k, (0.0, 0))
                         step_m[k] = (s + m[k] * m["n"], n + m["n"])
 
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                net.trainable_parameters(), args.max_grad_norm or float("inf")
-            ).item()
+            is_finite, gnorm = clip_grad_norm_if_finite(
+                net.trainable_parameters(), args.max_grad_norm,
+                loss_finite=step_finite,
+            )
+            if not is_finite:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                      f"loss/grad detected -- skipping optimizer step")
+                continue
             opt.step()
             sched.step()
             opt.zero_grad(set_to_none=True)

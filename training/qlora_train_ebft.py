@@ -84,9 +84,11 @@ from qlora_train_native import (  # noqa: E402
 from run_report import (RunLogger, decode_example_docs,  # noqa: E402
                         start_live_monitor)
 
+import math  # noqa: E402
 from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer  # noqa: E402
 from exllamav3.generator.sampler import ComboSampler  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
 from exllamav3.training.ebft import ebft_rewards, sample_rollouts  # noqa: E402
 
 
@@ -1280,6 +1282,7 @@ def _run_main():
             window = [next(bgen) for _ in range(args.grad_accum)]
             timer.mark("data")
             n_micro = 0
+            step_finite = True
             for batch in window:
                 loss, m = ebft_batch(net, batch, pad_id, args, rng, blocks,
                                      gen=gen)
@@ -1288,6 +1291,9 @@ def _run_main():
                 n_micro += 1
                 loss_val = loss.item()
                 timer.mark("fwd")
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
                 (loss / len(window)).backward()
                 timer.mark("bwd")
                 accum_loss += loss_val / len(window)
@@ -1301,9 +1307,17 @@ def _run_main():
                 print(f"  step {step}: no usable anchors in window, skipped")
                 continue
 
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                net.trainable_parameters(), args.max_grad_norm or float("inf")
-            ).item()
+            is_finite, gnorm = clip_grad_norm_if_finite(
+                net.trainable_parameters(), args.max_grad_norm,
+                loss_finite=step_finite,
+            )
+            if not is_finite:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                      f"loss/grad detected -- skipping optimizer step")
+                continue
             opt.step()
             sched.step()
             opt.zero_grad(set_to_none=True)

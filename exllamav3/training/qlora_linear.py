@@ -113,12 +113,17 @@ class EXL3LoRAFunction(torch.autograd.Function):
 
         y = x @ weight
         if lora_a is not None and lora_b is not None:
-            # Adapters are kept as fp32 master weights but the matmul runs in
-            # the compute dtype (bf16/fp16); cast for the product. (A no-op when
-            # everything is already the same dtype, e.g. float64 gradcheck.)
-            a = lora_a.to(x.dtype)
-            b = lora_b.to(x.dtype)
-            y = y + scale * ((x @ a) @ b)
+            # Adapters are kept as fp32 master weights. For fp16 compute, run
+            # the low-rank product in fp32 so large unscaled (x @ A) @ B
+            # products cannot overflow fp16 before multiplying by scale (M05).
+            if x.dtype == torch.float16:
+                a = lora_a.to(torch.float32)
+                b = lora_b.to(torch.float32)
+                y = y + (scale * ((x.to(torch.float32) @ a) @ b)).to(x.dtype)
+            else:
+                a = lora_a.to(x.dtype)
+                b = lora_b.to(x.dtype)
+                y = y + scale * ((x @ a) @ b)
         if bias is not None:
             y = y + bias.to(y.dtype)
 
@@ -127,45 +132,52 @@ class EXL3LoRAFunction(torch.autograd.Function):
         ctx.scale = scale
         ctx.weight_fn = weight_fn
         ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         return y
 
     @staticmethod
     def backward(ctx, grad_y: torch.Tensor):
         x, lora_a, lora_b = ctx.saved_tensors
         scale = ctx.scale
-        weight = ctx.weight_fn()  # recomputed, not stored
 
         in_features = x.shape[-1]
         out_features = grad_y.shape[-1]
         xf = x.reshape(-1, in_features)
         gf = grad_y.reshape(-1, out_features)
+        gd = gf.dtype
 
-        # grad wrt input: base path always present.
-        grad_x = grad_y @ weight.transpose(-1, -2)
+        grad_x = grad_a = grad_b = grad_bias = None
 
-        grad_a = grad_b = grad_bias = None
+        # grad wrt input: base path always present when x needs grad.
+        if ctx.needs_input_grad[0]:
+            weight = ctx.weight_fn()  # recomputed, not stored
+            grad_x = grad_y @ weight.transpose(-1, -2)
 
         if lora_a is not None and lora_b is not None:
             # y_lora = scale * (x @ A) @ B
-            # Math in the grad/compute dtype; grads cast back to the adapter's
-            # (fp32 master) dtype before returning.
-            a = lora_a.to(gf.dtype)
-            b = lora_b.to(gf.dtype)
-            g_through_b = gf @ b.transpose(-1, -2)               # [N, r]
-            # contribution of LoRA branch to grad_x
-            grad_x = grad_x + scale * (g_through_b @ a.transpose(-1, -2)).view_as(grad_x)
+            # Promote low-rank adapter math to fp32 when compute dtype is fp16
+            # and apply scale before the token-summed contractions so large
+            # batches or small scales cannot overflow fp16 (M05).
+            lr_dtype = (torch.float32
+                        if (gd == torch.float16 or xf.dtype == torch.float16)
+                        else gd)
+            xf_lr = xf.to(lr_dtype)
+            gf_lr = gf.to(lr_dtype)
+            a = lora_a.to(lr_dtype)
+            b = lora_b.to(lr_dtype)
+            g_through_b = (gf_lr @ b.transpose(-1, -2)) * scale   # [N, r]
+            if grad_x is not None:
+                grad_x = grad_x + (
+                    g_through_b @ a.transpose(-1, -2)).to(gd).view_as(grad_x)
             if ctx.needs_input_grad[1]:
-                grad_a = (scale * (xf.transpose(-1, -2) @ g_through_b)).to(lora_a.dtype)
+                grad_a = (xf_lr.transpose(-1, -2) @ g_through_b).to(lora_a.dtype)
             if ctx.needs_input_grad[2]:
-                p = xf @ a                                        # [N, r]
-                grad_b = (scale * (p.transpose(-1, -2) @ gf)).to(lora_b.dtype)
+                p = (xf_lr @ a) * scale                           # [N, r]
+                grad_b = (p.transpose(-1, -2) @ gf_lr).to(lora_b.dtype)
 
         if ctx.has_bias and ctx.needs_input_grad[3]:
-            grad_bias = gf.sum(dim=0)
-
-        # Frozen weight (None), scale (None), weight_fn (None) get no grad.
-        if not ctx.needs_input_grad[0]:
-            grad_x = None
+            acc_dtype = torch.promote_types(gd, torch.float32)
+            grad_bias = gf.sum(dim=0, dtype=acc_dtype).to(ctx.bias_dtype)
 
         return grad_x, grad_a, grad_b, grad_bias, None, None
 
@@ -241,13 +253,23 @@ class EXL3LoRAHadFunction(torch.autograd.Function):
         y = yb.to(x.dtype)
 
         if offs_a is not None:
-            a0 = offs_a.to(x.dtype)
-            b0 = offs_b.to(x.dtype)
-            y = y - offs_scale * ((xf @ a0) @ b0)
+            if x.dtype == torch.float16:
+                a0 = offs_a.to(torch.float32)
+                b0 = offs_b.to(torch.float32)
+                y = y - (offs_scale * ((xf.to(torch.float32) @ a0) @ b0)).to(x.dtype)
+            else:
+                a0 = offs_a.to(x.dtype)
+                b0 = offs_b.to(x.dtype)
+                y = y - offs_scale * ((xf @ a0) @ b0)
         if lora_a is not None and lora_b is not None:
-            a = lora_a.to(x.dtype)
-            b = lora_b.to(x.dtype)
-            y = y + scale * ((xf @ a) @ b)
+            if x.dtype == torch.float16:
+                a = lora_a.to(torch.float32)
+                b = lora_b.to(torch.float32)
+                y = y + (scale * ((xf.to(torch.float32) @ a) @ b)).to(x.dtype)
+            else:
+                a = lora_a.to(x.dtype)
+                b = lora_b.to(x.dtype)
+                y = y + scale * ((xf @ a) @ b)
         if bias is not None:
             y = y + bias.to(y.dtype)
 
@@ -257,6 +279,7 @@ class EXL3LoRAHadFunction(torch.autograd.Function):
         ctx.inner_fn = inner_fn
         ctx.transforms = (suh, svh, had)
         ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         return y.view(x.shape[:-1] + (weight.shape[1],))
 
     @staticmethod
@@ -286,27 +309,38 @@ class EXL3LoRAHadFunction(torch.autograd.Function):
                 svh.to(gd), suh.to(gd), had.to(gd).transpose(-1, -2),
             ).view_as(x)
 
+        lr_dtype = (torch.float32
+                    if (gd == torch.float16 or xf.dtype == torch.float16)
+                    else gd)
+        gf_lr = None
+
         if offs_a is not None and grad_x is not None:
-            a0 = offs_a.to(gd)
-            b0 = offs_b.to(gd)
-            grad_x = grad_x - ctx.offs_scale * (
-                (gf @ b0.transpose(-1, -2)) @ a0.transpose(-1, -2)).view_as(x)
+            gf_lr = gf.to(lr_dtype)
+            a0 = offs_a.to(lr_dtype)
+            b0 = offs_b.to(lr_dtype)
+            g_offs = (gf_lr @ b0.transpose(-1, -2)) * ctx.offs_scale
+            grad_x = grad_x - (
+                g_offs @ a0.transpose(-1, -2)).to(gd).view_as(x)
 
         if lora_a is not None and lora_b is not None:
-            a = lora_a.to(gd)
-            b = lora_b.to(gd)
-            g_through_b = gf @ b.transpose(-1, -2)               # [N, r]
+            if gf_lr is None:
+                gf_lr = gf.to(lr_dtype)
+            xf_lr = xf.to(lr_dtype)
+            a = lora_a.to(lr_dtype)
+            b = lora_b.to(lr_dtype)
+            g_through_b = (gf_lr @ b.transpose(-1, -2)) * scale   # [N, r]
             if grad_x is not None:
-                grad_x = grad_x + scale * (
-                    g_through_b @ a.transpose(-1, -2)).view_as(x)
+                grad_x = grad_x + (
+                    g_through_b @ a.transpose(-1, -2)).to(gd).view_as(x)
             if ctx.needs_input_grad[1]:
-                grad_a = (scale * (xf.transpose(-1, -2) @ g_through_b)).to(lora_a.dtype)
+                grad_a = (xf_lr.transpose(-1, -2) @ g_through_b).to(lora_a.dtype)
             if ctx.needs_input_grad[2]:
-                p = xf @ a                                        # [N, r]
-                grad_b = (scale * (p.transpose(-1, -2) @ gf)).to(lora_b.dtype)
+                p = (xf_lr @ a) * scale                           # [N, r]
+                grad_b = (p.transpose(-1, -2) @ gf_lr).to(lora_b.dtype)
 
         if ctx.has_bias and ctx.needs_input_grad[3]:
-            grad_bias = gf.sum(dim=0)
+            acc_dtype = torch.promote_types(gd, torch.float32)
+            grad_bias = gf.sum(dim=0, dtype=acc_dtype).to(ctx.bias_dtype)
 
         return (grad_x, grad_a, grad_b, grad_bias,
                 None, None, None, None, None, None, None, None)
@@ -418,15 +452,24 @@ class QLoRALinear(nn.Module):
             self.bias = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        lora_in = self.dropout(x) if self.dropout is not None else x
-        # Note: dropout differs between the two LoRA branches only if applied
-        # before the base; here the base path uses the raw x and the adapter
-        # uses dropped x. To keep the PoC's gradcheck exact we route both
-        # through the same Function, so apply dropout to the adapter inputs
-        # by folding it into A is not possible -- keep dropout off for grad
-        # checking (default dropout=0.0).
+        if self.dropout is not None and self.training:
+            # PEFT LoRA dropout applies ONLY to the adapter branch input; the
+            # frozen base projection always sees the undropped x (M06).
+            y = EXL3LoRAFunction.apply(
+                x, None, None, self.bias, 1.0, self.weight_fn
+            )
+            dropped = self.dropout(x)
+            if x.dtype == torch.float16:
+                a = self.lora_a.to(torch.float32)
+                b = self.lora_b.to(torch.float32)
+                lora_out = (self.scale * ((dropped.to(torch.float32) @ a) @ b)).to(x.dtype)
+            else:
+                a = self.lora_a.to(x.dtype)
+                b = self.lora_b.to(x.dtype)
+                lora_out = self.scale * ((dropped @ a) @ b)
+            return y + lora_out
         return EXL3LoRAFunction.apply(
-            lora_in, self.lora_a, self.lora_b, self.bias, self.scale, self.weight_fn
+            x, self.lora_a, self.lora_b, self.bias, self.scale, self.weight_fn
         )
 
     @classmethod

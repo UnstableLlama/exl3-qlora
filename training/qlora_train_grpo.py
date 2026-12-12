@@ -89,9 +89,11 @@ from qlora_train_pref import (  # noqa: E402
 )
 from run_report import RunLogger  # noqa: E402
 
+import math  # noqa: E402
 from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer  # noqa: E402
 from exllamav3.generator.sampler import ComboSampler  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
 from exllamav3.training.realtime import RealtimeQLoRA  # noqa: E402
 from exllamav3.training.grpo import (  # noqa: E402
     GRPO_LOSS_TYPES, SCALE_REWARDS, IS_LEVELS,
@@ -313,9 +315,13 @@ def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
             total_tokens=total_tokens)
         if args.loss_type != "dapo":
             loss = loss / n_micro          # TRL: loss / gradient_accumulation_steps
+        loss_val = loss.item()
+        if not math.isfinite(loss_val):
+            total = loss_val
+            break
         if backward:
             loss.backward()
-        total += loss.item()
+        total += loss_val
         w = float(maskf.sum()) / max(total_tokens, 1)
         for k in agg:
             agg[k] += m[k] * w
@@ -954,22 +960,36 @@ def _run_main():
             timer.mark("data")
 
             # (3): mu optimizer steps over the batch.
-            step_loss, mm = 0.0, {}
+            step_loss, mm, finite_its = 0.0, {}, 0
+            gnorm = float("nan")
             for it in range(args.num_iterations):
                 loss_val, m = policy_pass(net, sample, args, pad_id,
                                           old_cache=old_cache, ref_cache=ref_cache)
                 timer.mark("fwd")
-                gnorm = torch.nn.utils.clip_grad_norm_(
-                    net.trainable_parameters(), args.max_grad_norm or float("inf")).item()
+                is_finite, it_gnorm = clip_grad_norm_if_finite(
+                    net.trainable_parameters(), args.max_grad_norm,
+                    loss_finite=math.isfinite(loss_val),
+                )
+                if not is_finite:
+                    opt.zero_grad(set_to_none=True)
+                    timer.mark("opt")
+                    print(f"  step {step:>5}/{args.steps} (it {it + 1}/{args.num_iterations}) | "
+                          f"WARNING: non-finite loss/grad detected -- skipping optimizer step")
+                    continue
+                gnorm = it_gnorm
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 timer.mark("opt")
-                step_loss += loss_val / args.num_iterations
+                step_loss += loss_val
+                finite_its += 1
                 # Report the LAST pass: on pass 0 the ratio is exactly 1 (old == policy),
                 # so kl/clip_frac from it can never show what mu > 1 actually does
                 mm = m
             timer.end_step()
+            if not finite_its:
+                continue
+            step_loss /= finite_its
 
             info = sample["info"]
             sup = mm.get("sup", 0)

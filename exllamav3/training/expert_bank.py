@@ -140,12 +140,15 @@ class ExpertBank:
         row counts. Returns ``[rows, out]`` in ``x``'s dtype."""
         first = self.wrappers[0]
         x = x.to(first.compute_dtype)
+        if x.shape[-1] < first.in_features:
+            x = torch.nn.functional.pad(x, (0, first.in_features - x.shape[-1]))
         lora = self.r > 0 and first.adapter_enabled
         # PiSSA residual base: the frozen principal component each wrapper
         # subtracts from its weight, here as a low-rank term on the undropped
         # rows (dropped together with the adapter in the reference view).
         pissa = lora and first.init_a0 is not None
-        drop = first.lora_drop if (lora and first.training) else None
+        first_drop = getattr(first, "lora_drop", None)
+        drop = first_drop if (lora and first.training) else None
         outs = []
         start = 0
         for c0 in range(0, len(experts), self.chunk):
@@ -170,7 +173,12 @@ class ExpertBank:
                 y = y - self.scale * grouped_matmul(grouped_matmul(rows, a0, offsets), b0, offsets)
             outs.append(y)
             start = end
-        return outs[0] if len(outs) == 1 else torch.cat(outs)
+        out = outs[0] if len(outs) == 1 else torch.cat(outs)
+        out_real = getattr(first, "out_real", None)
+        if (getattr(first, "trim_padded_out", False) and out_real is not None
+                and out_real < first.out_features):
+            out = out[..., :out_real].contiguous()
+        return out
 
 
 class _FrozenBankFunction(torch.autograd.Function):
@@ -213,24 +221,30 @@ def build_bank(wrappers: Sequence) -> Optional[ExpertBank]:
     if first._trellis_parts is None or first._had is None:
         return None
     inner0 = first.linear.inner
+    first_drop = getattr(first, "lora_drop", None)
     sig0 = (first.in_features, first.out_features, first.r, first.scale,
             getattr(inner0, "K", None), getattr(inner0, "mcg", None), getattr(inner0, "mul1", None),
-            first._trellis_parts[1].device)
+            first._trellis_parts[1].device,
+            getattr(first, "trim_padded_out", False),
+            getattr(first, "out_real", first.out_features),
+            None if first_drop is None else first_drop.p)
     if first.r % _GROUPED_RANK_MULTIPLE:
         return None
     for w in wrappers:
         if w._trellis_parts is None:
             return None
         inner = w.linear.inner
+        w_drop = getattr(w, "lora_drop", None)
         sig = (w.in_features, w.out_features, w.r, w.scale,
                getattr(inner, "K", None), getattr(inner, "mcg", None), getattr(inner, "mul1", None),
-               w._trellis_parts[1].device)
+               w._trellis_parts[1].device,
+               getattr(w, "trim_padded_out", False),
+               getattr(w, "out_real", w.out_features),
+               None if w_drop is None else w_drop.p)
         if sig != sig0:
             return None
         if w._bias() is not None:
             return None
         if "get_inner_weight_tensor" in getattr(inner, "__dict__", {}):
-            return None
-        if (w.lora_drop is None) != (first.lora_drop is None):
             return None
     return ExpertBank(wrappers)

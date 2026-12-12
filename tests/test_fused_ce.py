@@ -38,8 +38,10 @@ def _load(name: str):
 _fce = _load("fused_ce")
 FusedLinearCrossEntropy = _fce.FusedLinearCrossEntropy
 FusedLinearCrossEntropyVocabChunked = _fce.FusedLinearCrossEntropyVocabChunked
+TrainableHeadCrossEntropy = _fce.TrainableHeadCrossEntropy
 fused_linear_cross_entropy = _fce.fused_linear_cross_entropy
 fused_linear_cross_entropy_vocab_chunked = _fce.fused_linear_cross_entropy_vocab_chunked
+trainable_head_cross_entropy = _fce.trainable_head_cross_entropy
 IGNORE_INDEX = _fce.IGNORE_INDEX
 
 
@@ -352,6 +354,198 @@ def test_softcap_gradcheck():
     print("[fce] softcap gradcheck PASSED")
 
 
+def test_fp16_large_vocab_no_underflow_mean_and_none():
+    """M01 / R2-01: FP16 head weight with large V and large denom (mean) or
+    tiny per-token upstream weight (none) must NOT flush non-target probs to 0."""
+    torch.manual_seed(11)
+    n, d, v = 2048, 16, 8192
+    # At V=8192 and denom=2048, 1/(V*denom) = 5.96e-8 == FP16 smallest subnormal;
+    # dividing before the fp16 cast destroys the non-target push-down gradient.
+    weight_fp16 = (torch.randn(d, v, dtype=torch.float32) * 0.05).to(torch.float16)
+    weight_ref = weight_fp16.float()
+    hidden0 = torch.randn(n, d, dtype=torch.float32) * 0.5
+    labels = torch.randint(0, v, (n,))
+    labels[::11] = IGNORE_INDEX
+
+    # (a) reduction="mean"
+    h_ref = hidden0.clone().requires_grad_(True)
+    loss_ref = _naive(h_ref, weight_ref, labels)
+    loss_ref.backward()
+    g_ref = h_ref.grad.clone()
+
+    for name, fn in [
+        ("single_shot", lambda h: FusedLinearCrossEntropy.apply(
+            h, labels, lambda: weight_fp16, 256, IGNORE_INDEX, 0.0, "mean")),
+        ("vocab_chunked", lambda h: FusedLinearCrossEntropyVocabChunked.apply(
+            h, labels, _slice_fn(weight_fp16), v, 2048, 256, IGNORE_INDEX, 1, 0.0, "mean")),
+    ]:
+        h = hidden0.clone().requires_grad_(True)
+        loss = fn(h)
+        loss.backward()
+        cos = F.cosine_similarity(h.grad.flatten(), g_ref.flatten(), dim=0).item()
+        rel = (h.grad - g_ref).norm().item() / g_ref.norm().item()
+        assert cos > 0.999 and rel < 2e-2, f"{name} mean fp16 underflow: cos={cos}, rel={rel}"
+
+    # (b) reduction="none" with tiny upstream weights (1e-4, like DPO/GRPO/EBFT)
+    # and a NaN upstream weight on an ignored position (must stay exact 0).
+    g_out = torch.full((n,), 1e-4, dtype=torch.float32)
+    g_out_safe = torch.where(labels != IGNORE_INDEX, g_out, torch.zeros_like(g_out))
+    h_ref = hidden0.clone().requires_grad_(True)
+    nll_ref = F.cross_entropy(h_ref @ weight_ref, labels, ignore_index=IGNORE_INDEX, reduction="none")
+    (nll_ref * g_out_safe).sum().backward()
+    g_ref_none = h_ref.grad.clone()
+
+    g_out_poisoned = g_out.clone()
+    g_out_poisoned[labels == IGNORE_INDEX] = float("nan")
+    for name, fn in [
+        ("single_shot", lambda h: FusedLinearCrossEntropy.apply(
+            h, labels, lambda: weight_fp16, 256, IGNORE_INDEX, 0.0, "none")),
+        ("vocab_chunked", lambda h: FusedLinearCrossEntropyVocabChunked.apply(
+            h, labels, _slice_fn(weight_fp16), v, 2048, 256, IGNORE_INDEX, 1, 0.0, "none")),
+    ]:
+        h = hidden0.clone().requires_grad_(True)
+        nll = fn(h)
+        nll.backward(g_out_poisoned)
+        assert torch.isfinite(h.grad).all(), f"{name} none produced nonfinite grad"
+        assert (h.grad[labels == IGNORE_INDEX] == 0).all(), f"{name} ignored grad nonzero"
+        cos = F.cosine_similarity(h.grad.flatten(), g_ref_none.flatten(), dim=0).item()
+        rel = (h.grad - g_ref_none).norm().item() / g_ref_none.norm().item()
+        assert cos > 0.999 and rel < 2e-2, f"{name} none fp16 underflow: cos={cos}, rel={rel}"
+    print("[fce] fp16 large-vocab no underflow (mean & none) PASSED")
+
+
+def test_label_validation_and_positive_ignore_index():
+    """M04: Reject negative or >=V non-ignored labels; allow positive ignore_index >= V."""
+    import pytest
+    torch.manual_seed(12)
+    n, d, v = 16, 8, 20
+    weight = torch.randn(d, v, dtype=torch.float64)
+    h = torch.randn(n, d, dtype=torch.float64, requires_grad=True)
+
+    # Invalid negative non-ignored label (-1 when ignore_index=-100)
+    bad_neg = torch.randint(0, v, (n,))
+    bad_neg[3] = -1
+    with pytest.raises(IndexError):
+        FusedLinearCrossEntropy.apply(h, bad_neg, lambda: weight, 5, IGNORE_INDEX, 0.0, "mean")
+    with pytest.raises(IndexError):
+        FusedLinearCrossEntropyVocabChunked.apply(
+            h, bad_neg, _slice_fn(weight), v, 8, 5, IGNORE_INDEX, 1, 0.0, "mean")
+
+    # Invalid >= V non-ignored label
+    bad_hi = torch.randint(0, v, (n,))
+    bad_hi[4] = v
+    with pytest.raises(IndexError):
+        FusedLinearCrossEntropy.apply(h, bad_hi, lambda: weight, 5, IGNORE_INDEX, 0.0, "mean")
+    with pytest.raises(IndexError):
+        FusedLinearCrossEntropyVocabChunked.apply(
+            h, bad_hi, _slice_fn(weight), v, 8, 5, IGNORE_INDEX, 1, 0.0, "mean")
+
+    # Positive ignore_index >= V must NOT go OOB and must match naive F.cross_entropy
+    pos_ign = v + 7
+    labels = torch.randint(0, v, (n,))
+    labels[::3] = pos_ign
+    h1 = h.detach().clone().requires_grad_(True)
+    h2 = h.detach().clone().requires_grad_(True)
+    h3 = h.detach().clone().requires_grad_(True)
+
+    loss_ref = _naive(h1, weight, labels, ignore_index=pos_ign)
+    loss_ref.backward()
+
+    loss_s = FusedLinearCrossEntropy.apply(h2, labels, lambda: weight, 5, pos_ign, 0.0, "mean")
+    loss_s.backward()
+    assert torch.allclose(loss_ref, loss_s, atol=1e-10)
+    assert torch.allclose(h1.grad, h2.grad, atol=1e-9)
+
+    loss_vc = FusedLinearCrossEntropyVocabChunked.apply(
+        h3, labels, _slice_fn(weight), v, 8, 5, pos_ign, 1, 0.0, "mean")
+    loss_vc.backward()
+    assert torch.allclose(loss_ref, loss_vc, atol=1e-10)
+    assert torch.allclose(h1.grad, h3.grad, atol=1e-9)
+    print("[fce] label validation & positive ignore_index PASSED")
+
+
+def test_trainable_head_ce_gradcheck_and_fp16_no_underflow():
+    """M21: TrainableHeadCrossEntropy gradcheck (all surfaces + softcap) and
+    large-vocab FP16 no-underflow parity."""
+    torch.manual_seed(13)
+    m, d, v, r = 10, 8, 24, 3
+    dt = torch.float64
+    targets = torch.randint(0, v, (m,))
+    token_ids = torch.tensor([2, 7, 15], dtype=torch.long)
+
+    # (a) Gradcheck with lora_head + head_token_rows + softcap
+    w_frozen = torch.randn(d, v, dtype=dt)
+    hs = torch.randn(m, d, dtype=dt, requires_grad=True)
+    ha = torch.randn(d, r, dtype=dt, requires_grad=True)
+    hb = torch.randn(r, v, dtype=dt, requires_grad=True)
+    htr = torch.randn(len(token_ids), d, dtype=dt, requires_grad=True)
+    ok = torch.autograd.gradcheck(
+        lambda hs_, ha_, hb_, htr_: trainable_head_cross_entropy(
+            hs_, targets, w_frozen, train_head=False,
+            head_lora_a=ha_, head_lora_b=hb_, lora_scale=0.5,
+            head_token_rows=htr_, token_ids=token_ids, chunk=4, softcap=5.0,
+        ),
+        (hs, ha, hb, htr), eps=1e-6, atol=1e-6, rtol=1e-4,
+    )
+    assert ok
+
+    # (b) Gradcheck with train_head + head_token_rows
+    w_train = torch.randn(d, v, dtype=dt, requires_grad=True)
+    hs2 = torch.randn(m, d, dtype=dt, requires_grad=True)
+    htr2 = torch.randn(len(token_ids), d, dtype=dt, requires_grad=True)
+    ok = torch.autograd.gradcheck(
+        lambda hs_, w_, htr_: trainable_head_cross_entropy(
+            hs_, targets, w_, train_head=True,
+            head_token_rows=htr_, token_ids=token_ids, chunk=3, softcap=0.0,
+        ),
+        (hs2, w_train, htr2), eps=1e-6, atol=1e-6, rtol=1e-4,
+    )
+    assert ok
+
+    # (c) Large-vocab FP16 frozen head with lora_head + head_token_rows: no underflow
+    m_big, d_big, v_big, r_big = 1024, 16, 8192, 4
+    w_fp16 = (torch.randn(d_big, v_big, dtype=torch.float32) * 0.05).to(torch.float16)
+    hs0 = torch.randn(m_big, d_big, dtype=torch.float32) * 0.5
+    ha0 = torch.randn(d_big, r_big, dtype=torch.float32) * 0.1
+    hb0 = torch.randn(r_big, v_big, dtype=torch.float32) * 0.1
+    tids = torch.tensor([5, 100, 4096], dtype=torch.long)
+    htr0 = torch.randn(len(tids), d_big, dtype=torch.float32) * 0.1
+    tgts = torch.randint(0, v_big, (m_big,))
+
+    # FP32 reference
+    hs_r = hs0.clone().requires_grad_(True)
+    ha_r = ha0.clone().requires_grad_(True)
+    hb_r = hb0.clone().requires_grad_(True)
+    htr_r = htr0.clone().requires_grad_(True)
+    logits_r = hs_r @ w_fp16.float() + 0.5 * ((hs_r @ ha_r) @ hb_r)
+    logits_r = logits_r.index_copy(1, tids, hs_r @ htr_r.t())
+    loss_r = F.cross_entropy(logits_r, tgts)
+    loss_r.backward()
+
+    # TrainableHeadCrossEntropy with FP16 w_fp16
+    hs_c = hs0.clone().requires_grad_(True)
+    ha_c = ha0.clone().requires_grad_(True)
+    hb_c = hb0.clone().requires_grad_(True)
+    htr_c = htr0.clone().requires_grad_(True)
+    loss_c = trainable_head_cross_entropy(
+        hs_c, tgts, w_fp16, train_head=False,
+        head_lora_a=ha_c, head_lora_b=hb_c, lora_scale=0.5,
+        head_token_rows=htr_c, token_ids=tids, chunk=256, softcap=0.0,
+    )
+    loss_c.backward()
+
+    assert abs(loss_c.item() - loss_r.item()) < 5e-3
+    for name, gc, gr in [
+        ("hs", hs_c.grad, hs_r.grad),
+        ("ha", ha_c.grad, ha_r.grad),
+        ("hb", hb_c.grad, hb_r.grad),
+        ("htr", htr_c.grad, htr_r.grad),
+    ]:
+        cos = F.cosine_similarity(gc.flatten(), gr.flatten(), dim=0).item()
+        assert cos > 0.999, f"M21 {name} grad underflow: cos={cos}"
+    print("[fce] TrainableHeadCrossEntropy gradcheck & fp16 no-underflow PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([
@@ -367,6 +561,9 @@ def main():
         test_low_precision_weight_parity,
         test_softcap_parity,
         test_softcap_gradcheck,
+        test_fp16_large_vocab_no_underflow_mean_and_none,
+        test_label_validation_and_positive_ignore_index,
+        test_trainable_head_ce_gradcheck_and_fp16_no_underflow,
     ], label="fused-CE")
     print("\nAll fused cross-entropy checks passed.")
 

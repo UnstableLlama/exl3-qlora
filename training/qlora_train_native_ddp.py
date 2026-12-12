@@ -57,8 +57,12 @@ from qlora_train_native import (  # noqa: E402
 from run_report import (RunLogger, decode_example_docs,  # noqa: E402
                         start_live_monitor)
 
+import math  # noqa: E402
 from exllamav3 import Config, Model, Tokenizer  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import (  # noqa: E402
+    clip_grad_norm_if_finite, grads_are_finite,
+)
 
 
 def ddp_setup():
@@ -1043,6 +1047,7 @@ def _run_main():
                 dist.all_reduce(tot, op=dist.ReduceOp.SUM)
                 total_sup = max(tot.item(), 1.0)
             timer.mark("data")
+            step_finite = True
             for (input_ids, labels, attn, pos_ids, seg_ids), n_sup in zip(window, n_sups):
                 loss = net.compute_loss(input_ids, labels, attention_mask=attn,
                                         chunk=args.ce_chunk,
@@ -1051,6 +1056,9 @@ def _run_main():
                 # sections split cleanly at the sync.
                 loss_val = loss.item()
                 timer.mark("fwd")
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
                 w_i = (n_sup * world_size / total_sup) if args.ga_loss == "token" \
                     else (1.0 / args.grad_accum)
                 with _backbone.backward_dequant_cache(enable=dequant_cache):
@@ -1065,12 +1073,36 @@ def _run_main():
                 step_sup += int((labels != -100).sum())
                 step_tot += int(attn.sum())
 
+            # Agree across ranks before reducing / stepping so a non-finite
+            # loss or grad on ANY rank causes ALL ranks to skip together (R2-04).
+            local_ok = step_finite and grads_are_finite(net.trainable_parameters())
+            fin_t = torch.tensor(1 if local_ok else 0, device=device, dtype=torch.int32)
+            dist.all_reduce(fin_t, op=dist.ReduceOp.MIN)
+            if fin_t.item() == 0:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                if is_main(rank):
+                    print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                          f"loss/grad detected on a rank -- skipping optimizer step")
+                continue
+
             # "opt" section includes the grad all-reduce (the DDP comm cost) --
             # a fat opt% relative to the single-GPU arm points at the interconnect.
             allreduce_grads()
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                net.trainable_parameters(), args.max_grad_norm or float("inf")
-            ).item()
+            post_ok, gnorm = clip_grad_norm_if_finite(
+                net.trainable_parameters(), args.max_grad_norm
+            )
+            fin_t.fill_(1 if post_ok else 0)
+            dist.all_reduce(fin_t, op=dist.ReduceOp.MIN)
+            if fin_t.item() == 0:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                if is_main(rank):
+                    print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                          f"reduced grad detected -- skipping optimizer step")
+                continue
             opt.step()
             sched.step()
             opt.zero_grad(set_to_none=True)

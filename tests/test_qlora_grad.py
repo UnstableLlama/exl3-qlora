@@ -54,8 +54,10 @@ _qll = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_qll)
 
 EXL3LoRAFunction = _qll.EXL3LoRAFunction
+EXL3LoRAHadFunction = _qll.EXL3LoRAHadFunction
 reference_forward = _qll.reference_forward
 qlora_linear_forward = _qll.qlora_linear_forward
+qlora_had_linear_forward = _qll.qlora_had_linear_forward
 QLoRALinear = _qll.QLoRALinear
 
 
@@ -162,6 +164,104 @@ def test_module_b_zero_init_is_noop():
     print("[tier 2] QLoRALinear zero-init no-op PASSED")
 
 
+def test_fp16_backward_no_prescale_overflow():
+    """M05: Large FP16 batches with small scale/offs_scale must not overflow
+    intermediate matmuls before multiplying by scale."""
+    torch.manual_seed(4)
+    n, in_f, out_f, r = 2048, 128, 128, 8
+    scale = 1.0 / 64.0
+    offs_scale = 1.0 / 64.0
+
+    # Values chosen so unscaled xf.T @ (gf @ b.T) (~2048 * 4 * 4 * 20 = 655,360)
+    # and unscaled (gf @ b0.T) @ a0.T exceed FP16 max (65504), while the scaled
+    # gradients are moderate and completely representable.
+    w = (torch.randn(in_f, out_f) * 0.02).to(torch.float16)
+    x0 = torch.full((n, in_f), 2.0, dtype=torch.float16)
+    g0 = torch.full((n, out_f), 2.0, dtype=torch.float16)
+    a0 = torch.full((in_f, r), 0.5, dtype=torch.float32)
+    b0 = torch.full((r, out_f), 0.5, dtype=torch.float32)
+    bias0 = torch.zeros(out_f, dtype=torch.float32)
+
+    # (a) EXL3LoRAFunction
+    x = x0.clone().requires_grad_(True)
+    a = a0.clone().requires_grad_(True)
+    b = b0.clone().requires_grad_(True)
+    bias = bias0.clone().requires_grad_(True)
+    y = EXL3LoRAFunction.apply(x, a, b, bias, scale, _mock_weight_fn(w))
+    y.backward(g0)
+
+    # FP32 reference
+    xr = x0.float().requires_grad_(True)
+    ar = a0.clone().requires_grad_(True)
+    br = b0.clone().requires_grad_(True)
+    biasr = bias0.clone().requires_grad_(True)
+    yr = reference_forward(xr, w.float(), ar, br, scale, biasr)
+    yr.backward(g0.float())
+
+    for name, gc, gr in [
+        ("grad_x", x.grad.float(), xr.grad),
+        ("grad_a", a.grad, ar.grad),
+        ("grad_b", b.grad, br.grad),
+        ("grad_bias", bias.grad, biasr.grad),
+    ]:
+        assert torch.isfinite(gc).all(), f"EXL3LoRAFunction {name} overflowed to inf/nan"
+        assert torch.allclose(gc, gr, rtol=2e-2, atol=1e-1), f"EXL3LoRAFunction {name} mismatch"
+
+    # (b) EXL3LoRAHadFunction with PiSSA offsets
+    suh = torch.ones(in_f, dtype=torch.float16)
+    svh = torch.ones(out_f, dtype=torch.float16)
+    had = torch.eye(128, dtype=torch.float16)
+    offs_a = torch.full((in_f, r), 4.0, dtype=torch.float16)
+    offs_b = torch.full((r, out_f), 4.0, dtype=torch.float16)
+
+    xh = x0.clone().requires_grad_(True)
+    ah = a0.clone().requires_grad_(True)
+    bh = b0.clone().requires_grad_(True)
+    yh = qlora_had_linear_forward(
+        xh, _mock_weight_fn(w), suh, svh, had,
+        lora_a=ah, lora_b=bh, scale=scale,
+        offs_a=offs_a, offs_b=offs_b, offs_scale=offs_scale,
+    )
+    yh.backward(g0)
+
+    assert torch.isfinite(yh).all(), "EXL3LoRAHadFunction forward overflowed"
+    for name, gc in [("grad_x", xh.grad), ("grad_a", ah.grad), ("grad_b", bh.grad)]:
+        assert torch.isfinite(gc).all(), f"EXL3LoRAHadFunction {name} overflowed to inf/nan"
+    print("[tier 2] M05 fp16 backward no pre-scale overflow PASSED")
+
+
+def test_qlora_linear_dropout_keeps_base_undropped():
+    """M06: QLoRALinear dropout must only hit the LoRA branch, never the base."""
+    torch.manual_seed(5)
+    in_f, out_f = 32, 24
+    weight = torch.randn(in_f, out_f, dtype=torch.float64)
+    bias = torch.randn(out_f, dtype=torch.float64)
+    mod = QLoRALinear(
+        weight_fn=_mock_weight_fn(weight),
+        in_features=in_f, out_features=out_f,
+        r=4, alpha=8.0, dropout=0.5, bias=bias, dtype=torch.float64,
+    )
+    mod.train()
+    x = torch.randn(16, in_f, dtype=torch.float64)
+    # With B == 0, LoRA branch is 0 so output must equal exact undropped base + bias.
+    y_init = mod(x)
+    assert torch.allclose(y_init, x @ weight + bias, atol=1e-10), \
+        "QLoRALinear dropout corrupted the frozen base projection"
+
+    # With nonzero B, train mode must vary across calls while eval is exact.
+    with torch.no_grad():
+        mod.lora_b.normal_(0, 0.5)
+    y1 = mod(x)
+    y2 = mod(x)
+    assert not torch.allclose(y1, y2), "QLoRALinear dropout had no effect in train mode"
+
+    mod.eval()
+    y_eval = mod(x)
+    expected = x @ weight + mod.scale * ((x @ mod.lora_a) @ mod.lora_b) + bias
+    assert torch.allclose(y_eval, expected, atol=1e-10)
+    print("[tier 2] M06 QLoRALinear dropout keeps base undropped PASSED")
+
+
 
 @pytest.fixture
 def model_dir() -> str:
@@ -251,6 +351,8 @@ def main():
         test_gradcheck_no_bias,
         test_matches_reference,
         test_module_b_zero_init_is_noop,
+        test_fp16_backward_no_prescale_overflow,
+        test_qlora_linear_dropout_keeps_base_undropped,
     ]
     if args.model:
         tests.append(partial(test_real_exl3_layer, args.model))

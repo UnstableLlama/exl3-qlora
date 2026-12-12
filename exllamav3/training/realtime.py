@@ -206,6 +206,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -218,6 +219,7 @@ import torch
 
 from .aux_offload import ModelParker, CacheParker
 from .fused_ce import DEFAULT_CHUNK, DEFAULT_VOCAB_CHUNK
+from .grad_guard import clip_grad_norm_if_finite
 from .vision import build_mm_batch, mrope_position_ids
 from .preference import (dpo_loss, kto_loss, orpo_loss, mismatched_kl_shift,
                          DPO_LOSS_TYPES, KTO_LOSS_TYPES, ORPO_NLL_MODES)
@@ -1120,17 +1122,30 @@ class RealtimeQLoRA:
                         n_win = sum(len(mb) for mb in window)
                         if kind == "sft":
                             w_loss, w_sup, w_tok = self._train_window_sft(window)
+                            win_finite = math.isfinite(w_loss)
+                            win_acc = None
+                        else:
+                            w_sup, w_tok, win_acc = self._train_window_pref(
+                                kind, window)
+                            win_finite = win_acc is not None
+                        is_finite, _ = clip_grad_norm_if_finite(
+                            self.net.trainable_parameters(),
+                            cfg.max_grad_norm,
+                            loss_finite=win_finite,
+                        )
+                        if not is_finite:
+                            self.opt.zero_grad(set_to_none=True)
+                            skipped += n_win
+                            continue
+                        if kind == "sft":
                             sft_n += n_win
                             sft_sup += w_sup
                             sft_loss_weighted += w_loss * w_sup
                         else:
-                            w_sup, w_tok = self._train_window_pref(
-                                kind, window, pref[kind])
+                            for key, val in win_acc.items():
+                                pref[kind][key] += val
                         sup_total += w_sup
                         tok_total += w_tok
-                        torch.nn.utils.clip_grad_norm_(
-                            self.net.trainable_parameters(),
-                            cfg.max_grad_norm or float("inf"))
                         self.opt.step()
                         self.step += 1
                         stats_steps += 1
@@ -1198,21 +1213,28 @@ class RealtimeQLoRA:
             loss = self.net.compute_loss(
                 input_ids, labels, attention_mask=attn, chunk=DEFAULT_CHUNK,
                 **extra)
+            lv = loss.item()
+            if not math.isfinite(lv):
+                return float("nan"), total_sup, tok
             w_i = n_sup / total_sup
             (loss * w_i).backward()
-            window_loss += loss.item() * w_i
+            window_loss += lv * w_i
             tok += int(attn.sum())
         return window_loss, total_sup, tok
 
-    def _train_window_pref(self, kind: str, window: Sequence[list],
-                           acc: dict) -> tuple:
+    def _train_window_pref(self, kind: str, window: Sequence[list]) -> tuple:
         """Backward through one accumulation window of DPO pairs or KTO rows.
         Example-weighted: each micro-batch's mean loss is scaled by its share
         of the window's examples (TRL's batch-mean reduction over the
-        effective batch). Metric SUMS land in ``acc`` (the caller divides).
-        Returns ``(supervised_tokens, total_tokens)``."""
+        effective batch). Returns ``(supervised_tokens, total_tokens, acc)``
+        where ``acc`` is ``None`` if any micro-batch produced a non-finite
+        loss (so the caller skips stepping without polluting metrics)."""
         n_win = sum(len(mb) for mb in window)
         sup = tok = 0
+        acc = ({"n": 0, "loss": 0.0, "acc": 0.0, "margin": 0.0}
+               if kind == "dpo" else
+               {"n": 0, "loss": 0.0, "kl": 0.0,
+                "n_d": 0, "reward_d": 0.0, "n_u": 0, "reward_u": 0.0})
         for mb in window:
             if kind == "dpo" and self.config.pair_objective == "orpo":
                 loss, m = self._orpo_batch(mb)
@@ -1220,16 +1242,19 @@ class RealtimeQLoRA:
                 loss, m = self._dpo_batch(mb)
             else:
                 loss, m = self._kto_batch(mb)
+            lv = loss.item()
+            if not math.isfinite(lv):
+                return sup, tok, None
             w_i = len(mb) / n_win
             (loss * w_i).backward()
             acc["n"] += len(mb)
-            acc["loss"] += loss.item() * len(mb)
+            acc["loss"] += lv * len(mb)
             for key, val in m.items():
                 if key in acc:
                     acc[key] += val
             sup += m["sup"]
             tok += m["tot"]
-        return sup, tok
+        return sup, tok, acc
 
     def _mm_kwargs(self, images: Sequence, lengths: Sequence[int],
                    padded_len: int) -> dict:

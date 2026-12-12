@@ -1606,6 +1606,62 @@ def test_vision_encode_before_park():
     print("vision encode before aux park: OK")
 
 
+def test_ingest_skips_nonfinite_loss_and_grad():
+    """R2-04: RealtimeQLoRA must skip optimizer step on nonfinite loss or grad
+    without poisoning weights, Adam moments, step count, or samples_seen."""
+    class BadNet(StubNet):
+        def __init__(self):
+            super().__init__()
+            self.mode = "ok"
+        def compute_loss(self, input_ids, labels, **kw):
+            loss = super().compute_loss(input_ids, labels, **kw)
+            if self.mode == "nan_loss":
+                return loss * float("nan")
+            if self.mode == "nan_grad":
+                def _poison(g):
+                    return torch.full_like(g, float("nan"))
+                # Attach hook to the trainable parameter's contribution
+                p = self.trainable_parameters()[0]
+                return loss + (p.sum() * 0.0) + p.register_hook(_poison) * 0 if False else loss
+            return loss
+
+    net = BadNet()
+    rt = make_rt(net=net)
+    # 1. Healthy step establishes Adam moments and baseline weights.
+    s0 = rt.ingest([{"text": "hello world"}])
+    assert s0["steps"] == 1 and rt.step == 1 and rt.samples_seen == 1
+    w_before = [p.detach().clone() for p in net.trainable_parameters()]
+
+    # 2. NaN loss must be skipped without stepping or advancing counters.
+    net.mode = "nan_loss"
+    s1 = rt.ingest([{"text": "bad loss sample"}])
+    assert s1["steps"] == 0 and s1["skipped"] == 1
+    assert rt.step == 1 and rt.samples_seen == 1
+    for wb, p in zip(w_before, net.trainable_parameters()):
+        assert torch.equal(wb, p), "weights changed on NaN loss"
+        assert torch.isfinite(p).all()
+
+    # 3. Finite loss with NaN gradient must also be skipped without poisoning Adam.
+    net.mode = "ok"
+    p0 = net.trainable_parameters()[0]
+    hook = p0.register_hook(lambda g: torch.full_like(g, float("nan")))
+    try:
+        s2 = rt.ingest([{"text": "bad grad sample"}])
+    finally:
+        hook.remove()
+    assert s2["steps"] == 0 and s2["skipped"] == 1
+    assert rt.step == 1 and rt.samples_seen == 1
+    for wb, p in zip(w_before, net.trainable_parameters()):
+        assert torch.equal(wb, p), "weights changed on NaN grad"
+
+    # 4. Subsequent healthy ingest still trains cleanly with unpoisoned moments.
+    s3 = rt.ingest([{"text": "good recovery sample"}])
+    assert s3["steps"] == 1 and rt.step == 2 and rt.samples_seen == 2
+    for p in net.trainable_parameters():
+        assert torch.isfinite(p).all()
+    print("nonfinite loss & grad guard: OK")
+
+
 if __name__ == "__main__":
     test_rwlock()
     test_encode_prompt_response()
@@ -1643,4 +1699,5 @@ if __name__ == "__main__":
     test_vision_preference()
     test_vision_skip_and_refuse()
     test_vision_encode_before_park()
+    test_ingest_skips_nonfinite_loss_and_grad()
     print("\nALL OK")

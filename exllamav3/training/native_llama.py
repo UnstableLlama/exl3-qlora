@@ -110,6 +110,7 @@ from .qlora_linear import EXL3LoRAFunction, EXL3LoRAHadFunction, init_lora_a_
 from .expert_bank import build_bank
 from .fused_ce import (
     fused_linear_cross_entropy, fused_linear_cross_entropy_vocab_chunked,
+    trainable_head_cross_entropy,
     DEFAULT_CHUNK, DEFAULT_VOCAB_CHUNK, IGNORE_INDEX,
 )
 from .gdn import (
@@ -655,9 +656,16 @@ class DiffLinear(nn.Module):
     qa_state = None       # shared {"tick", "seed"} dict owned by the net
     qa_layer_id = 0       # stable per-layer seed offset
 
-    # LoRA-branch dropout (PEFT's lora_dropout). Class default so headless
-    # instances and pre-feature checkpoints behave exactly as before.
-    lora_drop = None
+    # Padding / output-trimming defaults so headless instances (built via
+    # __new__) behave as unpadded, untrimmed linears (M07).
+    trim_padded_out = False
+    out_real = None
+
+    # NOTE: Do NOT define a class attribute `lora_drop = None` here! Assigning
+    # `self.lora_drop = nn.Dropout(...)` registers it in `self._modules`, NOT
+    # `self.__dict__`, so a class attribute would shadow `_modules["lora_drop"]`
+    # and silently disable LoRA dropout (R2-02). Initialized per-instance in
+    # __init__; readers use getattr(self, "lora_drop", None) for headless mocks.
 
     # Whether the frozen Linear's bias enters the forward. Class default so
     # headless instances behave as before. False on MoE ROUTERS: the inference
@@ -689,6 +697,17 @@ class DiffLinear(nn.Module):
         self.r = r
         self.lora_alpha = float(alpha)
         self.use_rslora = use_rslora
+        # Record real (unpadded) widths and output-trimming for BOTH adapted
+        # (r > 0) and frozen (r == 0) linears so forward matches Linear.forward
+        # on padded dimensions (M07).
+        self.in_real, self.out_real = lora_pad_bounds(
+            linear, self.in_features, self.out_features)
+        self.has_padding = (self.in_real < self.in_features
+                            or self.out_real < self.out_features)
+        self.trim_padded_out = bool(getattr(linear, "trim_padded_out", False))
+        # PEFT-style lora_dropout: initialized per-instance (never as a class
+        # attribute, which would shadow _modules["lora_drop"]).
+        self.lora_drop = None
 
         if r > 0:
             denom = (r ** 0.5) if use_rslora else r
@@ -705,10 +724,6 @@ class DiffLinear(nn.Module):
             # exactly zero (zeroed here, gradient-masked for the whole run,
             # asserted at save -- see lora_pad_bounds). Unpadded layers pay
             # nothing: no hook, no mask.
-            self.in_real, self.out_real = lora_pad_bounds(
-                linear, self.in_features, self.out_features)
-            self.has_padding = (self.in_real < self.in_features
-                                or self.out_real < self.out_features)
             if self.has_padding:
                 zero_lora_padding_(self.lora_a, self.lora_b,
                                    self.in_real, self.out_real, count=False)
@@ -717,13 +732,12 @@ class DiffLinear(nn.Module):
             # PEFT-style lora_dropout: dropout on the LoRA branch's input only,
             # the frozen base path always sees the undropped x. Train-time only
             # (nn.Dropout is identity in eval; forward also gates on training).
-            self.lora_drop = nn.Dropout(dropout) if dropout > 0.0 else None
+            if dropout > 0.0:
+                self.lora_drop = nn.Dropout(dropout)
         else:
             self.scale = 1.0
             self.register_parameter("lora_a", None)
             self.register_parameter("lora_b", None)
-            self.in_real, self.out_real = self.in_features, self.out_features
-            self.has_padding = False
 
         # Frozen PiSSA offset (see lora_init): when set, the frozen weight is
         # served as W_q - scale·(a0@b0), realizing the PiSSA residual base
@@ -834,12 +848,28 @@ class DiffLinear(nn.Module):
         """The LoRA branch on the DROPPED input, through plain autograd
         (grads reach the fp32 masters through the .to casts, same as the
         fused Functions' cast-back)."""
+        dropped = self.lora_drop(xc)
+        if xc.dtype == torch.float16:
+            # Avoid fp16 pre-scale overflow in low-rank matmuls / backward (M05).
+            a = self.lora_a.to(torch.float32)
+            b = self.lora_b.to(torch.float32)
+            return (self.scale * ((dropped.to(torch.float32) @ a) @ b)).to(xc.dtype)
         a = self.lora_a.to(xc.dtype)
         b = self.lora_b.to(xc.dtype)
-        return self.scale * ((self.lora_drop(xc) @ a) @ b)
+        return self.scale * ((dropped @ a) @ b)
+
+    def _maybe_trim_out(self, y: torch.Tensor) -> torch.Tensor:
+        if (self.trim_padded_out and self.out_real is not None
+                and self.out_real < self.out_features):
+            return y[..., :self.out_real].contiguous()
+        return y
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xc = x.to(self.compute_dtype)
+        # Match Linear.forward (M07): zero-extend inputs narrower than the
+        # padded weight width (e.g. hidden_size not divisible by pad_to=128).
+        if xc.shape[-1] < self.in_features:
+            xc = F.pad(xc, (0, self.in_features - xc.shape[-1]))
 
         # lora_dropout: the fused Functions share ONE input between the frozen
         # base matmul and the LoRA branch, but PEFT dropout must hit only the
@@ -850,7 +880,8 @@ class DiffLinear(nn.Module):
         # path, so parity/gradcheck numerics are untouched. Incompatible with
         # quant_aware=ste (rejected at configure time): ste's closure relies
         # on the un-dropped branch cancelling its -delta term.
-        drop_lora = (self.lora_drop is not None and self.training
+        lora_drop = getattr(self, "lora_drop", None)
+        drop_lora = (lora_drop is not None and self.training
                      and self.adapter_enabled and self.lora_a is not None)
 
         # Fast path (audit A1): trellis inner + activation-side transforms.
@@ -865,31 +896,34 @@ class DiffLinear(nn.Module):
             bias = self._bias()
             if not self.adapter_enabled:
                 # Reference view: pure frozen base -- no LoRA, no pissa offset.
-                return EXL3LoRAHadFunction.apply(
+                y = EXL3LoRAHadFunction.apply(
                     xc, None, None, bias, 1.0,
                     inner_fn, suh, svh, had, None, None, 1.0)
+                return self._maybe_trim_out(y)
             if drop_lora:
                 y = EXL3LoRAHadFunction.apply(
                     xc, None, None, bias, 1.0,
                     inner_fn, suh, svh, had,
                     self.init_a0, self.init_b0, self.scale)
-                return y + self._lora_drop_term(xc)
-            return EXL3LoRAHadFunction.apply(
+                return self._maybe_trim_out(y + self._lora_drop_term(xc))
+            y = EXL3LoRAHadFunction.apply(
                 xc, self.lora_a, self.lora_b, bias, self.scale,
                 inner_fn, suh, svh, had,
                 # PiSSA residual base as a low-rank activation term instead of
                 # the per-reconstruction full-weight addmm of _weight_closure.
                 self.init_a0, self.init_b0, self.scale)
+            return self._maybe_trim_out(y)
 
         if not self.adapter_enabled:
             # Reference view: pure frozen base -- no LoRA term, no pissa offset
             # (backbone.frozen_weight_closure directly, bypassing the residual).
-            return EXL3LoRAFunction.apply(
+            y = EXL3LoRAFunction.apply(
                 xc, None, None,
                 self._bias(),
                 1.0,
                 backbone.frozen_weight_closure(self.linear, self.compute_dtype),
             )
+            return self._maybe_trim_out(y)
         if drop_lora:
             # Closure includes the pissa residual and any quant-aware NOISE
             # perturbation; only the trainable low-rank term moves outside.
@@ -899,13 +933,14 @@ class DiffLinear(nn.Module):
                 1.0,
                 self._weight_closure_qa(),
             )
-            return y + self._lora_drop_term(xc)
-        return EXL3LoRAFunction.apply(
+            return self._maybe_trim_out(y + self._lora_drop_term(xc))
+        y = EXL3LoRAFunction.apply(
             xc, self.lora_a, self.lora_b,
             self._bias(),
             self.scale,
             self._weight_closure_qa(),
         )
+        return self._maybe_trim_out(y)
 
     def _bias(self):
         if not self.use_bias:
@@ -913,10 +948,11 @@ class DiffLinear(nn.Module):
         return backbone.frozen_bias(self.linear, self.compute_dtype)
 
     def extra_repr(self) -> str:
+        ld = getattr(self, "lora_drop", None)
         return (f"key={self.key}, in={self.in_features}, out={self.out_features}, "
                 f"r={self.r}, compute_dtype={self.compute_dtype}"
                 f"{', pissa_offset' if self.init_a0 is not None else ''}"
-                f"{f', dropout={self.lora_drop.p}' if self.lora_drop is not None else ''}")
+                f"{f', dropout={ld.p}' if ld is not None else ''}")
 
 
 class NativeLlamaQLoRA(nn.Module):
@@ -2459,7 +2495,15 @@ class NativeLlamaQLoRA(nn.Module):
             # raw affinities normalized over the selected set (+1e-20) and
             # scaled by routed_scaling_factor. Differentiable through the
             # affinities; the selection is piecewise-constant / fixed.
-            scores = F.softplus(logits).sqrt()                  # [nt, E] >=fp32
+            # Asymptotically exact tail branch avoids 0 * inf = NaN in sqrt
+            # backward when F.softplus(z) underflows to 0 on very negative
+            # unselected router logits (M08): for z < -40, sqrt(log(1+e^z)) ==
+            # exp(0.5 * z) to full float64 precision with finite derivative.
+            scores = torch.where(
+                logits < -40.0,
+                torch.exp(0.5 * logits.clamp_max(-40.0)),
+                torch.sqrt(F.softplus(logits.clamp_min(-40.0))),
+            )                                                   # [nt, E] >=fp32
             if rtype == "sqrtsp_hash":
                 assert input_ids is not None, \
                     "sqrtsp_hash (DeepSeek-V4 hash-MoE) routing needs the input ids"
@@ -3784,41 +3828,28 @@ class NativeLlamaQLoRA(nn.Module):
                     z = z + (htr.sum() * 0.0).to(z.device)
                 return z
 
-            hs = backbone.to_device(hs[valid], w.device).to(w.dtype)
-            # Keep logits in the head's dtype: an extra fp32 copy of [supervised
-            # tokens, vocab] doubles the single biggest allocation on the head device
-            # (~6.7 GB on a 262k-vocab base) and OOMs. The matmul already accumulates
-            # in fp32 internally; F.cross_entropy is stable on the resulting logits.
-            logits = hs @ w
-            if self.lora_head:
-                # Low-rank head shift: logits += scale * (hs @ A) @ B.
-                # a/b are fp32 masters (like every other LoRA here) but hs was cast
-                # to w.dtype above, so they must be cast to match or the matmul
-                # raises. Cast to hs.dtype, NOT compute_dtype (the lora_embed path's
-                # convention): the delta is added to `logits`, which is w.dtype --
-                # an exl3 head reconstructs fp16 even in a bf16 run, and a bf16 delta
-                # would type-promote that add to fp32, i.e. a [supervised_tok, vocab]
-                # fp32 buffer (~2 GB at 202k vocab) on the head device.
-                ha = self.head_lora_a.to(hs.dtype)
-                hb = self.head_lora_b.to(hs.dtype)
-                logits = logits + self._module_lora_scale * ((hs @ ha) @ hb)
-            if htr is not None:
-                # Trained head columns: the logits of the trained tokens come
-                # from the trained rows (out-of-place index_copy keeps the
-                # [tokens, vocab] buffer count at one and is differentiable
-                # w.r.t. the rows). Same dtype rule as the head LoRA above.
-                cols = hs @ htr.to(hs.device).to(hs.dtype).t()        # [tokens, n]
-                logits = logits.index_copy(1, self.token_ids.to(logits.device), cols)
-            if self.final_softcap:
-
-                # In place: the out-of-place chain (`cap * tanh(logits / cap)`)
-                # holds three [supervised, vocab] buffers at its peak; div_/tanh_
-                # reuse the logits buffer so the peak is two. Safe: matmul/add
-                # save their inputs, not outputs; div-by-scalar saves nothing;
-                # tanh_'s backward uses its own output, which the final
-                # out-of-place scalar mul leaves unmodified.
-                logits = logits.div_(self.final_softcap).tanh_() * self.final_softcap
-            return F.cross_entropy(logits, lbl[valid].to(w.device))
+            hs_valid = backbone.to_device(hs[valid], w.device)
+            tgt_valid = lbl[valid].to(w.device)
+            ha = self.head_lora_a.to(w.device) if self.lora_head else None
+            hb = self.head_lora_b.to(w.device) if self.lora_head else None
+            htr_dev = htr.to(w.device) if htr is not None else None
+            tids_dev = self.token_ids.to(w.device) if htr is not None else None
+            # Token-chunked fp32-softmax CE (M21): avoids materializing [M, V]
+            # AND prevents fp16 logit-gradient subnormal underflow on EXL3
+            # heads when lora_head / head_token_rows / train_head is active.
+            return trainable_head_cross_entropy(
+                hs_valid,
+                tgt_valid,
+                w,
+                train_head=bool(self.train_head),
+                head_lora_a=ha,
+                head_lora_b=hb,
+                lora_scale=self._module_lora_scale if self.lora_head else 1.0,
+                head_token_rows=htr_dev,
+                token_ids=tids_dev,
+                chunk=chunk,
+                softcap=self.final_softcap,
+            )
         # The fused head matmuls hidden against the frozen head weight, which
         # lives on the head's device; co-locate them (no-op single-device).
         hidden = backbone.to_device(hidden, self._head_device)

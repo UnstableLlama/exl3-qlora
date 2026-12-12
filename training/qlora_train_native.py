@@ -55,6 +55,9 @@ import torch
 from exllamav3 import Config, Model, Tokenizer
 from exllamav3.training.native_llama import (NativeLlamaQLoRA, parse_lr_group_specs,
                                              describe_lr_groups, adapter_has_no_linear)
+from exllamav3.training.grad_guard import (
+    clip_grad_norm_if_finite, clear_offload_grads,
+)
 
 # Local run logger + self-contained HTML report -- the default logging path
 # (replaces wandb for shareable dashboards). Same dir on sys.path when this file
@@ -3635,6 +3638,7 @@ def _run_main():
             n_sups = [int((w[1][:, 1:] != -100).sum()) for w in window]
             total_sup = max(sum(n_sups), 1)
             timer.mark("data")
+            step_finite = True
             for (input_ids, labels, attn, pos_ids, seg_ids, mm), n_sup in zip(window, n_sups):
                 loss = net.compute_loss(input_ids, labels, attention_mask=attn,
                                         chunk=args.ce_chunk,
@@ -3644,6 +3648,9 @@ def _run_main():
                 # sections split cleanly at the sync.
                 loss_val = loss.item()
                 timer.mark("fwd")
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
                 w_i = (n_sup / total_sup) if args.ga_loss == "token" \
                     else (1.0 / args.grad_accum)
                 with _backbone.backward_dequant_cache(enable=dequant_cache):
@@ -3661,13 +3668,22 @@ def _run_main():
             # grad norm BEFORE clipping is a direct check that gradients reach the
             # adapters (a flat ~0 here would mean the backward graph is broken).
             # Under --offload-embed-head-optim the embed/head params are excluded
-            # (torchao's CPUOffloadOptimizer forbids grad clipping on its params);
-            # the LoRA grads are what the norm/clip should reflect anyway.
+            # from clipping (torchao's CPUOffloadOptimizer forbids grad clipping on
+            # its params), but their grads are still checked for finiteness (R2-04).
             clip_params = (net.lora_parameters() if offload_opt is not None
                            else net.trainable_parameters())
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                clip_params, args.max_grad_norm or float("inf")
-            ).item()
+            is_finite, gnorm = clip_grad_norm_if_finite(
+                clip_params, args.max_grad_norm,
+                offload_opt=offload_opt, loss_finite=step_finite,
+            )
+            if not is_finite:
+                opt.zero_grad(set_to_none=True)
+                clear_offload_grads(offload_opt)
+                timer.mark("opt")
+                timer.end_step()
+                print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                      f"loss/grad detected -- skipping optimizer step")
+                continue
             if offload_opt is not None:
                 # Mirror the schedule's current LR (the one opt.step() is about to use)
                 # onto the offload optimizer, which has no scheduler support, then step
