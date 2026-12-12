@@ -96,13 +96,14 @@ class _Layer:
 
 
 class _Slot:
-    __slots__ = ("buf", "layer", "event", "waited")
+    __slots__ = ("buf", "layer", "event", "waited", "readers")
 
     def __init__(self, buf, event):
         self.buf = buf          # 1-D device buffer, sized to the largest layer
         self.layer = None       # index of the layer it holds
         self.event = event      # CUDA event of the last fill (None on CPU)
         self.waited = set()     # streams that already waited on `event`
+        self.readers = {}       # stream_id -> Stream that read this generation (M14)
 
 
 class _ReconstructHook:
@@ -280,13 +281,20 @@ class ExpertStreamer:
         if self.cuda:
             cur = torch.cuda.current_stream(self.device)
             side = self._side_stream()
-            # Every kernel already enqueued on the compute stream (the slot's
-            # previous layer's reads) completes before the overwrite.
-            side.wait_stream(cur)
+            # M14: wait on EVERY reader stream that accessed this slot during
+            # its previous generation (plus the current stream) before the side
+            # stream overwrites the buffer, preventing cross-stream data races.
+            waited_ids = set()
+            for sid, rstream in slot.readers.items():
+                side.wait_stream(rstream)
+                waited_ids.add(sid)
+            if cur.cuda_stream not in waited_ids:
+                side.wait_stream(cur)
             with torch.cuda.stream(side):
                 slot.buf[:n].copy_(layer.host, non_blocking=True)
             slot.event.record(side)
             slot.waited = set()
+            slot.readers = {}
         else:
             slot.buf[:n].copy_(layer.host)
         self.stats["copies"] += 1
@@ -301,6 +309,7 @@ class ExpertStreamer:
             return
         cur = torch.cuda.current_stream(self.device)
         key = cur.cuda_stream
+        slot.readers[key] = cur
         if key not in slot.waited:
             cur.wait_event(slot.event)
             slot.waited.add(key)

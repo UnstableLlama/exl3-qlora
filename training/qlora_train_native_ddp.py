@@ -84,6 +84,38 @@ def is_main(rank):
     return rank == 0
 
 
+def ddp_allreduce_grads(params, world_size: int, device) -> None:
+    """Average trainable grads across DDP ranks using a global per-param usage
+    bitmap (R2-07/R2-08): only all-reduce params that received a grad on AT
+    LEAST ONE rank. Untouched MoE experts remain ``grad=None`` on every rank
+    (avoiding spurious AdamW weight decay / momentum updates), while experts
+    routed on a subset of ranks zero-fill on idle ranks so collectives stay
+    in strict lockstep."""
+    params = list(params)
+    if not params:
+        return
+    used = torch.tensor([1 if p.grad is not None else 0 for p in params],
+                        dtype=torch.int32, device=device)
+    dist.all_reduce(used, op=dist.ReduceOp.MAX)
+    for p, u in zip(params, used.tolist()):
+        if not u:
+            continue
+        if p.grad is None:
+            p.grad = torch.zeros_like(p)
+        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+        p.grad /= world_size
+
+
+def ddp_broadcast_flag(flag: bool, rank: int, device) -> bool:
+    """Broadcast rank 0's boolean decision to all ranks before entering a
+    collective/barrier (R2-09) so minor floating-point eval drift or
+    filesystem visibility skew can never deadlock ``dist.barrier()``."""
+    t = torch.tensor([1 if (is_main(rank) and flag) else 0],
+                     dtype=torch.int32, device=device)
+    dist.broadcast(t, src=0)
+    return bool(t.item())
+
+
 def main():
     """Run the DDP trainer with failure capture (mirrors the single-GPU arm):
     any exception on rank 0 appends a status=failed row to the run-log CSV and
@@ -851,23 +883,7 @@ def _run_main():
         shard, args.batch, seed=args.shuffle_seed + 1234 + rank)
 
     def allreduce_grads():
-        # Average trainable grads across ranks == DDP. Once per optimizer step,
-        # after accumulation, before clipping. NB: with --train-embeddings/-head
-        # the embed/head grads (vocab x hidden) are reduced here too -- much
-        # larger than the usual few-MB LoRA grads.
-        #
-        # Zero-fill missing grads first: with routed-expert adapters
-        # (expert_* targets on a MoE model) an expert can receive tokens on
-        # one rank but not another, leaving p.grad None on some ranks only --
-        # the old per-rank `if grad is not None: all_reduce` would then pair
-        # MISMATCHED collectives across ranks (hang / silent corruption).
-        # Zero is the correct value for "no tokens routed here this step",
-        # and every rank running every all_reduce keeps them in lockstep.
-        for p in net.trainable_parameters():
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-            p.grad /= world_size
+        ddp_allreduce_grads(net.trainable_parameters(), world_size, device)
 
     def save(tag, directory=None):
         # Single writer; every rank holds identical adapters after the all-reduce.
@@ -1178,10 +1194,12 @@ def _run_main():
                     if v2 is not None:
                         parts.append(f"{eval2_label} {v2:.4f}")
                     print(f"    [eval] step {step}: " + " | ".join(parts))
-                # Track best val for the run log regardless of --save-best; all
-                # ranks evaluate identically so they branch in lockstep (save()
-                # has a barrier). Only checkpoint when --save-best.
-                if vl is not None and vl < best_val:
+                # R2-09: broadcast rank 0's best-checkpoint decision before
+                # branching into save() (which calls dist.barrier()), so tiny
+                # cross-rank FP eval drift can never deadlock the barrier.
+                is_new_best = ddp_broadcast_flag(
+                    vl is not None and vl < best_val, rank, device)
+                if is_new_best:
                     best_val = vl
                     best_val_step = step
                     if args.save_best:
@@ -1241,7 +1259,10 @@ def _run_main():
         # final_dir() (and populate --out if no best adapter exists yet).
         if args.save_best and val_examples:
             if step > 0:
-                if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                need_init_best = ddp_broadcast_flag(
+                    not os.path.exists(os.path.join(args.out, "adapter_config.json")),
+                    rank, device)
+                if need_init_best:
                     if is_main(rank):
                         print(f"\nInterrupted at step {step} before any best eval; saving to {args.out}.")
                     save("[interrupted]")
@@ -1271,14 +1292,20 @@ def _run_main():
         val_loss = evaluate()
         val2_loss = eval_loss(val2_examples)
     if status != "interrupted":
-        # R2-15 / R3-18: final off-cadence eval participates in --save-best selection.
-        if val_loss is not None and val_loss < best_val:
+        # R2-15 / R3-18 / R2-09: final off-cadence eval participates in --save-best
+        # selection; broadcast rank 0's decision so all ranks enter save() in lockstep.
+        final_is_best = ddp_broadcast_flag(
+            val_loss is not None and val_loss < best_val, rank, device)
+        if final_is_best:
             best_val = val_loss
             best_val_step = step
             if args.save_best:
                 save(f"[best final step {step}, val {val_loss:.4f}]")
         if args.save_best and val_examples:
-            if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+            need_fallback = ddp_broadcast_flag(
+                not os.path.exists(os.path.join(args.out, "adapter_config.json")),
+                rank, device)
+            if need_fallback:
                 save("Done. [fallback to --out]")
             save("Done. [final weights]", directory=final_dir(args.out))
         else:

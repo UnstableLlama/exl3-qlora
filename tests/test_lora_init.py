@@ -401,6 +401,60 @@ def test_rslora_scale():
     print("[lora_init] rslora scale PASSED")
 
 
+def test_phase6_eva_expert_bank_mtp_starved_and_looped():
+    """R2-05 & R2-28: EVA disables ExpertBank during prepass, runs MTP blocks,
+    handles lightly-routed experts (< r rows) & empty slices without SystemExit,
+    and supports looped Inkling2 decoders calling the same block multiple times."""
+    torch.manual_seed(0)
+    in_f, out_f, r = 16, 12, 4
+    w_q = DiffLinear(MockLinear(in_f, out_f, key="model.layers.0.self_attn.q_proj", dtype=torch.float32),
+                     r=r, alpha=float(r), compute_dtype=torch.float32)
+    w_k = DiffLinear(MockLinear(in_f, out_f, key="model.layers.0.self_attn.k_proj", dtype=torch.float32),
+                     r=r, alpha=float(r), compute_dtype=torch.float32)
+    w_exp = DiffLinear(MockLinear(in_f, out_f, key="model.layers.0.mlp.experts.0.gate_proj", dtype=torch.float32),
+                       r=r, alpha=float(r), compute_dtype=torch.float32)
+    w_mtp = DiffLinear(MockLinear(in_f, out_f, key="mtp.layers.0.self_attn.q_proj", dtype=torch.float32),
+                       r=r, alpha=float(r), compute_dtype=torch.float32)
+    exp_a_before = w_exp.lora_a.detach().clone()
+
+    class _LoopMtpNet(nn.Module):
+        expert_bank_enabled = True
+        def __init__(self):
+            super().__init__()
+            self._wrappers = [w_q, w_k, w_exp, w_mtp]
+            self._mtp_wrappers = [w_mtp]
+            self.mtp = object()
+            self.r = r
+            self.bank_seen_in_fwd = []
+            self.mtp_seen = []
+        def forward(self, input_ids, attention_mask=None, mtp=False):
+            self.bank_seen_in_fwd.append(self.expert_bank_enabled)
+            self.mtp_seen.append(mtp)
+            b, t = input_ids.shape
+            # Two looped executions of q/k with DIFFERENT input tensors (Inkling2)
+            for _ in range(2):
+                x = torch.randn(b, t, in_f)
+                w_q(x)
+                w_k(x)
+            # Lightly-routed expert: empty slice then only 1 row (< r=4)
+            w_exp(torch.randn(0, in_f))
+            w_exp(torch.randn(1, in_f))
+            if mtp:
+                w_mtp(torch.randn(b, t, in_f))
+            return None
+
+    net = _LoopMtpNet()
+    batches = [{"input_ids": torch.zeros(2, 6, dtype=torch.long)} for _ in range(2)]
+    apply_init_lora(net, "eva", svd_niter=4, verbose=False, eva_batches=batches)
+    assert net.bank_seen_in_fwd == [False, False], "ExpertBank must be disabled during EVA prepass"
+    assert net.expert_bank_enabled is True, "ExpertBank flag must be restored after EVA"
+    assert net.mtp_seen == [True, True], "EVA must pass mtp=True when MTP wrappers exist"
+    assert torch.equal(w_q.lora_a, w_k.lora_a)
+    assert torch.equal(w_exp.lora_a, exp_a_before), "starved expert must keep default init cleanly"
+    assert (w_mtp.lora_a.t() @ w_mtp.lora_a - torch.eye(r)).abs().max() < 1e-4
+    print("[lora_init] Phase 6 EVA (ExpertBank off, MTP, starved expert, looped Inkling2) PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([

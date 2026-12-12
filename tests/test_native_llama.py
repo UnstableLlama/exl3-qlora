@@ -1460,6 +1460,116 @@ def test_phase4_save_load_and_resume_invariants(tmp_path):
     print("[phase4] save/load/resume/manifest/horizon/pad-scrub invariants PASSED")
 
 
+def test_phase6_ddp_bitmap_inkling_head_and_expert_stream():
+    """M14, R2-07,08,28,30,31: DDP MoE global usage bitmap, Inkling2 execution
+    coords, tied embed/head effective projection in _head_logits, and
+    expert_stream multi-reader stream synchronization."""
+    import collections, contextlib, importlib.util as _ilu
+
+    # 1. R2-07/08: DDP global per-param usage bitmap leaves globally-unused
+    #    experts grad=None while syncing partially-routed experts cleanly.
+    ddp_src = open(os.path.join(_ROOT, "training", "qlora_train_native_ddp.py")).read()
+    lo = ddp_src.index("def ddp_allreduce_grads(")
+    hi = ddp_src.index("def ddp_broadcast_flag(")
+    reduced = []
+    class _FakeDist:
+        class ReduceOp:
+            MAX = "MAX"
+            SUM = "SUM"
+        @staticmethod
+        def all_reduce(t, op=None):
+            if op == "MAX":
+                # Simulate another rank having a grad on param 1 (not param 2!)
+                t[1] = 1
+            else:
+                reduced.append(t.clone())
+                t.mul_(2.0)  # pretend sum across 2 ranks
+    ns = {"torch": torch, "dist": _FakeDist}
+    exec(ddp_src[lo:hi], ns)
+    p0 = nn.Parameter(torch.ones(2)); p0.grad = torch.tensor([2.0, 4.0])
+    p1 = nn.Parameter(torch.ones(2))  # None on rank 0, active on rank 1
+    p2 = nn.Parameter(torch.ones(2))  # None on ALL ranks
+    ns["ddp_allreduce_grads"]([p0, p1, p2], world_size=2, device="cpu")
+    assert p0.grad is not None and torch.allclose(p0.grad, torch.tensor([2.0, 4.0]))
+    assert p1.grad is not None and torch.equal(p1.grad, torch.zeros(2))
+    assert p2.grad is None, "globally unused MoE expert must remain grad=None"
+    assert len(reduced) == 2
+
+    # 2. R2-28: Inkling2 feature_block_indices uses len(layer_plan), not len(blocks)
+    net_ink = _headless_net()
+    net_ink.blocks = [None] * 4
+    net_ink.layer_plan = [(i % 4, i // 4) for i in range(16)]
+    assert net_ink.feature_block_indices((0.25, 0.50, 0.75)) == [3, 7, 11]
+
+    # 3. R2-30 / R2-31: _head_logits honors tied embed_weight, lora_head, and head_token_rows
+    torch.manual_seed(0)
+    V, d, r = 10, 4, 2
+    net_h = _headless_net()
+    nn.Module.__init__(net_h)
+    net_h._adapters_off = False
+    net_h.head_vocab_chunk = 0
+    net_h._head_slice = None
+    net_h.final_softcap = 0.0
+    net_h.train_head = True
+    net_h._tied_embed_head = True
+    net_h.embed_weight = nn.Parameter(torch.randn(V, d))
+    net_h.head_weight = None
+    net_h.lora_head = True
+    net_h._module_lora_scale = 0.5
+    net_h.head_lora_a = nn.Parameter(torch.randn(d, r))
+    net_h.head_lora_b = nn.Parameter(torch.randn(r, V))
+    net_h.token_ids = torch.tensor([2, 7])
+    net_h.head_token_rows = nn.Parameter(torch.randn(2, d))
+    h = torch.randn(1, 3, d)
+    got = net_h._head_logits(h)
+    ref = h @ net_h.embed_weight.t() + 0.5 * ((h @ net_h.head_lora_a) @ net_h.head_lora_b)
+    ref = ref.clone()
+    ref[..., net_h.token_ids] = h @ net_h.head_token_rows.t()
+    assert torch.allclose(got, ref, atol=1e-5)
+
+    # 4. M14: expert_stream waits on ALL reader streams before evicting/refilling a slot
+    spec = _ilu.spec_from_file_location(
+        "exl3train.expert_stream",
+        os.path.join(_ROOT, "exllamav3", "training", "expert_stream.py"))
+    es = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(es)
+    class _FakeStream:
+        def __init__(self, sid):
+            self.cuda_stream = sid
+            self.waited_streams = []
+            self.waited_events = []
+        def wait_stream(self, other): self.waited_streams.append(other.cuda_stream)
+        def wait_event(self, ev): self.waited_events.append(ev)
+    class _FakeEvent:
+        def record(self, s): pass
+    s1, s2, side = _FakeStream(101), _FakeStream(202), _FakeStream(999)
+    streamer = es.ExpertStreamer("cpu", slots=2, pin=False)
+    streamer.cuda = True
+    streamer._side = side
+    slot = es._Slot(torch.zeros(4, dtype=torch.int16), _FakeEvent())
+    cur_ref = [s1]
+    orig_cur = torch.cuda.current_stream
+    orig_stream_ctx = torch.cuda.stream
+    try:
+        torch.cuda.current_stream = lambda dev=None: cur_ref[0]
+        torch.cuda.stream = lambda s: contextlib.nullcontext()
+        streamer._wait(slot)        # s1 reads slot
+        cur_ref[0] = s2
+        streamer._wait(slot)        # s2 also reads slot
+        assert set(slot.readers) == {101, 202}
+        # Now s2 triggers an eviction/fill on slot -> side MUST wait on BOTH s1 and s2!
+        lay = es._Layer(0)
+        lay.numel = 4
+        lay.host = torch.ones(4, dtype=torch.int16)
+        streamer._fill(lay, slot)
+        assert set(side.waited_streams) == {101, 202}, f"missed reader stream: {side.waited_streams}"
+        assert slot.readers == {}, "readers must reset for new slot generation"
+    finally:
+        torch.cuda.current_stream = orig_cur
+        torch.cuda.stream = orig_stream_ctx
+    print("[phase6] DDP bitmap, Inkling2 coords, tied/overlay head & expert_stream M14 PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([

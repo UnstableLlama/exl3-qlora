@@ -87,6 +87,7 @@ the preference trainer's single 2·batch-row policy forward.
 """
 
 from __future__ import annotations
+import contextlib
 from typing import Optional
 import torch
 
@@ -228,6 +229,27 @@ def configure_quant_aware(
               "no-op (fp16 base?)")
 
 
+@contextlib.contextmanager
+def pin_qa_tick(qa_state: Optional[dict], tick: Optional[int]):
+    """Bind an immutable ``tick`` onto ``qa_state`` for the duration of a
+    forward or checkpoint recompute (R2-21), so recomputation always uses the
+    exact noise realization of its originating forward even if ``qa_state["tick"]``
+    has since advanced."""
+    if qa_state is None or tick is None:
+        yield
+        return
+    sentinel = object()
+    prev = qa_state.get("active_tick", sentinel)
+    qa_state["active_tick"] = int(tick)
+    try:
+        yield
+    finally:
+        if prev is sentinel:
+            qa_state.pop("active_tick", None)
+        else:
+            qa_state["active_tick"] = prev
+
+
 def wrap_weight_closure(wrapper, base_fn):
     """
     Compose the quant-aware perturbation onto a wrapper's frozen-weight
@@ -242,12 +264,10 @@ def wrap_weight_closure(wrapper, base_fn):
         return base_fn
 
     if mode == "noise":
-        # Capture the tick NOW (closure-creation time = this micro-batch's
-        # forward): the checkpoint recompute re-runs DiffLinear.forward and
-        # captures the then-current tick, which the determinism contract in
-        # the module docstring guarantees is the same one.
-        seed = qa_seed(wrapper.qa_state["seed"], wrapper.qa_layer_id,
-                       wrapper.qa_state["tick"])
+        # Prefer the pinned active_tick when inside a forward/recompute scope
+        # (R2-21); fall back to qa_state["tick"] for standalone wrapper calls.
+        tick = wrapper.qa_state.get("active_tick", wrapper.qa_state["tick"])
+        seed = qa_seed(wrapper.qa_state["seed"], wrapper.qa_layer_id, tick)
 
         def noisy_fn():
             w = base_fn()

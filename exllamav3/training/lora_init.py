@@ -128,13 +128,19 @@ class EvaSketch:
         """Fold activation rows ``x`` ([..., in]) into the sketch (fp32)."""
         x = x.detach().reshape(-1, x.shape[-1])
         assert x.shape[-1] == self.in_features
+        if x.shape[0] == 0:
+            return
         for rows in x.split(max_chunk_rows):
+            if rows.shape[0] == 0:
+                continue
             rows = rows.float()
             self.total += float(rows.pow(2).sum())
             self.rows += rows.shape[0]
             m = rows if self.v is None else torch.cat(
                 [self.sv.unsqueeze(1) * self.v.t(), rows])
             q = min(self.k, *m.shape)
+            if q <= 0:
+                continue
             if self.niter > 0:
                 _, s, v = torch.svd_lowrank(m, q=q, niter=self.niter)
             else:
@@ -197,24 +203,32 @@ def _apply_eva(net, batches, svd_niter: int, verbose: bool) -> None:
     niter = min(svd_niter, 8) if svd_niter > 0 else 0
     oversample = 8
     sketches: dict[str, EvaSketch] = {}
-    site_ptr: dict[str, int] = {}       # site -> input data_ptr this forward
+    # Keyed by (site, exec_idx) so looped decoders (Inkling2, R2-28) executing
+    # the same block multiple times per forward verify shared-input mates within
+    # each loop pass while streaming every pass into the site's sketch.
+    site_ptr: dict[tuple[str, int], int] = {}
+    mod_calls: dict[int, int] = {}
     state = {"keep": None}              # [b, t] bool mask of real (non-pad) tokens
 
     def make_hook(site: str):
         def pre_hook(module, args_):
             x = args_[0]
+            mid = id(module)
+            exec_idx = mod_calls.get(mid, 0)
+            mod_calls[mid] = exec_idx + 1
             ptr = x.data_ptr()
-            prev = site_ptr.get(site)
+            skey = (site, exec_idx)
+            prev = site_ptr.get(skey)
             if prev is not None:
-                # A group-mate already streamed this forward's input; the group
-                # assumption must actually hold on this architecture.
+                # A group-mate already streamed this forward pass's input; the
+                # group assumption must actually hold on this architecture.
                 if prev != ptr:
                     raise RuntimeError(
-                        f"eva: grouped targets at site {site} saw different "
-                        f"input tensors -- shared-input assumption violated; "
-                        f"fix _EVA_SHARED_INPUT_GROUPS for this architecture.")
+                        f"eva: grouped targets at site {site} (pass {exec_idx}) "
+                        f"saw different input tensors -- shared-input assumption "
+                        f"violated; fix _EVA_SHARED_INPUT_GROUPS for this architecture.")
                 return
-            site_ptr[site] = ptr
+            site_ptr[skey] = ptr
             sk = sketches.get(site)
             if sk is None:
                 sk = sketches[site] = EvaSketch(
@@ -228,19 +242,34 @@ def _apply_eva(net, batches, svd_niter: int, verbose: bool) -> None:
     hooks = [w.register_forward_pre_hook(make_hook(_eva_site(w.key)))
              for w in wrappers]
     was_training = net.training
+    # R2-05: disable ExpertBank during EVA prepass so routed experts execute
+    # through their hooked DiffLinear wrappers instead of batched bank kernels.
+    had_bank_attr = "expert_bank_enabled" in getattr(net, "__dict__", {})
+    prev_bank = getattr(net, "expert_bank_enabled", True)
+    net.expert_bank_enabled = False
+    run_mtp = getattr(net, "mtp", None) is not None and any(
+        w.r > 0 for w in getattr(net, "_mtp_wrappers", ()))
     tokens = 0
     try:
         net.eval()
         for bt in batches:
             site_ptr.clear()
+            mod_calls.clear()
             am = bt.get("attention_mask")
             state["keep"] = am.bool() if am is not None else None
-            net.forward(**bt)
+            if run_mtp:
+                net.forward(**bt, mtp=True)
+            else:
+                net.forward(**bt)
             tokens += (int(am.sum()) if am is not None
                        else bt["input_ids"].numel())
     finally:
         for h in hooks:
             h.remove()
+        if had_bank_attr:
+            net.expert_bank_enabled = prev_bank
+        elif "expert_bank_enabled" in getattr(net, "__dict__", {}):
+            del net.expert_bank_enabled
         net.train(was_training)
 
     var_fracs: list[float] = []
@@ -248,14 +277,14 @@ def _apply_eva(net, batches, svd_niter: int, verbose: bool) -> None:
     for w in wrappers:
         try:
             a, captured, total = sketches[_eva_site(w.key)].top(w.r)
-        except (KeyError, RuntimeError):
+        except (KeyError, RuntimeError, SystemExit):
             # Routed MoE experts see only their routed share of the pre-pass
             # tokens; a rarely-hit expert can stream fewer rows than the rank
-            # needs (RuntimeError), or none at all (KeyError -- no sketch).
+            # needs (SystemExit/RuntimeError), or none at all (KeyError -- no sketch).
             # That is data sparsity, not a config error: keep the default
             # kaiming/zeros init for that adapter and report the count. For
-            # any NON-expert target the old hard failure stands -- there it
-            # really means the pre-pass budget is too small.
+            # any NON-expert target the hard failure stands -- there it really
+            # means the pre-pass budget is too small.
             if ".experts." in w.key:
                 starved_experts += 1
                 continue
