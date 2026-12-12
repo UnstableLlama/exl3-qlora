@@ -706,7 +706,25 @@ def load_trainable_token_init_map(arg):
         with open(s, encoding="utf8") as f:
             if s.endswith((".yaml", ".yml")):
                 import yaml
-                m = yaml.safe_load(f)
+
+                class _StrictLoader(yaml.SafeLoader):
+                    pass
+
+                def _strict_map(loader, node, deep=False):
+                    mapping = {}
+                    for k_node, v_node in node.value:
+                        k = loader.construct_object(k_node, deep=deep)
+                        if k in mapping:
+                            raise SystemExit(
+                                f"--trainable-tokens-init: duplicate YAML key {k!r} in {s}"
+                            )
+                        mapping[k] = loader.construct_object(v_node, deep=deep)
+                    return mapping
+
+                _StrictLoader.add_constructor(
+                    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _strict_map
+                )
+                m = yaml.load(f, Loader=_StrictLoader)
             else:
                 m = json.load(f)
     else:
@@ -1109,6 +1127,18 @@ def resolve_resumed_datasets(out_dir, resume_dir, roles, interactive=True,
     return resolved
 
 
+_SPAN_MARKER_TAG_RE = re.compile(r"(</?(?:un)?mask>)")
+
+
+def _upper_preserving_span_markers(text: str, span_markers: str) -> str:
+    """Uppercase ``text`` while leaving lowercase ``<mask>``/``<unmask>`` tags
+    intact so ``apply_span_markers`` parses and strips them cleanly (R3-07)."""
+    if span_markers == "off":
+        return text.upper()
+    parts = _SPAN_MARKER_TAG_RE.split(text)
+    return "".join(p if _SPAN_MARKER_TAG_RE.fullmatch(p) else p.upper() for p in parts)
+
+
 def _build_multi_turn_example(tokenizer, seg_builder, turns, seq_len,
                               clean_text, min_response_words,
                               uppercase_response, vision=None, refs=None,
@@ -1142,7 +1172,7 @@ def _build_multi_turn_example(tokenizer, seg_builder, turns, seq_len,
             t.get("tool_calls") or t.get("reasoning_content") for t in asst):
         return None, "short"
     if uppercase_response:
-        turns = [dict(t, content=t["content"].upper())
+        turns = [dict(t, content=_upper_preserving_span_markers(t["content"], span_markers))
                  if t["role"] == "assistant" and isinstance(t.get("content"), str)
                  else t for t in turns]
     try:
@@ -1179,7 +1209,7 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                        prompt_format="auto", shuffle=False, shuffle_seed=0,
                        config_name=None, chat_template_file=None,
                        template_vars=None, vision=None, last_turn_only=False,
-                       span_markers="off"):
+                       span_markers="off", val_frac=0.0):
     """
     Load an instruction dataset and tokenize for completion-only SFT using the
     model's native chat template (Llama-3, Mistral, etc. -- whatever
@@ -1268,14 +1298,26 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                                            eos_token=tokenizer.eos_token)
 
     examples = []
+    val_examples = [] if val_frac and val_frac > 0 else None
+    n_val_rows = max(1, int(len(ds) * val_frac)) if val_examples is not None else 0
     n_multi, n_mm, n_img, skipped = 0, 0, 0, {}
-    resolver = (vision.resolver(dataset_name, ds, messages_key)
+    view_tag = f"shuf={int(bool(shuffle))}:{shuffle_seed}:max={max_samples}"
+    resolver = (vision.resolver(dataset_name, ds, messages_key,
+                                split=split, config_name=config_name,
+                                view_tag=view_tag)
                 if vision is not None and messages_key else None)
     for row_idx, ex in enumerate(ds):
-        # --vision: flatten image content parts to sentinels (one per image,
-        # the pixels resolved lazily) so the chat renderers below see plain
-        # strings; the encode step re-expands each sentinel into the arch's
-        # image token layout. refs is empty on a text-only row.
+        # Split --val-frac row indices BEFORE applying train-only masks
+        # (--last-turn-only, --span-markers) so held-out eval rows stay
+        # unmasked like --eval-split (R3-06 / R2-32).
+        is_val = val_examples is not None and row_idx < n_val_rows
+        row_last_turn = False if is_val else last_turn_only
+        row_span_markers = "off" if is_val else span_markers
+        dest = val_examples if is_val else examples
+
+        # --vision: flatten content-parts lists (both image rows AND text-only
+        # content-parts lists, R3-03) so chat renderers see plain strings; the
+        # encode step re-expands image sentinels into the arch's token layout.
         refs = []
         if resolver is not None:
             try:
@@ -1285,9 +1327,10 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                 if skipped["unsupported_media"] <= 3:
                     print(f" -- skipping row {row_idx}: {e}")
                 continue
-            if refs:
+            if msgs is not ex.get(messages_key):
                 ex = dict(ex)
                 ex[messages_key] = msgs
+            if refs:
                 n_img += 1
         if messages_key and jinja:
             # The template is the single source of truth: every messages row
@@ -1305,13 +1348,13 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
             built, reason = _build_multi_turn_example(
                 tokenizer, row_builder, turns, seq_len, clean_text,
                 min_response_words, uppercase_response,
-                vision=vision, refs=refs, last_turn_only=last_turn_only,
-                span_markers=span_markers)
+                vision=vision, refs=refs, last_turn_only=row_last_turn,
+                span_markers=row_span_markers)
             if built is None:
                 skipped[reason] = skipped.get(reason, 0) + 1
             else:
                 n_multi += 1
-                examples.append(built)
+                dest.append(built)
             continue
         if messages_key:
             # Trailing non-assistant turns supervise nothing; trimming them
@@ -1328,13 +1371,13 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                 built, reason = _build_multi_turn_example(
                     tokenizer, seg_builder, turns, seq_len, clean_text,
                     min_response_words, uppercase_response,
-                    vision=vision, refs=refs, last_turn_only=last_turn_only,
-                    span_markers=span_markers)
+                    vision=vision, refs=refs, last_turn_only=row_last_turn,
+                    span_markers=row_span_markers)
                 if built is None:
                     skipped[reason] = skipped.get(reason, 0) + 1
                 else:
                     n_multi += 1
-                    examples.append(built)
+                    dest.append(built)
                 continue
             sys_text, instr, resp = single
             ctx = ""
@@ -1350,10 +1393,9 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
             continue
         # Smoke test: a maximally dense+consistent transform (every token of every
         # response changes), so there's no low-loss path that ISN'T uppercased and
-        # it must surface in generation. Only the response is transformed, so it
-        # proves a learned *behavior*, not input echoing.
+        # it must surface in generation. Preserve lowercase span-marker tags (R3-07).
         if uppercase_response:
-            resp = resp.upper()
+            resp = _upper_preserving_span_markers(resp, row_span_markers)
         user = instr if not ctx else f"{instr}\n\n{ctx}"
 
         # default_chat_prompt() already includes <|begin_of_text|> and ends with
@@ -1362,16 +1404,16 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
         # (exact mask boundary) and normalizes to exactly one leading BOS.
         prompt_text = build_prompt(user, system=sys_text or None)
         segs = [(prompt_text, False), (resp + eot, True)]
-        if span_markers != "off":
+        if row_span_markers != "off":
             # --span-markers on a single-turn row: only rows that actually
             # carry a marker leave the bit-exact prompt/response path.
-            marked = apply_span_markers(segs, span_markers)
+            marked = apply_span_markers(segs, row_span_markers)
             if marked != segs and not refs:
                 input_ids, labels = encode_segments(tokenizer, marked)
                 input_ids, labels = input_ids[:seq_len], labels[:seq_len]
                 if all(l == -100 for l in labels):
                     continue
-                examples.append({"input_ids": input_ids, "labels": labels})
+                dest.append({"input_ids": input_ids, "labels": labels})
                 continue
             segs = marked
         if refs:
@@ -1383,7 +1425,7 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
             if built is None:
                 skipped[reason] = skipped.get(reason, 0) + 1
             else:
-                examples.append(built)
+                dest.append(built)
             continue
         prompt_ids, resp_ids = encode_prompt_response(
             tokenizer, prompt_text, resp, eot)
@@ -1393,7 +1435,7 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
         labels = labels[:seq_len]
         if all(l == -100 for l in labels):
             continue  # response got truncated away; skip
-        examples.append({"input_ids": input_ids, "labels": labels})
+        dest.append({"input_ids": input_ids, "labels": labels})
 
     if n_img and int(os.environ.get("RANK", "0") or 0) == 0:
         print(f" -- vision: {n_img} rows carried images; {vision.describe()}")
@@ -1409,12 +1451,14 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                   f"(image/video/audio). They render as the template's "
                   f"placeholder tokens WITHOUT pixel features -- this trainer "
                   f"is text-only, so only the text is trained.")
+    if val_examples is not None:
+        return examples, val_examples
     return examples
 
 
 def build_lm_examples(tokenizer, dataset_name, split, seq_len,
                       text_key="text", max_samples=0, config_name=None,
-                      max_blocks=0):
+                      max_blocks=0, shuffle=False, shuffle_seed=0):
     """Plain-text language-modeling eval set (e.g. wikitext) for a second,
     task-independent held-out loss.
 
@@ -1431,6 +1475,9 @@ def build_lm_examples(tokenizer, dataset_name, split, seq_len,
     """
     # Many text corpora need a config (e.g. wikitext -> "wikitext-2-raw-v1").
     ds = load_dataset_split(dataset_name, split, config_name)
+    # Shuffle before capping when requested (EBFT pretrain --shuffle, R3-54).
+    if shuffle:
+        ds = ds.shuffle(seed=shuffle_seed)
     if max_samples and max_samples < len(ds):
         ds = ds.select(range(max_samples))
 
@@ -1558,13 +1605,15 @@ def pack_examples(examples, seq_len, pad_id, algo="bfd"):
             cur_labels += labs
             cur_seg += [seg] * len(ids)
             cur_pos += list(range(len(ids)))
-        pad = seq_len - len(cur_ids)
+        n_real = len(cur_ids)
+        pad = seq_len - n_real
         last_seg = cur_seg[-1] if cur_seg else 0
         blocks.append({
             "input_ids": cur_ids + [pad_id] * pad,
             "labels": cur_labels + [-100] * pad,
             "seg_ids": cur_seg + [last_seg] * pad,
             "position_ids": cur_pos + [0] * pad,
+            "n_real": n_real,
         })
     return blocks
 
@@ -1592,10 +1641,13 @@ def collate(batch, pad_id):
     pos3 = [] if mrope else None
     for b in batch:
         n = len(b["input_ids"])
+        n_real = min(int(b.get("n_real", n)), n)
         pad = maxlen - n
         input_ids.append(b["input_ids"] + [pad_id] * pad)
         labels.append(b["labels"] + [-100] * pad)
-        attn.append([1] * n + [0] * pad)
+        # Packed blocks are pre-padded to seq_len; mask trailing pad tokens
+        # using their tracked real length n_real (R3-09 / R2-29).
+        attn.append([1] * n_real + [0] * (maxlen - n_real))
         if packed:
             last_seg = b["seg_ids"][-1] if b["seg_ids"] else 0
             seg_ids.append(b["seg_ids"] + [last_seg] * pad)
@@ -1614,6 +1666,78 @@ def collate(batch, pad_id):
         position_ids,
         torch.tensor(seg_ids, dtype=torch.long) if packed else None,
     )
+
+
+def make_batch_index_iterator(n: int, batch_size: int, seed: int = 0):
+    """Infinite shuffled batch-index iterator over ``range(n)`` (R2-06/R3-01/R3-02).
+
+    - Fails fast with ``ValueError`` when ``n == 0`` or ``n < batch_size``
+      instead of spinning forever.
+    - Uses one advancing ``random.Random(seed)`` across epochs (never recreates
+      the RNG with a fixed seed per epoch).
+    - Carries leftover tail indices into the next epoch's first batch (avoiding
+      duplicates within the wrap batch) so tail rows are never permanently dropped.
+    """
+    if n == 0:
+        raise ValueError("dataset has 0 usable training examples")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if n < batch_size:
+        raise ValueError(
+            f"dataset has only {n} usable example(s), fewer than batch_size={batch_size}; "
+            f"lower --batch / --prompts-per-step or provide more data"
+        )
+
+    def _gen():
+        rng = random.Random(int(seed))
+        carry: list[int] = []
+        while True:
+            order = list(range(n))
+            rng.shuffle(order)
+            if carry:
+                need = batch_size - len(carry)
+                carry_set = set(carry)
+                front = [idx for idx in order if idx not in carry_set][:need]
+                front_set = set(front)
+                rest = [idx for idx in order if idx not in front_set]
+                pool = carry + front + rest
+            else:
+                pool = order
+            end = (len(pool) // batch_size) * batch_size
+            for i in range(0, end, batch_size):
+                yield pool[i:i + batch_size]
+            carry = pool[end:]
+
+    return _gen()
+
+
+def make_batch_iterator(examples, batch_size: int, seed: int = 0):
+    """Infinite shuffled batch iterator over ``examples`` backed by
+    :func:`make_batch_index_iterator`."""
+    idx_gen = make_batch_index_iterator(len(examples), batch_size, seed=seed)
+
+    def _gen():
+        for idxs in idx_gen:
+            yield [examples[j] for j in idxs]
+
+    return _gen()
+
+
+def balance_for_ddp(examples, world_size: int, batch_size: int):
+    """Ensure ``examples`` can serve every DDP rank with identical shard length
+    and at least ``batch_size`` examples per rank (R3-01 / R3-02)."""
+    n = len(examples)
+    min_needed = max(1, int(world_size)) * max(1, int(batch_size))
+    if n < min_needed:
+        raise ValueError(
+            f"DDP requires at least world_size * batch = {min_needed} usable "
+            f"training examples, got {n}"
+        )
+    rem = n % world_size
+    if rem == 0:
+        return list(examples)
+    pad = world_size - rem
+    return list(examples) + [examples[i % n] for i in range(pad)]
 
 
 def default_stop_conditions(model, tokenizer, eot=None):
@@ -2507,6 +2631,8 @@ def _run_main():
     ap.add_argument("--wandb-entity", default="",
                     help="wandb entity (user/team; empty = account default).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
 
     # Set before anything can build a renderer, so every jinja_renderers() call
     # in this process (dataset build, eval build, --sample-every prompts) agrees.
@@ -2861,7 +2987,8 @@ def _run_main():
     _FAIL_CTX["phase"] = "build_dataset"
     from chat_jinja import parse_template_vars
     template_vars = parse_template_vars(args.template_vars)
-    examples = build_sft_examples(
+    split_val_here = (not args.eval_split) and (args.val_frac > 0)
+    built = build_sft_examples(
         model, tokenizer, args.dataset, args.max_samples, args.seq_len,
         instruction_key=args.instruction_key, context_key=args.context_key,
         response_key=args.response_key, split=args.dataset_split,
@@ -2875,7 +3002,12 @@ def _run_main():
         shuffle=args.shuffle, shuffle_seed=args.shuffle_seed,
         chat_template_file=args.chat_template_file,
         template_vars=template_vars, vision=vdata,
+        val_frac=args.val_frac if split_val_here else 0.0,
     )
+    if split_val_here:
+        examples, pre_val_examples = built
+    else:
+        examples, pre_val_examples = built, []
     print(f" -- {len(examples)} SFT examples{' (shuffled)' if args.shuffle else ''}")
     assert examples, "no usable training examples"
     if vdata is not None and not any(ex.get("images") for ex in examples):
@@ -2989,9 +3121,8 @@ def _run_main():
         print(f" -- held-out eval: {len(val_examples)} {kind} examples from "
               f"split '{args.eval_split}'; {len(examples)} for training")
     elif args.val_frac > 0:
-        n_val = max(1, int(len(examples) * args.val_frac))
-        val_examples, examples = examples[:n_val], examples[n_val:]
-        print(f" -- held out {len(val_examples)} val examples; "
+        val_examples = pre_val_examples
+        print(f" -- held out {len(val_examples)} val examples (split before train-only masks); "
               f"{len(examples)} for training")
         assert examples, "val_frac too large; no training examples left"
 
@@ -3018,7 +3149,7 @@ def _run_main():
                 messages_key=args.messages_key, prompt_format=args.prompt_format,
                 config_name=args.eval2_config,
                 chat_template_file=args.chat_template_file,
-                template_vars=template_vars)
+                template_vars=template_vars, vision=vdata)
             kind = "SFT"
         print(f" -- eval2 ({eval2_label}): {len(val2_examples)} {kind} examples "
               f"from split '{args.eval2_split}'")
@@ -3219,12 +3350,8 @@ def _run_main():
                 print(f" -- WARNING: resume step {resume_step} >= --steps "
                       f"{args.steps}; nothing to do. Raise --steps/--epochs.")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(0).shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [examples[j] for j in order[i:i + args.batch]]
+    # Fail fast before entering the training loop if dataset < batch.
+    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed)
 
     # |dB| telemetry baseline. With an SVD init the raw ‖B‖ is dominated by the
     # constant init component (a whole run moves it in the 4th decimal), so the
@@ -3294,7 +3421,6 @@ def _run_main():
     def evaluate():
         return eval_loss(val_examples)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward the data stream to where the original process stopped:
         # the sequence is fully deterministic from Random(0), so skipping
@@ -3367,14 +3493,14 @@ def _run_main():
     if args.live_report and report is None:
         print(" -- --live-report needs the local report; ignoring (--no-report set)")
     elif args.live_report:
-        live_orders = {"order": list(range(len(examples))), "perms": []}
-        live_mpe = max(1, len(examples) // args.batch)  # micro-batches per pass
+        live_idx_gen = make_batch_index_iterator(
+            len(examples), args.batch, seed=args.shuffle_seed)
+        live_cache: list[list[int]] = []
 
-        def live_perm(e):
-            while len(live_orders["perms"]) <= e:
-                random.Random(0).shuffle(live_orders["order"])
-                live_orders["perms"].append(live_orders["order"][:])
-            return live_orders["perms"][e]
+        def live_mb(m):
+            while len(live_cache) <= m:
+                live_cache.append(next(live_idx_gen))
+            return live_cache[m]
 
         def live_batch_fn(s):
             if not (0 < s <= args.steps):
@@ -3382,10 +3508,10 @@ def _run_main():
             mbs = []
             for g in range(args.grad_accum):
                 m = (s - 1) * args.grad_accum + g
-                e, w = divmod(m, live_mpe)
+                e = (m * args.batch) // max(len(examples), 1)
                 seqs = [{"index": j,
                          "docs": decode_example_docs(tokenizer, examples[j])}
-                        for j in live_perm(e)[w * args.batch:(w + 1) * args.batch]]
+                        for j in live_mb(m)]
                 mbs.append({"micro": g, "epoch": e, "sequences": seqs})
             return {"step": s, "micro_batches": mbs}
 

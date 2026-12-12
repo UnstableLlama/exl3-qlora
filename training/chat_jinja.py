@@ -541,10 +541,35 @@ def jinja_renderers(model_dir, special_tokens=None, template_file=None,
         _raw_render = render
 
         def render(messages, add_generation_prompt=False, **kwargs):
-            return strip_sys_prompt_extras(
-                _raw_render(messages,
-                            add_generation_prompt=add_generation_prompt,
-                            **kwargs))
+            out = _raw_render(messages,
+                              add_generation_prompt=add_generation_prompt,
+                              **kwargs)
+            # Scope strip_sys_prompt_extras to the template preamble (before the
+            # first non-system turn's content) so user/assistant turns containing
+            # "Current date:", "Knowledge cutoff:", or triple newlines stay
+            # untouched (R3-08).
+            cut = len(out)
+            for m in messages or []:
+                if (m.get("role") or "").lower() == "system":
+                    continue
+                c = m.get("content")
+                if isinstance(c, str) and c:
+                    idx = out.find(c)
+                    if idx >= 0:
+                        cut = idx
+                        break
+                elif isinstance(c, (list, tuple)):
+                    for part in c:
+                        t = part.get("text") if isinstance(part, dict) else (
+                            part if isinstance(part, str) else "")
+                        if t:
+                            idx = out.find(t)
+                            if idx >= 0:
+                                cut = idx
+                                break
+                    if cut < len(out):
+                        break
+            return strip_sys_prompt_extras(out[:cut]) + out[cut:]
     base = dict(special_tokens or {})
     base.update(default_vars or {})
     seg_build = make_jinja_segment_builder(render, base)

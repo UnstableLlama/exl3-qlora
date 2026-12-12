@@ -1307,6 +1307,26 @@ def test_grad_guard_nonfinite_skips_and_clears_offload():
     print("[grad_guard] R2-04 nonfinite loss/grad/offload guard PASSED")
 
 
+def test_lr_groups_scalar_layer_zero():
+    """R2-26 / R3-45: scalar `layers: 0` (falsy int) must match ONLY layer 0,
+    never all layers, and normalize cleanly before logging."""
+    specs = _nl.parse_lr_group_specs(['{"name": "L0", "lr_mul": 0.5, "layers": 0, "modules": "q_proj"}'])
+    assert specs == [{"name": "L0", "lr_mul": 0.5, "layers": [0], "modules": ["q_proj"]}]
+    assert "L0=x0.5[q_proj,L0]" in _nl.describe_lr_groups(specs)
+
+    w0 = DiffLinear(MockLinear(8, 8, key="model.layers.0.self_attn.q_proj", dtype=torch.float32),
+                    r=2, alpha=4.0, compute_dtype=torch.float32)
+    w0.block_index = 0
+    w1 = DiffLinear(MockLinear(8, 8, key="model.layers.1.self_attn.q_proj", dtype=torch.float32),
+                    r=2, alpha=4.0, compute_dtype=torch.float32)
+    w1.block_index = 1
+    meta = [{"sliding_window": None}, {"sliding_window": None}]
+    default_p, groups = _nl.resolve_lr_groups([w0, w1], meta, specs, base_lr=1e-4, weight_decay=0.0)
+    assert len(groups) == 1 and len(groups[0]["params"]) == 2
+    assert len(default_p) == 2  # w1 stays in default group!
+    print("[lr_groups] R2-26 scalar layers: 0 PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([

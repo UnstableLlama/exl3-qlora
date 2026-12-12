@@ -76,6 +76,7 @@ from qlora_train_native import (  # noqa: E402
     snapshot_datasets, resolve_resumed_datasets,
     build_sft_examples, build_lm_examples,
     build_optimizer, make_lr_scheduler, resolve_steps_and_warmup,
+    make_batch_iterator, make_batch_index_iterator,
     parse_lr_group_specs,
     compute_even_split_budgets,
     format_prompt_and_eot, sample,
@@ -725,6 +726,8 @@ def _run_main():
     ap.add_argument("--live-report-port", type=int, default=0,
                     help="Port for --live-report (default 0 = pick a free one).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
     if args.temperature <= 0.0:
         raise SystemExit("--temperature must be > 0 for EBFT rollouts.")
     if args.top_k > 0 or args.top_p < 1.0:
@@ -941,7 +944,8 @@ def _run_main():
         examples = build_lm_examples(
             tokenizer, args.dataset, args.dataset_split, args.seq_len,
             text_key=args.text_key, max_samples=args.max_samples,
-            config_name=args.dataset_config)
+            config_name=args.dataset_config,
+            shuffle=args.shuffle, shuffle_seed=args.shuffle_seed)
     # Drop rows that can't host a single anchor.
     usable = [ex for ex in examples
               if pick_anchors(ex, args.gen_len, 1, args.min_context, random.Random(0))]
@@ -955,6 +959,8 @@ def _run_main():
 
     val_examples = []
     if args.eval_split:
+        eval_cfg = (None if (args.eval_dataset and args.eval_dataset != args.dataset)
+                    else args.dataset_config)
         if args.mode == "qa":
             val_examples = build_sft_examples(
                 model, tokenizer, args.eval_dataset or args.dataset,
@@ -965,7 +971,7 @@ def _run_main():
                 min_response_words=args.min_response_words,
                 messages_key=args.messages_key,
                 prompt_format=args.prompt_format,
-                config_name=args.dataset_config,
+                config_name=eval_cfg,
                 chat_template_file=args.chat_template_file,
                 template_vars=template_vars)
         else:
@@ -973,7 +979,7 @@ def _run_main():
                 tokenizer, args.eval_dataset or args.dataset, args.eval_split,
                 args.seq_len, text_key=args.text_key,
                 max_samples=args.eval_max_samples,
-                config_name=args.dataset_config)
+                config_name=eval_cfg)
         print(f" -- held-out eval: {len(val_examples)} examples from "
               f"'{args.eval_split}'")
     elif args.val_frac > 0:
@@ -1047,12 +1053,7 @@ def _run_main():
             print(f" -- resumed trainer state: continuing at step "
                   f"{resume_step + 1}/{args.steps}")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(args.shuffle_seed).shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [examples[j] for j in order[i:i + args.batch]]
+    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed)
 
     b0_refs = []
     with torch.no_grad():
@@ -1159,7 +1160,6 @@ def _run_main():
             parts.append(f"{em['eval_s']:.0f}s")
         return " | ".join(parts)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward the data stream to where the original process stopped
         # (see the SFT trainer; doc/bug_resume_data_order.md). Deterministic
@@ -1211,14 +1211,14 @@ def _run_main():
         print(" -- --live-report needs the local report; ignoring "
               "(--no-report set or no --out)")
     elif args.live_report:
-        live_orders = {"order": list(range(len(examples))), "perms": []}
-        live_mpe = max(1, len(examples) // args.batch)  # micro-batches per pass
+        live_idx_gen = make_batch_index_iterator(
+            len(examples), args.batch, seed=args.shuffle_seed)
+        live_cache: list[list[int]] = []
 
-        def live_perm(e):
-            while len(live_orders["perms"]) <= e:
-                random.Random(args.shuffle_seed).shuffle(live_orders["order"])
-                live_orders["perms"].append(live_orders["order"][:])
-            return live_orders["perms"][e]
+        def live_mb(m):
+            while len(live_cache) <= m:
+                live_cache.append(next(live_idx_gen))
+            return live_cache[m]
 
         def live_batch_fn(s):
             if not (0 < s <= args.steps):
@@ -1226,10 +1226,10 @@ def _run_main():
             mbs = []
             for g in range(args.grad_accum):
                 m = (s - 1) * args.grad_accum + g
-                e, w = divmod(m, live_mpe)
+                e = (m * args.batch) // max(len(examples), 1)
                 seqs = [{"index": j,
                          "docs": decode_example_docs(tokenizer, examples[j])}
-                        for j in live_perm(e)[w * args.batch:(w + 1) * args.batch]]
+                        for j in live_mb(m)]
                 mbs.append({"micro": g, "epoch": e, "sequences": seqs})
             return {"step": s, "micro_batches": mbs}
 

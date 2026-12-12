@@ -84,6 +84,40 @@ def test_engram_keys_forwarded():
     print("[launcher] train_ple / train_ngram_rows keys forwarded PASSED")
 
 
+def test_phase3_yaml_traps_and_defaults(tmp_path):
+    """R3-42, R3-43, R3-44: reject duplicate YAML keys, normalize YAML 1.1
+    off->False for string enums, and accept shipped template defaults across
+    all 5 launcher modes."""
+    from pathlib import Path
+    # R3-43: duplicate YAML key raises SystemExit
+    dup = tmp_path / "dup.yaml"
+    dup.write_text("model: /m\ntrain_ple: false\ntrain_ple: true\n")
+    with pytest.raises(SystemExit):
+        _launcher.load_yaml(dup)
+
+    # R3-42: unquoted `off` parsed by PyYAML 1.1 as False -> forwarded as "off"
+    off_cfg = tmp_path / "off.yaml"
+    off_cfg.write_text("model: /m\ntrainable_tokens_head: off\nspan_markers: off\n")
+    flat = _launcher.flatten_config(_launcher.load_yaml(off_cfg))
+    assert flat["trainable_tokens_head"] == "off"
+    assert flat["span_markers"] == "off"
+    argv = _launcher.build_backend_argv(dict(flat), str(off_cfg))
+    assert argv[argv.index("--trainable-tokens-head") + 1] == "off"
+    assert argv[argv.index("--span-markers") + 1] == "off"
+
+    # R3-44: shipped qlora_train_config.yaml validates in every mode
+    tpl_path = Path(_ROOT) / "training" / "qlora_train_config.yaml"
+    base = _launcher.flatten_config(_launcher.load_yaml(tpl_path))
+    base["model"] = "/tmp/fake"
+    for parallel, method in [("single", "sft"), ("ddp", "sft"),
+                             ("single", "ebft"), ("single", "dpo"), ("single", "grpo")]:
+        c = dict(base, parallel=parallel, method=method)
+        if method == "grpo":
+            c["reward"] = ["exact_answer"]
+        _launcher.validate_config(c, parallel, method)
+    print("[launcher] Phase 3 YAML traps & defaults parity PASSED")
+
+
 def main():
     test_lr_groups_forwarded_as_json()
     test_trainable_tokens_forwarded()

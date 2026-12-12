@@ -302,8 +302,10 @@ SINGLE_ONLY_DEFAULTS = {
     "ple_lr": None,
     "train_ngram_rows": False,
     "ngram_rows_lr": None,
-    "ngram_rows_max": None,
-
+    "ngram_rows_max": 2000000,
+    "stream_experts": False,
+    "stream_experts_slots": 2,
+    "ngram_ram": False,
     "offload_embed_head_optim": False,
     "offload_activations": False,
     "offload_mode": "async",
@@ -315,11 +317,44 @@ SINGLE_ONLY_DEFAULTS = {
     "wandb_project": "",
     "wandb_run_name": "",
     "wandb_entity": "",
+    "vision": False,
+    "images_key": "images",
+    "image_max_pixels": 0,
+    "vision_cache_gb": 8.0,
+    "vision_device": None,
     "mtp_targets": None,
     "mtp_loss_weight": 1.0,
     "freeze_trunk": False,
     "mtp_device": None,
+    "last_turn_only": False,
+    "span_markers": "off",
 }
+
+# Shared SFT defaults from qlora_train_config.yaml so switching a full sample
+# config to method: ebft|grpo|dpo|kto|simpo|orpo or parallel: ddp accepts
+# untouched template defaults without tripping unsupported-key errors (R3-44).
+COMMON_DEFAULTS = {
+    "lora_dropout": 0.0,
+    "grad_accum": 1,
+    "seq_len": 512,
+    "pack_algo": "bfd",
+    "ga_loss": "token",
+    "profile_dequant": 0,
+    "instruction_key": "instruction",
+    "context_key": "input",
+    "response_key": "output",
+    "min_response_words": 3,
+    "eval_max_blocks": 0,
+    "eval2_split": "test",
+    "eval2_max_samples": 0,
+    "eval2_max_blocks": 0,
+    "sample_every": 25,
+    "sample_prompt": "Tell me about your day.",
+}
+
+# String-enum keys whose literal "off" value is parsed by PyYAML 1.1 as boolean
+# False (R3-42). Map False -> "off" and reject True loudly.
+OFF_STRING_ENUM_KEYS = {"trainable_tokens_head", "span_markers"}
 
 
 def _strip_comment(line: str) -> str:
@@ -386,6 +421,8 @@ def _load_simple_yaml(path: Path) -> dict[str, Any]:
             key, value = line.split(":", 1)
             key = key.strip()
             value = value.strip()
+            if key in root:
+                raise SystemExit(f"{path}:{lineno}: duplicate YAML key: {key!r}")
             if not value:
                 child: dict[str, Any] = {}
                 root[key] = child
@@ -399,8 +436,33 @@ def _load_simple_yaml(path: Path) -> dict[str, Any]:
             if ":" not in line:
                 raise SystemExit(f"{path}:{lineno}: expected nested `key: value`")
             key, value = line.strip().split(":", 1)
-            current_map[key.strip()] = _parse_scalar(value.strip())
+            key = key.strip()
+            if key in current_map:
+                raise SystemExit(f"{path}:{lineno}: duplicate nested YAML key: {key!r}")
+            current_map[key] = _parse_scalar(value.strip())
     return root
+
+
+def _make_strict_yaml_loader(yaml_mod, path: Path):
+    """SafeLoader subclass that rejects duplicate mapping keys (R3-43)."""
+    class _StrictSafeLoader(yaml_mod.SafeLoader):
+        pass
+
+    def _construct_mapping(loader, node, deep=False):
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                line = key_node.start_mark.line + 1
+                raise SystemExit(f"{path}:{line}: duplicate YAML key: {key!r}")
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _StrictSafeLoader.add_constructor(
+        yaml_mod.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        _construct_mapping,
+    )
+    return _StrictSafeLoader
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -409,8 +471,9 @@ def load_yaml(path: Path) -> dict[str, Any]:
     except ImportError:
         data = _load_simple_yaml(path)
     else:
+        loader_cls = _make_strict_yaml_loader(yaml, path)
         with path.open("r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            data = yaml.load(f, Loader=loader_cls) or {}
     if not isinstance(data, dict):
         raise SystemExit(f"{path} must contain a YAML mapping at the top level")
     return data
@@ -466,6 +529,14 @@ def flatten_config(data: dict[str, Any]) -> dict[str, Any]:
         key = normalize_key(str(raw_key))
         if key in out:
             raise SystemExit(f"Duplicate config key after normalization: {raw_key!r}")
+        if key in OFF_STRING_ENUM_KEYS and isinstance(value, bool):
+            if value is False:
+                value = "off"
+            else:
+                raise SystemExit(
+                    f"{key}: YAML boolean True is invalid (did you write unquoted "
+                    f"'on'/'yes'?); pass an explicit string value"
+                )
         out[key] = value
     return out
 
@@ -515,6 +586,8 @@ def validate_config(cfg: dict[str, Any], parallel: str, method: str) -> None:
         if isinstance(value, (list, tuple, dict)) and not value:
             continue
         if key in SINGLE_ONLY_DEFAULTS and value == SINGLE_ONLY_DEFAULTS[key]:
+            continue
+        if key in COMMON_DEFAULTS and value == COMMON_DEFAULTS[key]:
             continue
         if key in EBFT_DEFAULTS and value == EBFT_DEFAULTS[key]:
             continue

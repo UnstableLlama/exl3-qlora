@@ -79,6 +79,7 @@ from qlora_train_native import (  # noqa: E402
     save_trainer_state, load_trainer_state, restore_optimizer_state,
     snapshot_datasets, resolve_resumed_datasets,
     build_optimizer, make_lr_scheduler, resolve_steps_and_warmup,
+    make_batch_iterator,
     parse_lr_group_specs,
     compute_even_split_budgets,
     _FAIL_CTX, _log_failure, _REPORT, _finish_report,
@@ -708,9 +709,12 @@ def _run_main():
 
     val_examples = []
     if args.eval_split:
+        eval_kw = dict(data_kw)
+        if args.eval_dataset and args.eval_dataset != args.dataset:
+            eval_kw["config_name"] = None
         val_examples, _ = build_prompt_examples(
             model, tokenizer, args.eval_dataset or args.dataset, args.eval_split,
-            max_samples=args.eval_max_samples, **data_kw)
+            max_samples=args.eval_max_samples, **eval_kw)
         print(f" -- held-out eval: {len(val_examples)} prompts from '{args.eval_split}'")
     elif args.val_frac > 0:
         n_val = max(1, int(len(examples) * args.val_frac))
@@ -812,13 +816,8 @@ def _run_main():
             print(f" -- resumed trainer state: continuing at step "
                   f"{resume_step + 1}/{args.steps}")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(args.shuffle_seed).shuffle(order)
-            for i in range(0, len(order) - args.prompts_per_step + 1,
-                           args.prompts_per_step):
-                yield [examples[j] for j in order[i:i + args.prompts_per_step]]
+    bgen = make_batch_iterator(
+        examples, args.prompts_per_step, seed=args.shuffle_seed)
 
     def adapter_b_norm():
         with torch.no_grad():
@@ -870,7 +869,6 @@ def _run_main():
         parts += [f"{k[7:]} {val:+.3f}" for k, val in em.items() if k.startswith("reward_")]
         return " | ".join(parts)
 
-    bgen = batches()
     if resume_step:
         for _ in range(resume_step):
             next(bgen)

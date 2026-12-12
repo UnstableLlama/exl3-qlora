@@ -94,6 +94,7 @@ from qlora_train_native import (  # noqa: E402
     snapshot_datasets, resolve_resumed_datasets,
     format_prompt_and_eot, turn_end_token,
     build_optimizer, make_lr_scheduler, resolve_steps_and_warmup,
+    make_batch_iterator,
     parse_lr_group_specs,
     load_dataset_split, build_sft_examples, collate,
     _FAIL_CTX, _log_failure, _REPORT, _finish_report,
@@ -107,6 +108,7 @@ import math  # noqa: E402
 from exllamav3 import Config, Model, Tokenizer  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
 from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
+from exllamav3.training.realtime import coerce_label, completion_is_structured  # noqa: E402
 from exllamav3.training.preference import (  # noqa: E402
     dpo_loss, kto_loss, simpo_loss, orpo_loss, mismatched_kl_shift,
     ORPO_NLL_MODES,
@@ -225,6 +227,32 @@ def _prompt_renderers(model, tokenizer, prompt_format,
     return seg_builder, build_prompt, eot, None
 
 
+def _encode_pref_completion(tokenizer, turns, raw_value, eot, seg_builder,
+                            extras=None):
+    """Encode a preference completion (string or message list). When the
+    completion is a structured message list (e.g. ``reasoning_content`` /
+    ``tool_calls``) and a segment builder is active, render ``turns + value``
+    through the chat template and encode the exact suffix following the
+    generation prompt (R3-13)."""
+    if completion_is_structured(raw_value):
+        if seg_builder is None:
+            return None
+        try:
+            kw = extras or {}
+            head = "".join(t for t, _ in seg_builder(
+                turns, add_generation_prompt=True, **kw))
+            full = "".join(t for t, _ in seg_builder(
+                list(turns) + list(raw_value), add_generation_prompt=False, **kw))
+        except ValueError:
+            return None
+        if not full.startswith(head):
+            return None
+        suffix = full[len(head):]
+        return encode_completion(tokenizer, suffix, "") if suffix else None
+    text = _completion_text(raw_value)
+    return encode_completion(tokenizer, text, eot) if text else None
+
+
 def build_dpo_examples(model, tokenizer, dataset_name, split, seq_len,
                        prompt_key="prompt", chosen_key="chosen",
                        rejected_key="rejected", max_samples=0,
@@ -245,31 +273,43 @@ def build_dpo_examples(model, tokenizer, dataset_name, split, seq_len,
 
     seg_builder, build_prompt, eot, row_extras = _prompt_renderers(
         model, tokenizer, prompt_format, chat_template_file, template_vars)
-    examples, skipped = [], 0
+    examples, skipped, n_ident = [], 0, 0
     for row in ds:
         turns = _prompt_turns(row.get(prompt_key), rich=row_extras is not None)
-        chosen = _completion_text(row.get(chosen_key))
-        rejected = _completion_text(row.get(rejected_key))
-        if not turns or not chosen or not rejected:
+        raw_chosen = row.get(chosen_key)
+        raw_rejected = row.get(rejected_key)
+        if not turns or not raw_chosen or not raw_rejected:
             skipped += 1
             continue
+        extras = row_extras(row) if row_extras else None
         prompt_ids = _encode_prompt_ids(
-            tokenizer, turns, build_prompt, seg_builder,
-            extras=row_extras(row) if row_extras else None)
+            tokenizer, turns, build_prompt, seg_builder, extras=extras)
         if prompt_ids is None:
             skipped += 1
             continue
-        chosen_ids = encode_completion(tokenizer, chosen, eot)
-        rejected_ids = encode_completion(tokenizer, rejected, eot)
+        chosen_ids = _encode_pref_completion(
+            tokenizer, turns, raw_chosen, eot, seg_builder, extras=extras)
+        rejected_ids = _encode_pref_completion(
+            tokenizer, turns, raw_rejected, eot, seg_builder, extras=extras)
+        if not chosen_ids or not rejected_ids:
+            skipped += 1
+            continue
         chosen_ids = _fit(prompt_ids, chosen_ids, seq_len)
         rejected_ids = _fit(prompt_ids, rejected_ids, seq_len)
         if chosen_ids is None or rejected_ids is None:
             skipped += 1
             continue
+        if chosen_ids == rejected_ids:
+            # Identical chosen/rejected after truncation carries zero preference
+            # signal and biases SimPO/ORPO margins (R3-12).
+            n_ident += 1
+            continue
         examples.append({"prompt_ids": prompt_ids, "chosen_ids": chosen_ids,
                          "rejected_ids": rejected_ids})
-    if skipped:
-        print(f" -- skipped {skipped} rows (missing fields or over --seq-len)")
+    if skipped or n_ident:
+        extra_note = f", {n_ident} identical after truncation" if n_ident else ""
+        print(f" -- skipped {skipped + n_ident} rows "
+              f"({skipped} missing/over --seq-len{extra_note})")
     return examples
 
 
@@ -292,24 +332,29 @@ def build_kto_examples(model, tokenizer, dataset_name, split, seq_len,
     examples, skipped = [], 0
     for row in ds:
         turns = _prompt_turns(row.get(prompt_key), rich=row_extras is not None)
-        completion = _completion_text(row.get(completion_key))
-        label = row.get(label_key)
-        if not turns or not completion or label is None:
+        raw_comp = row.get(completion_key)
+        raw_label = row.get(label_key)
+        if not turns or not raw_comp or raw_label is None:
             skipped += 1
             continue
+        label = coerce_label(raw_label)
+        extras = row_extras(row) if row_extras else None
         prompt_ids = _encode_prompt_ids(
-            tokenizer, turns, build_prompt, seg_builder,
-            extras=row_extras(row) if row_extras else None)
+            tokenizer, turns, build_prompt, seg_builder, extras=extras)
         if prompt_ids is None:
             skipped += 1
             continue
-        comp_ids = encode_completion(tokenizer, completion, eot)
+        comp_ids = _encode_pref_completion(
+            tokenizer, turns, raw_comp, eot, seg_builder, extras=extras)
+        if not comp_ids:
+            skipped += 1
+            continue
         comp_ids = _fit(prompt_ids, comp_ids, seq_len)
         if comp_ids is None:
             skipped += 1
             continue
         examples.append({"prompt_ids": prompt_ids, "completion_ids": comp_ids,
-                         "label": bool(label)})
+                         "label": label})
     if skipped:
         print(f" -- skipped {skipped} rows (missing fields or over --seq-len)")
     n_d = sum(1 for e in examples if e["label"])
@@ -767,6 +812,8 @@ def _run_main():
                     help="Opt-in recompute->backward frozen-weight cache (a net "
                          "loss under the default fast path; see the SFT arm).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
 
     # Process-wide, before any renderer is built (see chat_jinja).
     from chat_jinja import set_strip_sys_prompt_extras
@@ -925,10 +972,12 @@ def _run_main():
     # Held-out eval set: a real split when given, else a val_frac carve.
     val_examples = []
     if args.eval_split:
+        eval_cfg = (None if (args.eval_dataset and args.eval_dataset != args.dataset)
+                    else args.dataset_config)
         val_examples = build_examples(
             model, tokenizer, args.eval_dataset or args.dataset,
             args.eval_split, args.seq_len, max_samples=args.eval_max_samples,
-            prompt_format=args.prompt_format, config_name=args.dataset_config,
+            prompt_format=args.prompt_format, config_name=eval_cfg,
             chat_template_file=args.chat_template_file,
             template_vars=template_vars, **keys)
         print(f" -- held-out eval: {len(val_examples)} examples from split "
@@ -947,13 +996,16 @@ def _run_main():
     sft_val_examples = []
     if args.sft_eval_dataset:
         _FAIL_CTX["phase"] = "build_sft_eval"
+        sft_eval_cfg = (args.dataset_config
+                        if args.sft_eval_dataset == args.dataset else None)
         sft_val_examples = build_sft_examples(
             model, tokenizer, args.sft_eval_dataset,
             args.sft_eval_max_samples, args.seq_len,
             split=args.sft_eval_split,
+            clean_text=False,
             messages_key=args.sft_eval_messages_key or None,
             prompt_format=args.prompt_format,
-            config_name=args.dataset_config,
+            config_name=sft_eval_cfg,
             chat_template_file=args.chat_template_file,
             template_vars=template_vars)
         print(f" -- SFT-style held-out eval: {len(sft_val_examples)} examples "
@@ -1024,12 +1076,7 @@ def _run_main():
             print(f" -- {args.resume} has no trainer_state.pt; resuming weights "
                   f"only (cold optimizer + schedule from step 0).")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(0).shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [examples[j] for j in order[i:i + args.batch]]
+    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed)
 
     # |dB| telemetry baseline (same convention as the SFT trainer: distance from
     # the init, so SVD-initialized runs show the trained delta, not the init).
@@ -1159,7 +1206,6 @@ def _run_main():
             parts.append(f"reward D {em['reward_d']:.3f} / U {em['reward_u']:.3f}")
         return " | ".join(parts)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward the data stream to where the original process stopped
         # (see the SFT trainer; doc/bug_resume_data_order.md). Deterministic

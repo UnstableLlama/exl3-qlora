@@ -142,8 +142,37 @@ def _pil_of(obj):
     raise ValueError(f"unsupported image object {type(obj).__name__}")
 
 
+def _inline_digest(obj) -> str:
+    """Content digest for in-memory image objects (PIL / bytes / HF bytes dict)
+    so inline images never collide on positional cache keys (R3-03)."""
+    h = hashlib.sha1()
+    if isinstance(obj, (bytes, bytearray)):
+        h.update(b"bytes:")
+        h.update(obj)
+        return h.hexdigest()
+    if isinstance(obj, dict) and obj.get("bytes"):
+        h.update(b"dict_bytes:")
+        h.update(obj["bytes"])
+        return h.hexdigest()
+    from PIL import Image
+    if isinstance(obj, Image.Image):
+        h.update(f"pil:{obj.mode}:{obj.size[0]}x{obj.size[1]}:".encode())
+        h.update(obj.tobytes())
+        return h.hexdigest()
+    h.update(repr(obj).encode("utf-8", errors="replace"))
+    return h.hexdigest()
+
+
 def is_image_part(part) -> bool:
     return isinstance(part, dict) and (part.get("type") or "text") in IMAGE_PART_TYPES
+
+
+def has_content_parts_list(messages) -> bool:
+    for m in messages or []:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, (list, tuple)):
+            return True
+    return False
 
 
 def has_image_parts(messages) -> bool:
@@ -251,24 +280,28 @@ class ImageResolver:
             if isinstance(img, dict) and img.get("path") and not img.get("bytes"):
                 path = self._abs(str(img["path"]))
                 return ImageRef(("path", path), lambda path=path: _pil_of(path))
-            # In-row pixels (PIL / bytes): identify by position, re-read the row
-            # on demand so the dataset build never pins decoded images.
-            key = (self.name, int(row_idx), "msg", int(m_idx), int(p_idx))
+            # In-row pixels (PIL / bytes): when row_fetch is available, scope by
+            # the split/config/view-qualified resolver name + position; for
+            # inline objects without row_fetch (e.g. realtime), key by content
+            # digest so distinct inline images never collide (R3-03).
             if self.row_fetch is not None:
+                key = (self.name, int(row_idx), "msg", int(m_idx), int(p_idx))
                 fetch, mk = self.row_fetch, self.messages_key
                 return ImageRef(key, lambda: _pil_of(
                     fetch(row_idx)[mk][m_idx]["content"][p_idx]["image"]))
+            key = ("inline", _inline_digest(img))
             return ImageRef(key, lambda img=img: _pil_of(img))
         if col_cursor < len(col):
             return "column"
         return None
 
     def _ref_for_column(self, row_idx, j, col):
-        key = (self.name, int(row_idx), "col", int(j))
         if self.row_fetch is not None:
+            key = (self.name, int(row_idx), "col", int(j))
             fetch, ik = self.row_fetch, self.images_key
             return ImageRef(key, lambda: _pil_of(_col_image(fetch(row_idx), ik, j)))
         obj = col[j]
+        key = ("inline_col", _inline_digest(obj))
         return ImageRef(key, lambda obj=obj: _pil_of(obj))
 
 
@@ -345,17 +378,23 @@ class VisionData:
 
     # -- dataset build --
 
-    def resolver(self, dataset_name: str, ds, messages_key: str = "messages") -> ImageResolver:
+    def resolver(self, dataset_name: str, ds, messages_key: str = "messages", *,
+                 split: Optional[str] = None, config_name: Optional[str] = None,
+                 view_tag: Optional[str] = None) -> ImageResolver:
         path = os.path.expanduser(dataset_name)
         base = os.path.dirname(os.path.abspath(path)) if os.path.exists(path) else None
+        # Isolate cache keys across split / config / shuffled-or-capped view (R3-03).
+        ns = (str(dataset_name), str(config_name or ""), str(split or ""),
+              str(view_tag or ""), id(ds) if ds is not None else 0)
         return ImageResolver(base, self.images_key, messages_key,
                              row_fetch=(lambda i: ds[int(i)]) if ds is not None else None,
-                             name=str(dataset_name))
+                             name=ns)
 
     def prepare(self, resolver: ImageResolver, row: dict, row_idx: int, messages):
-        """``(messages, refs)`` with image parts flattened to sentinels; ``refs``
-        is empty when the row carries no image."""
-        if not has_image_parts(messages):
+        """``(messages, refs)`` with content-parts lists flattened (text-only
+        lists become plain strings with ``refs=[]``; image parts become
+        sentinels with lazy ``ImageRef``s, R3-03)."""
+        if not has_content_parts_list(messages):
             return messages, []
         return resolver.refs_for_row(row, row_idx, messages)
 

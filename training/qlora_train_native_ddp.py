@@ -46,6 +46,7 @@ import torch.distributed as dist
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qlora_train_native import (  # noqa: E402
     build_sft_examples, build_lm_examples, pack_examples, collate, make_lr_scheduler,
+    make_batch_iterator, make_batch_index_iterator, balance_for_ddp,
     parse_lr_group_specs,
     resolve_steps_and_warmup, ThroughputMeter, StepTimer, append_run_log,
     checkpoint_dir, prune_checkpoints,
@@ -393,6 +394,8 @@ def _run_main():
                          "dequants per step, costs VRAM; a net loss under the "
                          "default fast path -- see the single-GPU arm).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
 
     # Process-wide, before any renderer is built (see chat_jinja).
     from chat_jinja import set_strip_sys_prompt_extras
@@ -672,8 +675,9 @@ def _run_main():
         print(" -- eva init skipped on --resume (the checkpoint's adapters "
               "already carry it)")
 
+    examples = balance_for_ddp(examples, world_size, args.batch)
     shard = examples[rank::world_size]
-    assert shard, "no training examples on this rank"
+    assert len(shard) >= args.batch, "insufficient training examples on this rank"
 
     # Finalize step count (from --epochs over the FULL train set) and warmup.
     eff_batch = args.batch * world_size * args.grad_accum
@@ -783,31 +787,29 @@ def _run_main():
                   "(--no-report set or no --out)")
         else:
             live_shards = [examples[r::world_size] for r in range(world_size)]
-            live_orders = [{"rng": random.Random(1234 + r),
-                            "order": list(range(len(live_shards[r]))),
-                            "perms": []} for r in range(world_size)]
+            live_gens = [make_batch_index_iterator(
+                len(live_shards[r]), args.batch, seed=args.shuffle_seed + 1234 + r)
+                for r in range(world_size)]
+            live_caches: list[list[list[int]]] = [[] for _ in range(world_size)]
 
-            def live_perm(r, e):
-                st = live_orders[r]
-                while len(st["perms"]) <= e:
-                    st["rng"].shuffle(st["order"])
-                    st["perms"].append(st["order"][:])
-                return st["perms"][e]
+            def live_mb(r, m):
+                c = live_caches[r]
+                while len(c) <= m:
+                    c.append(next(live_gens[r]))
+                return c[m]
 
             def live_batch_fn(s):
                 if not (0 < s <= args.steps):
                     raise ValueError(f"step must be in [1, {args.steps}]")
                 mbs = []
                 for r in range(world_size):
-                    mpe = max(1, len(live_shards[r]) // args.batch)
                     for g in range(args.grad_accum):
                         m = (s - 1) * args.grad_accum + g
-                        e, w = divmod(m, mpe)
+                        e = (m * args.batch) // max(len(live_shards[r]), 1)
                         seqs = [{"index": r + j * world_size,  # pre-shard index
                                  "docs": decode_example_docs(
                                      tokenizer, live_shards[r][j])}
-                                for j in live_perm(r, e)[w * args.batch:
-                                                         (w + 1) * args.batch]]
+                                for j in live_mb(r, m)]
                         mbs.append({"micro": g, "epoch": e, "rank": r,
                                     "sequences": seqs})
                 return {"step": s, "micro_batches": mbs}
@@ -844,14 +846,8 @@ def _run_main():
                     tot += (w.lora_b.detach().float().cpu() - b0).pow(2).sum().item()
             return tot ** 0.5
 
-    def batches():
-        order = list(range(len(shard)))
-        # Per-rank RNG so shards reshuffle independently each epoch.
-        rng = random.Random(1234 + rank)
-        while True:
-            rng.shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [shard[j] for j in order[i:i + args.batch]]
+    bgen = make_batch_iterator(
+        shard, args.batch, seed=args.shuffle_seed + 1234 + rank)
 
     def allreduce_grads():
         # Average trainable grads across ranks == DDP. Once per optimizer step,
@@ -902,7 +898,6 @@ def _run_main():
     def evaluate():
         return eval_loss(val_examples)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward each rank's stream to where the original process
         # stopped (see the single-GPU arm; doc/bug_resume_data_order.md).

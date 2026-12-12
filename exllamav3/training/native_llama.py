@@ -387,6 +387,16 @@ def _lr_group_module_match(key: str, modules) -> bool:
     return False
 
 
+def _lr_spec_list(val) -> list:
+    """Normalize a ``modules`` / ``layers`` selector value to a list without
+    treating scalar ``0`` as falsy/empty (R2-26 / R3-45)."""
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        return list(val)
+    return [val]
+
+
 def parse_lr_group_specs(specs):
     """Parse ``--lr-groups`` entries into the dict form ``NativeLlamaQLoRA.param_groups``
     takes (``{"name", "lr" | "lr_mul", "modules": [...], "layers": [...]}``).
@@ -408,6 +418,12 @@ def parse_lr_group_specs(specs):
             d = json.loads(s)
             if not isinstance(d, dict):
                 raise ValueError(f"--lr-groups entry {i}: expected a JSON object, got {s!r}")
+            # Normalize scalar selectors (e.g. layers: 0 or modules: "q_proj")
+            # up front so logging and matching see identical list forms.
+            if "modules" in d and d["modules"] is not None:
+                d["modules"] = _lr_spec_list(d["modules"])
+            if "layers" in d and d["layers"] is not None:
+                d["layers"] = _lr_spec_list(d["layers"])
             out.append(d)
             continue
         parts = s.split(":", 2)
@@ -444,9 +460,11 @@ def describe_lr_groups(groups) -> str:
     parts = []
     for g in groups:
         lr = f"{g['lr']:.2e}" if "lr" in g else f"x{g['lr_mul']:g}"
-        sel = ",".join(list(map(str, g.get("modules") or [])) +
+        mods = _lr_spec_list(g.get("modules"))
+        lays = _lr_spec_list(g.get("layers"))
+        sel = ",".join(list(map(str, mods)) +
                        [f"L{x}" if not str(x).endswith("_attention") else str(x)
-                        for x in (g.get("layers") or [])])
+                        for x in lays])
         parts.append(f"{g.get('name', '?')}={lr}[{sel}]")
     return " ".join(parts)
 
@@ -491,8 +509,8 @@ def resolve_lr_groups(wrappers, block_meta, specs: list[dict], base_lr: float,
     for si, spec in enumerate(specs):
         if not isinstance(spec, dict):
             raise ValueError(f"lr_groups entry {si} must be a mapping, got {spec!r}")
-        modules = spec.get("modules") or []
-        layers = spec.get("layers") or []
+        modules = _lr_spec_list(spec.get("modules"))
+        layers = _lr_spec_list(spec.get("layers"))
         if isinstance(modules, str):
             modules = [modules]
         if isinstance(layers, (str, int)):
