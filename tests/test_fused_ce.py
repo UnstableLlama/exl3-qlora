@@ -546,6 +546,52 @@ def test_trainable_head_ce_gradcheck_and_fp16_no_underflow():
     print("[fce] TrainableHeadCrossEntropy gradcheck & fp16 no-underflow PASSED")
 
 
+def test_temperature_and_logical_vocab_limit():
+    """M03 & R2-11: temperature scaling + logical vocab_limit masking match
+    naive CE over the unpadded vocab slice (including with softcap)."""
+    torch.manual_seed(14)
+    n, d, v_real, v_pad = 12, 8, 17, 24
+    temp, cap = 0.6, 5.0
+    w = torch.randn(d, v_pad, dtype=torch.float64)
+    # Huge garbage weights in padded columns must contribute 0 prob and 0 grad.
+    w[:, v_real:] = 100.0
+    h0 = torch.randn(n, d, dtype=torch.float64)
+    labels = torch.randint(0, v_real, (n,))
+    labels[::4] = IGNORE_INDEX
+    g_out = torch.rand(n, dtype=torch.float64)
+
+    # Naive reference over [:v_real] only
+    hr = h0.clone().requires_grad_(True)
+    logits_r = cap * torch.tanh((hr @ w[:, :v_real]) / cap) / temp
+    nll_r = F.cross_entropy(logits_r, labels, ignore_index=IGNORE_INDEX, reduction="none")
+    (nll_r * g_out).sum().backward()
+
+    for name, fn in [
+        ("single", lambda h: FusedLinearCrossEntropy.apply(
+            h, labels, lambda: w, 5, IGNORE_INDEX, cap, "none", temp, v_real)),
+        ("vocab_chunked", lambda h: FusedLinearCrossEntropyVocabChunked.apply(
+            h, labels, _slice_fn(w), v_pad, 8, 5, IGNORE_INDEX, 1, cap, "none", temp, v_real)),
+    ]:
+        h = h0.clone().requires_grad_(True)
+        nll = fn(h)
+        nll.backward(g_out)
+        assert torch.allclose(nll, nll_r, atol=1e-9), f"{name} nll mismatch"
+        assert torch.allclose(h.grad, hr.grad, atol=1e-8), f"{name} grad mismatch"
+
+    # TrainableHeadCrossEntropy with vocab_limit
+    valid = labels != IGNORE_INDEX
+    hr2 = h0[valid].clone().requires_grad_(True)
+    loss_r2 = F.cross_entropy(cap * torch.tanh((hr2 @ w[:, :v_real]) / cap), labels[valid])
+    loss_r2.backward()
+    ht = h0[valid].clone().requires_grad_(True)
+    loss_t = trainable_head_cross_entropy(
+        ht, labels[valid], w, train_head=False, chunk=4, softcap=cap, vocab_limit=v_real)
+    loss_t.backward()
+    assert torch.allclose(loss_t, loss_r2, atol=1e-9)
+    assert torch.allclose(ht.grad, hr2.grad, atol=1e-8)
+    print("[fce] temperature & logical vocab_limit PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([

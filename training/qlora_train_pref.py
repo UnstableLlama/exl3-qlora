@@ -381,12 +381,15 @@ def dpo_batch_metrics(net, batch, pad_id, args):
     return loss, metrics
 
 
-def simpo_batch_metrics(net, batch, pad_id, args):
+def simpo_batch_metrics(net, batch, pad_id, args, *,
+                        pair_denom=None, ce_token_denom=None):
     """Loss + logging metrics for one micro-batch of SimPO pairs. Same data
     layout as DPO (chosen block, then rejected block, ONE policy forward) but
     reference-free: there is no adapters_disabled() forward at all. With
     --sft-weight > 0 the batch-token-mean NLL of the CHOSEN completions is
-    mixed in (TRL CPOTrainer's cpo_alpha term)."""
+    mixed in (TRL CPOTrainer's cpo_alpha term); when ``pair_denom`` /
+    ``ce_token_denom`` are given (grad-accum), each term uses its own window
+    denominator so pair and token reductions stay decoupled (R2-13)."""
     rows = ([(e["prompt_ids"], e["chosen_ids"]) for e in batch]
             + [(e["prompt_ids"], e["rejected_ids"]) for e in batch])
     input_ids, labels, attn = rows_to_batch(rows, pad_id)
@@ -397,22 +400,29 @@ def simpo_batch_metrics(net, batch, pad_id, args):
         pol_logps[:b], pol_logps[b:], counts[:b], counts[b:],
         beta=args.beta, gamma=args.gamma,
         label_smoothing=args.label_smoothing)
-    loss = losses.mean()
+    p_den = max(int(pair_denom) if pair_denom is not None else b, 1)
+    pair_loss = losses.sum() / p_den
+    loss = pair_loss
+    ce_sup = int(counts[:b].sum())
     metrics = {
         "margin": (cr - rr).mean().item(),
         "acc": (cr > rr).float().mean().item(),
+        "pair_loss": losses.mean().item(),
         "sup": int((labels[:, 1:] != -100).sum()),
+        "ce_sup": ce_sup,
         "tot": int(attn.sum()),
         "n": b,
     }
     if args.sft_weight > 0:
-        nll = -pol_logps[:b].sum() / counts[:b].sum().clamp(min=1)
-        loss = loss + args.sft_weight * nll
-        metrics["nll"] = nll.item()
+        nll_sum = -pol_logps[:b].sum()
+        c_den = max(int(ce_token_denom) if ce_token_denom is not None else ce_sup, 1)
+        loss = loss + args.sft_weight * (nll_sum / c_den)
+        metrics["nll"] = (nll_sum / max(ce_sup, 1)).item()
     return loss, metrics
 
 
-def orpo_batch_metrics(net, batch, pad_id, args):
+def orpo_batch_metrics(net, batch, pad_id, args, *,
+                       pair_denom=None, ce_token_denom=None):
     """Loss + logging metrics for one micro-batch of ORPO pairs. Same data
     layout as DPO/SimPO (chosen block, then rejected block, ONE policy
     forward, no reference). Loss = NLL(chosen) + odds-ratio term. With
@@ -420,7 +430,9 @@ def orpo_batch_metrics(net, batch, pad_id, args):
     non-pad token, so the per-token logps serve both the full-sequence NLL
     on the chosen rows and the completion-only means the odds need; with
     ``completion`` the NLL is the batch-token mean over chosen completion
-    tokens (the same term as SimPO's --sft-weight)."""
+    tokens (the same term as SimPO's --sft-weight). When ``pair_denom`` /
+    ``ce_token_denom`` are given (grad-accum), each term uses its own window
+    denominator (R2-13)."""
     rows = ([(e["prompt_ids"], e["chosen_ids"]) for e in batch]
             + [(e["prompt_ids"], e["rejected_ids"]) for e in batch])
     input_ids, labels, attn = rows_to_batch(rows, pad_id)
@@ -435,20 +447,26 @@ def orpo_batch_metrics(net, batch, pad_id, args):
         pol_logps = (tok_logps * cmask).sum(dim=-1)
         counts = cmask.sum(dim=-1)
         fm = fmask[:b]
-        nll = -(tok_logps[:b] * fm).sum() / fm.sum().clamp(min=1)
+        nll_sum = -(tok_logps[:b] * fm).sum()
+        ce_sup = int(fm.sum())
     else:
         pol_logps, counts = net.compute_logps(input_ids, labels, attention_mask=attn,
                                               chunk=args.ce_chunk)
-        nll = -pol_logps[:b].sum() / counts[:b].sum().clamp(min=1)
+        nll_sum = -pol_logps[:b].sum()
+        ce_sup = int(counts[:b].sum())
     losses, cr, rr, log_odds = orpo_loss(
         pol_logps[:b], pol_logps[b:], counts[:b], counts[b:], beta=args.beta)
-    loss = nll + losses.mean()
+    p_den = max(int(pair_denom) if pair_denom is not None else b, 1)
+    c_den = max(int(ce_token_denom) if ce_token_denom is not None else ce_sup, 1)
+    loss = (nll_sum / c_den) + (losses.sum() / p_den)
     metrics = {
         "margin": (cr - rr).mean().item(),
         "acc": (cr > rr).float().mean().item(),
-        "nll": nll.item(),
+        "pair_loss": losses.mean().item(),
+        "nll": (nll_sum / max(ce_sup, 1)).item(),
         "log_odds": log_odds.mean().item(),
         "sup": int(cmask.sum()),
+        "ce_sup": ce_sup,
         "tot": int(attn.sum()),
         "n": b,
     }
@@ -499,6 +517,8 @@ def kto_batch_metrics(net, batch, pad_id, args):
         "kl": kl.item(),
         "reward_d": cr.mean().item() if cr.numel() else float("nan"),
         "reward_u": rr.mean().item() if rr.numel() else float("nan"),
+        "n_d": int(cr.numel()),
+        "n_u": int(rr.numel()),
         "sup": int((labels[:, 1:] != -100).sum()),
         "tot": int(attn.sum()),
         "n": len(batch),
@@ -1045,6 +1065,25 @@ def _run_main():
                            best_val=best_val, best_val_step=best_val_step, ema=ema)
         print(f"{tag} Adapter written to {args.out}")
 
+    def _metric_weight(k, m):
+        # KTO class rewards weight by per-class counts (R3-48); ORPO/SimPO NLL
+        # weights by chosen CE tokens (R2-13); everything else by examples.
+        if k == "reward_d":
+            return m.get("n_d", m["n"])
+        if k == "reward_u":
+            return m.get("n_u", m["n"])
+        if k == "nll" and method in ("orpo", "simpo"):
+            return m.get("ce_sup", m["n"])
+        return m["n"]
+
+    def _window_ce_tokens(window):
+        if method == "orpo" and args.orpo_nll == "full":
+            return sum(max(len(e["prompt_ids"]) + len(e["chosen_ids"]) - 1, 0)
+                       for b in window for e in b)
+        if method == "orpo" or (method == "simpo" and args.sft_weight > 0):
+            return sum(len(e["chosen_ids"]) for b in window for e in b)
+        return 0
+
     def evaluate():
         """Mean preference loss (+ reward metrics) over the eval set, in
         micro-batches of --batch so the KTO KL estimate stays defined."""
@@ -1052,6 +1091,7 @@ def _run_main():
             return None, {}
         net.eval()
         tot_loss, tot_n = 0.0, 0
+        tot_pair, tot_nll, tot_ce = 0.0, 0.0, 0
         agg = {}
         with torch.no_grad():
             for i in range(0, len(val_examples), args.batch):
@@ -1061,15 +1101,27 @@ def _run_main():
                 loss, m = batch_metrics(net, vb, pad_id, args)
                 tot_loss += loss.item() * m["n"]
                 tot_n += m["n"]
+                if method == "orpo" or (method == "simpo" and args.sft_weight > 0):
+                    tot_pair += m["pair_loss"] * m["n"]
+                    tot_nll += m["nll"] * m["ce_sup"]
+                    tot_ce += m["ce_sup"]
                 for k in ("margin", "acc", "kl", "reward_d", "reward_u", "nll",
                           "log_odds"):
                     if k in m and m[k] == m[k]:   # skip NaN (empty subsets)
-                        s, n = agg.get(k, (0.0, 0))
-                        agg[k] = (s + m[k] * m["n"], n + m["n"])
+                        wt = _metric_weight(k, m)
+                        if wt > 0:
+                            s, n = agg.get(k, (0.0, 0))
+                            agg[k] = (s + m[k] * wt, n + wt)
         net.train()
         if not tot_n:
             return None, {}
-        return tot_loss / tot_n, {k: s / n for k, (s, n) in agg.items()}
+        if method == "orpo":
+            eval_loss = (tot_pair / tot_n) + (tot_nll / max(tot_ce, 1))
+        elif method == "simpo" and args.sft_weight > 0:
+            eval_loss = (tot_pair / tot_n) + args.sft_weight * (tot_nll / max(tot_ce, 1))
+        else:
+            eval_loss = tot_loss / tot_n
+        return eval_loss, {k: s / n for k, (s, n) in agg.items()}
 
     def sft_eval_loss():
         """Mean completion-only CE over --sft-eval-dataset, one example at a
@@ -1269,16 +1321,24 @@ def _run_main():
             # micro-batch by its example share of the window.
             window = [next(bgen) for _ in range(args.grad_accum)]
             total_n = max(sum(len(b) for b in window), 1)
+            split_ce = (method == "orpo") or (method == "simpo" and args.sft_weight > 0)
+            total_ce = max(_window_ce_tokens(window), 1) if split_ce else 0
             timer.mark("data")
             step_finite = True
             for batch in window:
-                loss, m = batch_metrics(net, batch, pad_id, args)
+                if split_ce:
+                    loss, m = batch_metrics(net, batch, pad_id, args,
+                                            pair_denom=total_n,
+                                            ce_token_denom=total_ce)
+                    w_i = 1.0
+                else:
+                    loss, m = batch_metrics(net, batch, pad_id, args)
+                    w_i = m["n"] / total_n
                 loss_val = loss.item()
                 timer.mark("fwd")
                 if not math.isfinite(loss_val):
                     step_finite = False
                     break
-                w_i = m["n"] / total_n
                 with _backbone.backward_dequant_cache(
                         enable=args.dequant_cache and not args.no_grad_ckpt):
                     (loss * w_i).backward()
@@ -1289,8 +1349,10 @@ def _run_main():
                 for k in ("margin", "acc", "kl", "reward_d", "reward_u", "nll",
                           "log_odds"):
                     if k in m and m[k] == m[k]:
-                        s, n = step_m.get(k, (0.0, 0))
-                        step_m[k] = (s + m[k] * m["n"], n + m["n"])
+                        wt = _metric_weight(k, m)
+                        if wt > 0:
+                            s, n = step_m.get(k, (0.0, 0))
+                            step_m[k] = (s + m[k] * wt, n + wt)
 
             is_finite, gnorm = clip_grad_norm_if_finite(
                 net.trainable_parameters(), args.max_grad_norm,

@@ -152,6 +152,43 @@ def test_sampler_filters():
     print("  sampler top-k/top-p semantics: OK")
 
 
+def test_multiturn_anchors_and_logical_vocab_sampling():
+    """R3-05 & M03: multi-turn anchors stay inside contiguous supervised spans;
+    sample_rollouts masks padded vocab columns past logical_vocab_size()."""
+    import random
+    # Import valid_anchor_starts/pick_anchors logic via AST-free lightweight exec
+    # of only the pure-Python helpers (avoids importing CUDA exllamav3 at CPU test time).
+    src = open(os.path.join(_ROOT, "training", "qlora_train_ebft.py")).read()
+    lo = src.index("def valid_anchor_starts(")
+    hi = src.index("def pad_rows(")
+    ns = {}
+    exec(src[lo:hi], ns)
+    # Multi-turn: [user(0..3), asst1(4..7), user2(8..10), asst2(11..15)]
+    labels = [-100] * 4 + [1, 2, 3, 4] + [-100] * 3 + [5, 6, 7, 8, 9]
+    starts = ns["valid_anchor_starts"](labels, gen_len=3, min_context=2)
+    # Valid windows of length 3: [4,7), [5,8), [11,14), [12,15), [13,16)
+    assert starts == [4, 5, 11, 12, 13], f"unexpected starts: {starts}"
+    picked = ns["pick_anchors"]({"input_ids": list(range(len(labels))), "labels": labels},
+                                gen_len=3, n_anchors=8, min_context=2, rng=random.Random(0))
+    assert all(all(labels[k] != -100 for k in range(a, a + 3)) for a in picked)
+
+    # M03: padded columns [4:8] have huge logits (+50), real cols [0:4] have 0
+    class _PadNet(torch.nn.Module):
+        final_softcap = 0.0
+        def logical_vocab_size(self): return 4
+        def forward(self, ids, attention_mask=None):
+            return torch.ones(ids.shape[0], ids.shape[1], 8)
+        def lm_head_weight_fn(self):
+            w = torch.zeros(8, 8)
+            w[:, 4:] = 50.0
+            return lambda: w
+
+    rows, lens = ebft.sample_rollouts(_PadNet(), torch.tensor([[1, 2]]),
+                                      torch.tensor([2]), gen_len=6, temperature=1.0)
+    assert (rows[0, 2:] < 4).all(), f"sampled padded token id: {rows[0, 2:].tolist()}"
+    print("  multi-turn anchors & logical vocab sampling: OK")
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     test_whitening_orthonormalizes_distinct_rollouts()

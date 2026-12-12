@@ -100,17 +100,25 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
         ignore_index: int,
         softcap: float,              # > 0: cap * tanh(logits / cap)
         reduction: str,              # "mean" (scalar) | "none" (per-token [N])
+        temperature: float = 1.0,    # > 0: divide logits by temperature before softmax
+        vocab_limit: int = 0,        # > 0: mask columns [vocab_limit:] to -inf (M03)
     ) -> torch.Tensor:
         weight = weight_fn()
         n, d = hidden.shape
-        vocab_size = weight.shape[1]
+        raw_vocab = weight.shape[1]
         if reduction not in ("mean", "none"):
             raise ValueError(f"unsupported reduction {reduction!r}")
+        temp = float(temperature)
+        if temp <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        inv_temp = 1.0 / temp
+        v_lim = int(vocab_limit or 0)
+        eff_vocab = v_lim if (0 < v_lim < raw_vocab) else raw_vocab
         cap = float(softcap or 0.0)
         mm_dtype, stat_dtype = FusedLinearCrossEntropy._mm_dtype(hidden, weight)
         w = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
 
-        valid, denom = _validate_and_count_labels(labels, ignore_index, vocab_size)
+        valid, denom = _validate_and_count_labels(labels, ignore_index, eff_vocab)
 
         per_token = (hidden.new_zeros((n,), dtype=stat_dtype)
                      if reduction == "none" else None)
@@ -125,6 +133,10 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
             logits_c = (h_c @ w).to(stat_dtype)                 # [c, V] tile only
             if cap:
                 logits_c = cap * torch.tanh(logits_c / cap)
+            if eff_vocab < raw_vocab:
+                logits_c[:, eff_vocab:] = float("-inf")
+            if inv_temp != 1.0:
+                logits_c = logits_c * inv_temp
             logp_c = F.log_softmax(logits_c, dim=-1)
             safe_lbl = torch.where(valid_c, lbl_c, torch.zeros_like(lbl_c))
             nll = -logp_c.gather(-1, safe_lbl.unsqueeze(-1)).squeeze(-1)  # [c]
@@ -141,6 +153,8 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
         ctx.denom = denom
         ctx.softcap = cap
         ctx.reduction = reduction
+        ctx.inv_temp = inv_temp
+        ctx.eff_vocab = eff_vocab
         if per_token is not None:
             return per_token.to(hidden.dtype)
         return (loss_sum / denom).to(hidden.dtype)
@@ -154,7 +168,10 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
         denom = ctx.denom
         cap = ctx.softcap
         per_token = ctx.reduction == "none"
+        inv_temp = ctx.inv_temp
+        eff_vocab = ctx.eff_vocab
         n, d = hidden.shape
+        raw_vocab = weight.shape[1]
 
         mm_dtype, stat_dtype = FusedLinearCrossEntropy._mm_dtype(hidden, weight)
         w = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
@@ -171,8 +188,16 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
             h_c = hidden[start:end].to(mm_dtype)
 
             logits_c = (h_c @ w).to(stat_dtype)                 # [c, V]
+            jac_c = None
             if cap:
                 logits_c = cap * torch.tanh(logits_c / cap)
+                # Compute softcap Jacobian BEFORE masking padded cols to -inf
+                # and BEFORE temperature scaling so 0 * (-inf) = NaN cannot occur.
+                jac_c = 1.0 - (logits_c / cap) ** 2
+            if eff_vocab < raw_vocab:
+                logits_c[:, eff_vocab:] = float("-inf")
+            if inv_temp != 1.0:
+                logits_c = logits_c * inv_temp
             probs_c = torch.softmax(logits_c, dim=-1)           # [c, V] fp32
             # grad wrt logits = (softmax - onehot), zeroed on ignored.
             # Keep unnormalized before the mm_dtype matmul so fp16 weights
@@ -185,10 +210,8 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
             )
             probs_c = torch.where(valid_c.unsqueeze(-1), probs_c,
                                   torch.zeros_like(probs_c))
-            if cap:
-                # Chain through the softcap: d(cap*tanh(z/cap))/dz = 1 - tanh^2
-                # = 1 - (z_capped / cap)^2.
-                probs_c = probs_c * (1.0 - (logits_c / cap) ** 2)
+            if jac_c is not None:
+                probs_c = probs_c * jac_c
             # The grad matmul also runs in the weight's dtype (probs cast down),
             # accumulating into the fp32 grad buffer -- same precision class as
             # every other matmul in a bf16 training step.
@@ -196,11 +219,12 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
             if per_token:
                 g_c = torch.where(valid_c, g_scale[start:end],
                                   torch.zeros_like(g_scale[start:end]))
-                grad_hidden[start:end] = gh * g_c.unsqueeze(-1)
+                grad_hidden[start:end] = gh * (g_c * inv_temp).unsqueeze(-1)
             else:
-                grad_hidden[start:end] = gh * (g_scale / denom)
+                grad_hidden[start:end] = gh * (g_scale * inv_temp / denom)
 
-        return grad_hidden.to(hidden.dtype), None, None, None, None, None, None
+        return (grad_hidden.to(hidden.dtype),
+                None, None, None, None, None, None, None, None)
 
 
 WeightSliceFn = Callable[[int, int], torch.Tensor]   # (n_start, n_features) -> [d, n_features]
@@ -238,17 +262,24 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden, labels, weight_slice_fn, vocab_size, vocab_chunk,
-                token_chunk, ignore_index, granularity, softcap, reduction):
+                token_chunk, ignore_index, granularity, softcap, reduction,
+                temperature=1.0, vocab_limit=0):
         n, d = hidden.shape
         if reduction not in ("mean", "none"):
             raise ValueError(f"unsupported reduction {reduction!r}")
+        temp = float(temperature)
+        if temp <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        inv_temp = 1.0 / temp
+        v_lim = int(vocab_limit or 0)
+        eff_vocab = v_lim if (0 < v_lim < vocab_size) else vocab_size
         cap = float(softcap or 0.0)
         compute_dtype = torch.promote_types(hidden.dtype, torch.float32)
         # Vocab chunk size must be a multiple of the reconstruction granularity
         # (so an EXL3 slice stays had_n-aligned); round, keep >= granularity.
         vc = max(granularity, (vocab_chunk // granularity) * granularity)
 
-        valid, denom = _validate_and_count_labels(labels, ignore_index, vocab_size)
+        valid, denom = _validate_and_count_labels(labels, ignore_index, eff_vocab)
 
         neg_inf = torch.finfo(compute_dtype).min
         run_max = hidden.new_full((n,), neg_inf, dtype=compute_dtype)   # running max [N]
@@ -260,8 +291,9 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
         # matmul dtype once the first slice reveals it.
         h_all = None
 
-        for v0 in range(0, vocab_size, vc):
+        for v0 in range(0, eff_vocab, vc):
             v1 = min(v0 + vc, vocab_size)
+            valid_cols = min(v1, eff_vocab) - v0
             w_v = weight_slice_fn(v0, v1 - v0)                          # [d, vw]
             if w_v.dtype not in (torch.float16, torch.bfloat16):
                 w_v = w_v.to(compute_dtype)
@@ -272,6 +304,10 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
                 logits = (h_all[t0:t1] @ w_v).to(compute_dtype)        # [tc, vw]
                 if cap:
                     logits = cap * torch.tanh(logits / cap)
+                if valid_cols < logits.shape[-1]:
+                    logits[:, valid_cols:] = float("-inf")
+                if inv_temp != 1.0:
+                    logits = logits * inv_temp
                 # Online-softmax running stats over the vocab dimension.
                 chunk_max = logits.max(dim=-1).values                  # [tc]
                 new_max = torch.maximum(run_max[t0:t1], chunk_max)
@@ -281,7 +317,7 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
                 # Capture the target logit for tokens whose label is in this chunk.
                 lbl = labels[t0:t1]
                 valid_c = valid[t0:t1]
-                in_chunk = valid_c & (lbl >= v0) & (lbl < v1)
+                in_chunk = valid_c & (lbl >= v0) & (lbl < v0 + valid_cols)
                 local = torch.where(in_chunk, lbl - v0, torch.zeros_like(lbl))
                 got = logits.gather(-1, local.unsqueeze(-1)).squeeze(-1)
                 tgt_logit[t0:t1] = torch.where(in_chunk, got, tgt_logit[t0:t1])
@@ -295,12 +331,14 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
         ctx.save_for_backward(hidden, labels, lse)
         ctx.weight_slice_fn = weight_slice_fn
         ctx.vocab_size = vocab_size
+        ctx.eff_vocab = eff_vocab
         ctx.vc = vc
         ctx.token_chunk = token_chunk
         ctx.ignore_index = ignore_index
         ctx.denom = denom
         ctx.softcap = cap
         ctx.reduction = reduction
+        ctx.inv_temp = inv_temp
         if reduction == "none":
             return nll.to(hidden.dtype)
         return (nll.sum() / denom).to(hidden.dtype)
@@ -309,12 +347,13 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
     def backward(ctx, grad_output):
         hidden, labels, lse = ctx.saved_tensors
         weight_slice_fn = ctx.weight_slice_fn
-        vocab_size, vc = ctx.vocab_size, ctx.vc
+        vocab_size, eff_vocab, vc = ctx.vocab_size, ctx.eff_vocab, ctx.vc
         token_chunk = ctx.token_chunk
         ignore_index = ctx.ignore_index
         denom = ctx.denom
         cap = ctx.softcap
         per_token = ctx.reduction == "none"
+        inv_temp = ctx.inv_temp
         n, d = hidden.shape
 
         compute_dtype = torch.promote_types(hidden.dtype, torch.float32)
@@ -327,8 +366,9 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
         # grad_hidden += (softmax - onehot)/denom @ W_v^T over chunks. softmax for
         # this chunk = exp(logits - lse) (lse is the full-vocab normalizer saved
         # in forward), so no second normalization pass is needed.
-        for v0 in range(0, vocab_size, vc):
+        for v0 in range(0, eff_vocab, vc):
             v1 = min(v0 + vc, vocab_size)
+            valid_cols = min(v1, eff_vocab) - v0
             w_v = weight_slice_fn(v0, v1 - v0)                          # [d, vw]
             if w_v.dtype not in (torch.float16, torch.bfloat16):
                 w_v = w_v.to(compute_dtype)
@@ -340,11 +380,17 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
                 if not bool(valid_c.any()):
                     continue
                 logits = (h_all[t0:t1] @ w_v).to(compute_dtype)        # [tc, vw]
+                jac_c = None
                 if cap:
                     logits = cap * torch.tanh(logits / cap)
+                    jac_c = 1.0 - (logits / cap) ** 2
+                if valid_cols < logits.shape[-1]:
+                    logits[:, valid_cols:] = float("-inf")
+                if inv_temp != 1.0:
+                    logits = logits * inv_temp
                 p = torch.exp(logits - lse[t0:t1].unsqueeze(-1))       # softmax slice
                 lbl = labels[t0:t1]
-                in_chunk = valid_c & (lbl >= v0) & (lbl < v1)
+                in_chunk = valid_c & (lbl >= v0) & (lbl < v0 + valid_cols)
                 local = torch.where(in_chunk, lbl - v0, torch.zeros_like(lbl))
                 # Subtract the one-hot target inside this chunk.
                 onehot = torch.zeros_like(p)
@@ -352,24 +398,22 @@ class FusedLinearCrossEntropyVocabChunked(torch.autograd.Function):
                                 in_chunk.to(p.dtype).unsqueeze(-1))
                 p = p - onehot
                 p = torch.where(valid_c.unsqueeze(-1), p, torch.zeros_like(p))
-                if cap:
-                    # Chain through the softcap: d(cap*tanh(z/cap))/dz
-                    # = 1 - (z_capped / cap)^2.
-                    p = p * (1.0 - (logits / cap) ** 2)
+                if jac_c is not None:
+                    p = p * jac_c
                 # Grad matmul in the weight's dtype, fp32 accumulation buffer.
-                # Scaling by 1/denom or per-token g_scale happens in fp32 AFTER
-                # the matmul to avoid fp16 subnormal underflow (M01 / R2-01).
+                # Scaling by 1/denom, inv_temp, or per-token g_scale happens in
+                # fp32 AFTER the matmul to avoid fp16 subnormal underflow.
                 gh = (p.to(w_v.dtype) @ w_v.t()).to(compute_dtype)
                 grad_hidden[t0:t1] += gh
             del w_v
 
         if per_token:
             g_valid = torch.where(valid, g_scale, torch.zeros_like(g_scale))
-            grad_hidden *= g_valid.unsqueeze(-1)
+            grad_hidden *= (g_valid * inv_temp).unsqueeze(-1)
         else:
-            grad_hidden *= (g_scale / denom)
+            grad_hidden *= (g_scale * inv_temp / denom)
         return (grad_hidden.to(hidden.dtype),
-                None, None, None, None, None, None, None, None, None)
+                None, None, None, None, None, None, None, None, None, None, None)
 
 
 class TrainableHeadCrossEntropy(torch.autograd.Function):
@@ -405,26 +449,30 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
         lora_scale: float,
         chunk: int,
         softcap: float,
+        vocab_limit: int = 0,
     ) -> torch.Tensor:
         w = w_param if w_param is not None else w_frozen
         assert w is not None, "either w_param or w_frozen must be provided"
         m, _ = hidden.shape
-        vocab_size = w.shape[1]
-        if vocab_size <= 0:
-            raise ValueError(f"vocab_size must be positive, got {vocab_size}")
+        raw_vocab = w.shape[1]
+        v_lim = int(vocab_limit or 0)
+        eff_vocab = v_lim if (0 < v_lim < raw_vocab) else raw_vocab
+        if eff_vocab <= 0:
+            raise ValueError(f"vocab_size must be positive, got {eff_vocab}")
         if m == 0:
             ctx.save_for_backward(hidden, targets, w_param, ha, hb, htr, token_ids)
             ctx.w_frozen = w_frozen
             ctx.lora_scale = float(lora_scale)
             ctx.tc = 1
             ctx.softcap = float(softcap or 0.0)
+            ctx.eff_vocab = eff_vocab
             return hidden.new_zeros((), dtype=hidden.dtype)
 
-        bad = (targets < 0) | (targets >= vocab_size)
+        bad = (targets < 0) | (targets >= eff_vocab)
         if bool(bad.any()):
             first_bad = int(targets[bad][0].item())
             raise IndexError(
-                f"Target {first_bad} is out of bounds for vocab_size {vocab_size}"
+                f"Target {first_bad} is out of bounds for vocab_size {eff_vocab}"
             )
 
         stat_dtype = torch.promote_types(hidden.dtype, torch.float32)
@@ -433,7 +481,7 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
         w_mm = w if w.dtype == mm_dtype else w.to(mm_dtype)
         cap = float(softcap or 0.0)
         # Bound per-tile fp32 logits buffer to ~128 MB (32M elements).
-        tc = max(1, min(int(chunk), max(1, (32 * 1024 * 1024) // vocab_size)))
+        tc = max(1, min(int(chunk), max(1, (32 * 1024 * 1024) // raw_vocab)))
 
         ha_s = ha.to(stat_dtype) if ha is not None else None
         hb_s = hb.to(stat_dtype) if hb is not None else None
@@ -453,6 +501,8 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
                 logits_c.index_copy_(1, token_ids, cols)
             if cap:
                 logits_c = cap * torch.tanh(logits_c / cap)
+            if eff_vocab < raw_vocab:
+                logits_c[:, eff_vocab:] = float("-inf")
             loss_sum = loss_sum + F.cross_entropy(
                 logits_c, targets[t0:t1], reduction="sum"
             )
@@ -462,6 +512,7 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
         ctx.lora_scale = float(lora_scale)
         ctx.tc = tc
         ctx.softcap = cap
+        ctx.eff_vocab = eff_vocab
         return (loss_sum / m).to(hidden.dtype)
 
     @staticmethod
@@ -471,6 +522,8 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
         lora_scale = ctx.lora_scale
         tc = ctx.tc
         cap = ctx.softcap
+        eff_vocab = ctx.eff_vocab
+        raw_vocab = w.shape[1]
         m, _ = hidden.shape
 
         need_hs = ctx.needs_input_grad[0]
@@ -487,7 +540,7 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
                 torch.zeros_like(ha) if need_ha else None,
                 torch.zeros_like(hb) if need_hb else None,
                 torch.zeros_like(htr) if need_htr else None,
-                None, None, None, None, None,
+                None, None, None, None, None, None,
             )
 
         stat_dtype = torch.promote_types(hidden.dtype, torch.float32)
@@ -523,8 +576,12 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
             if htr_s is not None:
                 cols = h_s @ htr_s.t()
                 logits_c.index_copy_(1, token_ids, cols)
+            jac_c = None
             if cap:
                 logits_c = cap * torch.tanh(logits_c / cap)
+                jac_c = 1.0 - (logits_c / cap) ** 2
+            if eff_vocab < raw_vocab:
+                logits_c[:, eff_vocab:] = float("-inf")
 
             probs_c = torch.softmax(logits_c, dim=-1)
             tgt_c = targets[t0:t1]
@@ -532,8 +589,8 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
                 -1, tgt_c.unsqueeze(-1),
                 torch.full_like(tgt_c, -1.0, dtype=stat_dtype).unsqueeze(-1),
             )
-            if cap:
-                probs_c = probs_c * (1.0 - (logits_c / cap) ** 2)
+            if jac_c is not None:
+                probs_c = probs_c * jac_c
 
             if htr_s is not None:
                 g_cols = probs_c.index_select(1, token_ids)
@@ -568,7 +625,7 @@ class TrainableHeadCrossEntropy(torch.autograd.Function):
             grad_ha.to(ha.dtype) if grad_ha is not None else None,
             grad_hb.to(hb.dtype) if grad_hb is not None else None,
             grad_htr.to(htr.dtype) if grad_htr is not None else None,
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         )
 
 
@@ -585,6 +642,7 @@ def trainable_head_cross_entropy(
     token_ids: Optional[torch.Tensor] = None,
     chunk: int = DEFAULT_CHUNK,
     softcap: float = 0.0,
+    vocab_limit: int = 0,
 ) -> torch.Tensor:
     """Convenience entry point for :class:`TrainableHeadCrossEntropy`."""
     w_param = weight if train_head else None
@@ -592,6 +650,7 @@ def trainable_head_cross_entropy(
     return TrainableHeadCrossEntropy.apply(
         hidden, targets, w_param, head_lora_a, head_lora_b,
         head_token_rows, token_ids, w_frozen, lora_scale, chunk, softcap,
+        vocab_limit,
     )
 
 
@@ -607,6 +666,8 @@ def fused_linear_cross_entropy_vocab_chunked(
     shift: bool = True,
     softcap: float = 0.0,
     reduction: str = "mean",
+    temperature: float = 1.0,
+    vocab_limit: int = 0,
 ) -> torch.Tensor:
     """Vocab-chunked variant of :func:`fused_linear_cross_entropy`.
 
@@ -618,6 +679,8 @@ def fused_linear_cross_entropy_vocab_chunked(
     :param softcap:         final-logit tanh softcap (Gemma); 0 = none.
     :param reduction:       "mean" (scalar loss) or "none" (per-token NLL, shape
                             ``[B*(T-1)]`` after the shift; zeros where ignored).
+    :param temperature:     softmax temperature (> 0; 1.0 = unscaled).
+    :param vocab_limit:     unpadded logical vocab width (0 = full ``vocab_size``).
     """
     if shift:
         hidden = hidden[:, :-1, :].contiguous()
@@ -628,6 +691,7 @@ def fused_linear_cross_entropy_vocab_chunked(
     return FusedLinearCrossEntropyVocabChunked.apply(
         hidden_flat, labels_flat, weight_slice_fn, vocab_size, vocab_chunk,
         token_chunk, ignore_index, granularity, softcap, reduction,
+        temperature, vocab_limit,
     )
 
 
@@ -640,19 +704,23 @@ def fused_linear_cross_entropy(
     shift: bool = True,
     softcap: float = 0.0,
     reduction: str = "mean",
+    temperature: float = 1.0,
+    vocab_limit: int = 0,
 ) -> torch.Tensor:
     """
     Convenience wrapper that handles the causal-LM label shift and flattening.
 
-    :param hidden:    ``[B, T, d]`` hidden states from the backbone.
-    :param weight_fn: callable returning the frozen head weight ``[d, V]``
-                      (e.g. ``lambda: lm_head.inner.get_weight_tensor()``).
-    :param labels:    ``[B, T]`` token ids, ``ignore_index`` where masked.
-    :param shift:     if True, predict token ``t+1`` from hidden at ``t``
-                      (standard causal shift).
-    :param softcap:   final-logit tanh softcap (Gemma); 0 = none.
-    :param reduction: "mean" (scalar loss) or "none" (per-token NLL, shape
-                      ``[B*(T-1)]`` after the shift; zeros where ignored).
+    :param hidden:      ``[B, T, d]`` hidden states from the backbone.
+    :param weight_fn:   callable returning the frozen head weight ``[d, V]``
+                        (e.g. ``lambda: lm_head.inner.get_weight_tensor()``).
+    :param labels:      ``[B, T]`` token ids, ``ignore_index`` where masked.
+    :param shift:       if True, predict token ``t+1`` from hidden at ``t``
+                        (standard causal shift).
+    :param softcap:     final-logit tanh softcap (Gemma); 0 = none.
+    :param reduction:   "mean" (scalar loss) or "none" (per-token NLL, shape
+                        ``[B*(T-1)]`` after the shift; zeros where ignored).
+    :param temperature: softmax temperature (> 0; 1.0 = unscaled).
+    :param vocab_limit: unpadded logical vocab width (0 = full head width).
     """
     if shift:
         hidden = hidden[:, :-1, :].contiguous()
@@ -662,5 +730,5 @@ def fused_linear_cross_entropy(
     labels_flat = labels.reshape(-1)
     return FusedLinearCrossEntropy.apply(
         hidden_flat, labels_flat, weight_fn, chunk, ignore_index, softcap,
-        reduction,
+        reduction, temperature, vocab_limit,
     )

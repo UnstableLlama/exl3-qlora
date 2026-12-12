@@ -35,6 +35,7 @@ import os
 from exllamav3 import Config, Model, Cache, Tokenizer, Generator
 from exllamav3.model.lora import LoRA
 from exllamav3.generator.sampler import ComboSampler
+from exllamav3.training.realtime import RealtimeQLoRA
 
 from qlora_train_native import format_prompt_and_eot
 
@@ -243,6 +244,9 @@ def main():
         lora_mtp = (LoRA.from_directory(draft_model, adapter_dir,
                                         lora_scaling=args.lora_scaling)
                     if draft_model is not None else None)
+        # Drop cached KV pages / recurrent checkpoints computed under the base
+        # model or a previous adapter before generating identical prompts (R2-14).
+        RealtimeQLoRA.invalidate_generator_cache(generator)
         dump = [] if args.gen_out else None
         run(f"ARM: {adapter_dir}", dump=dump)
         if dump is not None:
@@ -250,6 +254,7 @@ def main():
         lora.unload()
         if lora_mtp is not None:
             lora_mtp.unload()
+        RealtimeQLoRA.invalidate_generator_cache(generator)
 
     if args.gen_out:
 

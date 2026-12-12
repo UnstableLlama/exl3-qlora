@@ -1616,13 +1616,42 @@ def collate(batch, pad_id):
     )
 
 
-def sample(model, cache, tokenizer, generator, build_prompt, prompt, max_new_tokens=48):
+def default_stop_conditions(model, tokenizer, eot=None):
+    """Turn-ending stop conditions for live preview generation (matches
+    ``qlora_infer_native.py`` and filters out ``None`` entries)."""
+    cfg = getattr(model, "config", None)
+    stop = [t for t in (getattr(cfg, "eos_token_id_list", None) or [])
+            if t is not None]
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is not None and eos_id not in stop:
+        stop.append(eos_id)
+    for tok in ("<|eot_id|>", "<|start_header_id|>", "</s>", "<|im_end|>",
+                "<|eot|>", "<|eom|>", "<|start|>"):
+        if tok not in stop:
+            stop.append(tok)
+    if eot and eot not in stop:
+        stop.append(eot)
+    return stop
+
+
+def sample(model, cache, tokenizer, generator, build_prompt, prompt,
+           max_new_tokens=48, eot=None, stop_conditions=None):
     """Quick native generation for live progress feedback (uses the same chat
-    format as training, so a metharme-trained adapter previews meaningfully)."""
+    format as training, so a metharme-trained adapter previews meaningfully).
+
+    Invalidates the generator's prefix/recurrent cache before generating so an
+    adapter swap never reuses stale KV pages (R2-14 / R3-39), encodes chat
+    control tokens as specials (R3-40), and stops on turn boundaries."""
+    from exllamav3.training.realtime import RealtimeQLoRA
+    if hasattr(generator, "pagetable"):
+        RealtimeQLoRA.invalidate_generator_cache(generator)
     text = build_prompt(prompt)
+    stop = (default_stop_conditions(model, tokenizer, eot=eot)
+            if stop_conditions is None else stop_conditions)
     resp = generator.generate(
         prompt=text, max_new_tokens=max_new_tokens,
-        add_bos=False, completion_only=True,
+        add_bos=False, encode_special_tokens=True,
+        completion_only=True, stop_conditions=stop,
     )
     return resp.strip().replace("\n", " ")
 
@@ -3070,7 +3099,7 @@ def _run_main():
     # 4. Optional generator for live samples (KV-cache inference path). The cache
     #    was allocated before load() above. Use the training chat format so the
     #    preview is meaningful for a metharme-trained adapter.
-    build_prompt, _ = format_prompt_and_eot(
+    build_prompt, sample_eot = format_prompt_and_eot(
         model, tokenizer, args.prompt_format,
         chat_template_file=args.chat_template_file,
         template_vars=template_vars)
@@ -3080,7 +3109,8 @@ def _run_main():
         generator = Generator(model=model, cache=cache, tokenizer=tokenizer)
         net.eval()
         with torch.inference_mode():
-            base = sample(model, cache, tokenizer, generator, build_prompt, args.sample_prompt)
+            base = sample(model, cache, tokenizer, generator, build_prompt,
+                          args.sample_prompt, eot=sample_eot)
         net.train()
         print(f"\n\U0001f3ad  baseline (step 0): {args.sample_prompt}\n     -> {base}\n")
 
@@ -3801,10 +3831,13 @@ def _run_main():
             if args.sample_every and step % args.sample_every == 0:
                 net.eval()
                 net.apply_to_native()      # make generation reflect the adapter
-                with torch.inference_mode():
-                    txt = sample(model, cache, tokenizer, generator, build_prompt, args.sample_prompt)
-                net.remove_from_native()
-                net.train()
+                try:
+                    with torch.inference_mode():
+                        txt = sample(model, cache, tokenizer, generator, build_prompt,
+                                     args.sample_prompt, eot=sample_eot)
+                finally:
+                    net.remove_from_native()
+                    net.train()
                 print(f"\n  \U0001f3ad  [step {step}] {args.sample_prompt}\n     -> {txt}\n")
 
             if args.save_every and step % args.save_every == 0:

@@ -178,10 +178,10 @@ def sample_completions_native(gen, prompt_rows, max_new_tokens, args, stop_ids,
                            top_p=args.top_p)
     job_idx = {}
     for i, ids in enumerate(prompt_rows):
-        # Job counts the prefill-position sample toward its budget (N yields
-        # N-1 sampled tokens), so ask for max_new_tokens + 1.
+        # Job emits at most max_new_tokens sampled tokens (exact budget; drop
+        # the stale +1 which caused EOS at N+1 to shift the prefix, R2-10/R3-15).
         job = Job(input_ids=torch.tensor([list(ids)], dtype=torch.long),
-                  max_new_tokens=max_new_tokens + 1, sampler=sampler,
+                  max_new_tokens=max_new_tokens, sampler=sampler,
                   seed=seed + i, stop_conditions=list(stop_ids))
         job_idx[job] = i
         gen.enqueue(job)
@@ -203,11 +203,22 @@ def sample_completions_native(gen, prompt_rows, max_new_tokens, args, stop_ids,
     result = []
     stop_set = set(stop_ids)
     for i, toks in enumerate(out):
-        toks = toks[:max_new_tokens]
         ended = reason[i] == "stop_token"
-        if ended and (not toks or toks[-1] not in stop_set):
-            t = stop_tok[i] if stop_tok[i] is not None else next(iter(stop_set))
-            toks = (toks + [int(t)])[-max_new_tokens:]
+        if len(toks) > max_new_tokens:
+            # Overflowed budget before stopping: keep prefix verbatim and mark
+            # truncated unless the budget's last token itself is a stop token.
+            toks = toks[:max_new_tokens]
+            ended = bool(toks) and toks[-1] in stop_set
+        elif ended and (not toks or toks[-1] not in stop_set):
+            if len(toks) < max_new_tokens:
+                # Generator omitted the triggering stop token from token_ids;
+                # append it within budget without ever shifting the prefix.
+                t = stop_tok[i] if stop_tok[i] is not None else next(iter(stop_set))
+                toks = toks + [int(t)]
+            else:
+                # Stop occurred after max_new_tokens non-stop tokens: treat as
+                # truncated within budget rather than dropping token 0.
+                ended = False
         result.append((toks, not ended))
     return result
 
@@ -269,18 +280,22 @@ def generate_and_score(net, batch, args, gen, reward_funcs, reward_weights,
 def _token_logps(net, rows, pad_id, args, truncated=None, reference=False):
     """Per-token completion logps for a list of rows (policy, or the frozen
     base with adapters disabled). Truncated rows are fully masked when
-    --mask-truncated-completions."""
+    --mask-truncated-completions. Scores at ``args.temperature`` so on-policy
+    gradients match the rollout sampling distribution (R2-11)."""
     input_ids, labels, attn = rows_to_batch(rows, pad_id)
     if truncated is not None and args.mask_truncated_completions:
         for i, t in enumerate(truncated):
             if t:
                 labels[i] = -100
+    temp = float(getattr(args, "temperature", 1.0))
     if reference:
         with torch.no_grad(), net.adapters_disabled():
             return net.compute_logps(input_ids, labels, attention_mask=attn,
-                                     chunk=args.ce_chunk, return_per_token=True)
+                                     chunk=args.ce_chunk, return_per_token=True,
+                                     temperature=temp)
     return net.compute_logps(input_ids, labels, attention_mask=attn,
-                             chunk=args.ce_chunk, return_per_token=True)
+                             chunk=args.ce_chunk, return_per_token=True,
+                             temperature=temp)
 
 
 def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
@@ -292,7 +307,6 @@ def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
     rows, adv, trunc = sample["rows"], sample["adv"], sample["truncated"]
     R = len(rows)
     micro = [range(i, min(i + args.batch, R)) for i in range(0, R, args.batch)]
-    n_micro = len(micro)
     total_tokens = sum(len(c) for (_, c), t in zip(rows, trunc)
                        if not (t and args.mask_truncated_completions))
     total = 0.0
@@ -313,8 +327,12 @@ def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
             importance_sampling_level=args.importance_sampling_level,
             max_completion_length=args.max_completion_length,
             total_tokens=total_tokens)
-        if args.loss_type != "dapo":
-            loss = loss / n_micro          # TRL: loss / gradient_accumulation_steps
+        # Weight micro-batches by exact row/token share rather than 1/n_micro
+        # so a short final micro-batch (R % batch != 0) is never overweighted (R2-12).
+        if args.loss_type in ("grpo", "dr_grpo"):
+            loss = loss * (len(idx) / max(R, 1))
+        elif args.loss_type == "bnpo":
+            loss = loss * (float(maskf.sum()) / max(total_tokens, 1))
         loss_val = loss.item()
         if not math.isfinite(loss_val):
             total = loss_val
@@ -337,10 +355,15 @@ def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
 def main():
     try:
         _run_main()
-    except SystemExit:
+    except KeyboardInterrupt as e:
+        _log_failure("interrupted", e)
+        raise SystemExit(130)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            _log_failure("failed", e)
         raise
     except BaseException as e:
-        _log_failure(e)
+        _log_failure("failed", e)
         raise
 
 
@@ -519,6 +542,14 @@ def _run_main():
     ap.add_argument("--no-report", action="store_true")
     ap.add_argument("--run-name", default="")
     args = ap.parse_args()
+    if args.temperature <= 0.0:
+        raise SystemExit("--temperature must be > 0 for GRPO rollouts.")
+    if args.top_k > 0 or args.top_p < 1.0:
+        raise SystemExit(
+            "GRPO on-policy scoring (compute_logps) uses full-vocab temperature "
+            "softmax and does not support truncated rollout filtering "
+            "(--top-k > 0 or --top-p < 1.0); use --top-k 0 --top-p 1.0 (R2-11)."
+        )
 
     from chat_jinja import set_strip_sys_prompt_extras, parse_template_vars
     set_strip_sys_prompt_extras(args.strip_sys_prompt_extras)

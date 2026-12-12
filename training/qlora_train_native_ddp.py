@@ -705,11 +705,11 @@ def _run_main():
 
     # Live-sample generator (rank 0 only; see --sample-every). The barrier keeps
     # the other ranks in lockstep while rank 0 generates.
-    generator, build_prompt = None, None
+    generator, build_prompt, sample_eot = None, None, None
     if args.sample_every:
         if is_main(rank):
             from exllamav3 import Generator
-            build_prompt, _ = format_prompt_and_eot(
+            build_prompt, sample_eot = format_prompt_and_eot(
                 model, tokenizer, args.prompt_format,
                 chat_template_file=args.chat_template_file,
                 template_vars=template_vars)
@@ -717,7 +717,7 @@ def _run_main():
             net.eval()
             with torch.inference_mode():
                 base = sample(model, cache, tokenizer, generator, build_prompt,
-                              args.sample_prompt)
+                              args.sample_prompt, eot=sample_eot)
             net.train()
             print(f"\n\U0001f3ad  baseline (step 0): {args.sample_prompt}\n     -> {base}\n")
         dist.barrier()
@@ -1200,11 +1200,14 @@ def _run_main():
                 if is_main(rank):
                     net.eval()
                     net.apply_to_native()  # make generation reflect the adapter
-                    with torch.inference_mode():
-                        txt = sample(model, cache, tokenizer, generator,
-                                     build_prompt, args.sample_prompt)
-                    net.remove_from_native()
-                    net.train()
+                    try:
+                        with torch.inference_mode():
+                            txt = sample(model, cache, tokenizer, generator,
+                                         build_prompt, args.sample_prompt,
+                                         eot=sample_eot)
+                    finally:
+                        net.remove_from_native()
+                        net.train()
                     print(f"\n  \U0001f3ad  [step {step}] {args.sample_prompt}\n     -> {txt}\n")
                 dist.barrier()
 

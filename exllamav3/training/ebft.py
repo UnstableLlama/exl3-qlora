@@ -171,6 +171,9 @@ def sample_rollouts(net, input_ids: torch.Tensor, row_lens: torch.Tensor,
             logits = last.to(w.device).to(w.dtype) @ w                  # [R, V]
             if net.final_softcap:
                 logits = net.final_softcap * torch.tanh(logits / net.final_softcap)
+            v_lim = net.logical_vocab_size() if hasattr(net, "logical_vocab_size") else None
+            if v_lim is not None and v_lim < logits.shape[-1]:
+                logits = logits[:, :v_lim]
             logits = logits.float() / temperature
             if top_k and top_k > 0:
                 kth = logits.topk(top_k, dim=-1).values[:, -1:]

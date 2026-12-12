@@ -3695,6 +3695,26 @@ class NativeLlamaQLoRA(nn.Module):
 
     # --- heads -------------------------------------------------------------
 
+    def logical_vocab_size(self) -> Optional[int]:
+        """Unpadded logical vocabulary width when the LM head has padded
+        output columns (e.g. EXL3 ``pad_to=128``), else ``None`` (M03)."""
+        lm_head = getattr(self, "lm_head", None)
+        if lm_head is None:
+            return None
+        v_pad = int(getattr(lm_head, "out_features", 0) or 0)
+        if v_pad <= 0:
+            return None
+        v_real = getattr(lm_head, "out_features_unpadded", None)
+        if v_real is None:
+            model = getattr(self, "model", None)
+            cfg = getattr(model, "config", None) if model is not None else None
+            if cfg is not None:
+                v_real = (getattr(cfg, "unpadded_vocab_size", None)
+                          or getattr(cfg, "vocab_size", None))
+        if v_real is not None and 0 < int(v_real) < v_pad:
+            return int(v_real)
+        return None
+
     def lm_head_weight_fn(self) -> Callable[[], torch.Tensor]:
         """Frozen LM-head weight closure in ``[hidden, vocab]`` orientation."""
         return backbone.head_weight_closure(self.lm_head)
@@ -3849,11 +3869,13 @@ class NativeLlamaQLoRA(nn.Module):
                 token_ids=tids_dev,
                 chunk=chunk,
                 softcap=self.final_softcap,
+                vocab_limit=self.logical_vocab_size() or 0,
             )
         # The fused head matmuls hidden against the frozen head weight, which
         # lives on the head's device; co-locate them (no-op single-device).
         hidden = backbone.to_device(hidden, self._head_device)
         labels = labels.to(hidden.device)
+        v_lim = self.logical_vocab_size() or 0
         # Chunked-vocab head: reconstruct + matmul the head in vocab tiles so the
         # full [hidden, vocab] weight is never built at once (frees the output card
         # for big vocabs). Falls through to the single-shot fused head when off or
@@ -3864,12 +3886,12 @@ class NativeLlamaQLoRA(nn.Module):
                 hidden, slice_fn, labels, vocab_size,
                 vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
                 ignore_index=ignore_index, granularity=granularity, shift=True,
-                softcap=self.final_softcap,
+                softcap=self.final_softcap, vocab_limit=v_lim,
             )
         return fused_linear_cross_entropy(
             hidden, self.lm_head_weight_fn(), labels,
             chunk=chunk, ignore_index=ignore_index, shift=True,
-            softcap=self.final_softcap,
+            softcap=self.final_softcap, vocab_limit=v_lim,
         )
 
     # --- EBFT feature taps ---------------------------------------------------
@@ -3948,6 +3970,7 @@ class NativeLlamaQLoRA(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         mm: Optional[dict] = None,
         return_per_token: bool = False,
+        temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-sequence summed completion log-probabilities (DPO / KTO).
 
@@ -3966,6 +3989,10 @@ class NativeLlamaQLoRA(nn.Module):
         next to its completion-only odds) and per-token objectives (GRPO's
         ratios and KL).
 
+        ``temperature`` (> 0, default 1.0) scales logits as ``logits / temperature``
+        before softmax so on-policy RL gradients (EBFT / GRPO) match the rollout
+        sampling temperature (R2-11).
+
         Matches TRL's convention (sum over completion tokens, prompt masked).
         One sequence per batch ROW: sample packing is not supported here (a
         packed block would sum across its documents), so no ``seg_ids``.
@@ -3978,6 +4005,7 @@ class NativeLlamaQLoRA(nn.Module):
         hidden = self.forward(input_ids, attention_mask, position_ids, mm=mm)
         hidden = backbone.to_device(hidden, self._head_device)
         labels = labels.to(hidden.device)
+        v_lim = self.logical_vocab_size() or 0
         if self.head_vocab_chunk > 0 and self._head_slice is not None:
             slice_fn, vocab_size, granularity = self._head_slice
             nll = fused_linear_cross_entropy_vocab_chunked(
@@ -3985,12 +4013,14 @@ class NativeLlamaQLoRA(nn.Module):
                 vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
                 ignore_index=ignore_index, granularity=granularity, shift=True,
                 softcap=self.final_softcap, reduction="none",
+                temperature=temperature, vocab_limit=v_lim,
             )
         else:
             nll = fused_linear_cross_entropy(
                 hidden, self.lm_head_weight_fn(), labels,
                 chunk=chunk, ignore_index=ignore_index, shift=True,
                 softcap=self.final_softcap, reduction="none",
+                temperature=temperature, vocab_limit=v_lim,
             )
         b, t = labels.shape
         # Ignored positions carry an exact 0 in the per-token NLL, so the row

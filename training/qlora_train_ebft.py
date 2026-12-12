@@ -88,6 +88,7 @@ import math  # noqa: E402
 from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer  # noqa: E402
 from exllamav3.generator.sampler import ComboSampler  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.realtime import RealtimeQLoRA  # noqa: E402
 from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
 from exllamav3.training.ebft import ebft_rewards, sample_rollouts  # noqa: E402
 
@@ -104,26 +105,44 @@ def sup_start(labels):
     return None
 
 
+def valid_anchor_starts(labels, gen_len, min_context):
+    """Return every anchor start ``a >= max(min_context, 1)`` such that the
+    entire ground-truth window ``[a, a + gen_len)`` is supervised
+    (``labels[i] != -100`` for every ``i in range(a, a + gen_len)``).
+
+    Multi-turn safe (R3-05): never places a ground-truth window across masked
+    user turns or trailing masked positions."""
+    n = len(labels)
+    if gen_len <= 0 or n < gen_len:
+        return []
+    lo = max(int(min_context), 1)
+    if lo > n - gen_len:
+        return []
+    # Prefix sum of masked positions: [a, a + gen_len) has no -100 iff
+    # pref[a + gen_len] == pref[a].
+    pref = [0] * (n + 1)
+    acc = 0
+    for i, lbl in enumerate(labels):
+        if lbl == -100:
+            acc += 1
+        pref[i + 1] = acc
+    return [a for a in range(lo, n - gen_len + 1)
+            if pref[a + gen_len] == pref[a]]
+
+
 def pick_anchors(example, gen_len, n_anchors, min_context, rng):
     """Anchor positions for one example: generation starts AT the anchor, the
-    ground-truth window is input_ids[a : a+G]. Valid anchors keep the window
-    inside the supervised span (qa: response-only; pretrain: everything) and
-    at least ``min_context`` context tokens. Sampled with replacement when the
-    valid span is shorter than requested (duplicate groups are harmless --
-    their rollouts differ), never yields fewer than 1 anchor unless the
-    example has no room at all."""
-    ids, labels = example["input_ids"], example["labels"]
-    s = sup_start(labels)
-    if s is None:
+    ground-truth window is input_ids[a : a+G]. Valid anchors require every
+    label in ``[a, a+G)`` to be ``!= -100`` and at least ``min_context``
+    context tokens. Sampled with replacement when fewer than ``n_anchors``
+    valid starts exist; never yields fewer than 1 anchor unless the example
+    has no valid window at all."""
+    valid = valid_anchor_starts(example["labels"], gen_len, min_context)
+    if not valid:
         return []
-    lo = max(s, min_context, 1)
-    hi = len(ids) - gen_len          # anchor a uses window [a, a+G)
-    if hi < lo:
-        return []
-    span = hi - lo + 1
-    if span >= n_anchors:
-        return sorted(rng.sample(range(lo, hi + 1), n_anchors))
-    return sorted(rng.choices(range(lo, hi + 1), k=n_anchors))
+    if len(valid) >= n_anchors:
+        return sorted(rng.sample(valid, n_anchors))
+    return sorted(rng.choices(valid, k=n_anchors))
 
 
 def pad_rows(rows, pad_id):
@@ -181,11 +200,10 @@ def sample_rollouts_native(gen, ctx_rows, gen_len, args, pad_id, seed):
                  for c in ctx_rows]
     job_idx = {}
     for i, ctx in enumerate(ctx_lists):
-        # Job counts the sample taken at the prefill position toward its
-        # budget (job.py: max_new_tokens - 1), so N yields N-1 sampled tokens;
-        # ask for gen_len + 1. The exact-count assert below guards this.
+        # Job emits exact max_new_tokens sampled tokens (job.py: new_tokens >=
+        # max_new_tokens). Request gen_len directly (R2-10 / R3-14).
         job = Job(input_ids=torch.tensor([ctx], dtype=torch.long),
-                  max_new_tokens=gen_len + 1, sampler=sampler, seed=seed + i)
+                  max_new_tokens=gen_len, sampler=sampler, seed=seed + i)
         job_idx[job] = i
         gen.enqueue(job)
     out = [[] for _ in ctx_lists]
@@ -207,23 +225,27 @@ def sample_rollouts_native(gen, ctx_rows, gen_len, args, pad_id, seed):
 
 
 def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
-               gen=None):
+               gen=None, prepicked=None, rl_weight=1.0, ce_weight=1.0):
     """Loss + metrics for one micro-batch of examples.
 
     Returns (loss, metrics) like the other trainers' batch fns; loss is
-    rl_coef * REINFORCE + ce_coef * CE (CE always computed -- it shares no
-    forward with the RL arm here, but it is the cheap part). Metrics carry the
-    reward/calibration diagnostics. ``want_rollouts`` additionally returns
-    decoded-friendly rollout tokens for --inspect-style debugging."""
+    ``rl_coef * rl_weight * REINFORCE + ce_coef * ce_weight * CE`` so grad-accum
+    callers can weight the RL term by rollout-group share and the CE term by
+    shifted supervised-token share separately (R2-13). ``prepicked`` lets the
+    caller pre-select anchors ``(groups, per_ex_anchors)`` across an entire
+    accumulation window before calling ``ebft_batch``."""
     G, n, A = args.gen_len, args.n_samples, args.anchors
 
     # 1. Anchors. Drop examples with no room (short completions).
-    groups = []                      # (ex_idx, anchor)
-    per_ex_anchors = []
-    for bi, ex in enumerate(batch):
-        anchors = pick_anchors(ex, G, A, args.min_context, rng)
-        per_ex_anchors.append(anchors)
-        groups += [(bi, a) for a in anchors]
+    if prepicked is not None:
+        groups, per_ex_anchors = prepicked
+    else:
+        groups = []                      # (ex_idx, anchor)
+        per_ex_anchors = []
+        for bi, ex in enumerate(batch):
+            anchors = pick_anchors(ex, G, A, args.min_context, rng)
+            per_ex_anchors.append(anchors)
+            groups += [(bi, a) for a in anchors]
     if not groups:
         return None, {}
 
@@ -233,9 +255,9 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
         ctx_rows += [batch[bi]["input_ids"][:a]] * n
     ctx_ids, ctx_lens = pad_rows(ctx_rows, pad_id)
     if gen is not None:
-        # Native KV-cached sampler: install the current adapter in the runtime
-        # LoRA slots for the duration of the sampling call. try/finally so a
-        # sampler error can't leave stale weights in the inference path.
+        # Native KV-cached sampler: clear any cached pages from an earlier
+        # adapter before installing the current adapter (R2-14 / R3-39).
+        RealtimeQLoRA.invalidate_generator_cache(gen)
         net.apply_to_native()
         try:
             rows, row_lens = sample_rollouts_native(
@@ -289,15 +311,16 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
     net.train()
 
     # 4. REINFORCE surrogate on the policy (grad path): per-token-MEAN logps
-    # of the sampled window, weighted by the (detached) advantage. Matches the
-    # reference EBFTPolicyLoss (masked_mean over generated tokens, then batch
-    # mean; PPO ratio == 1 single-update surrogate).
+    # of the sampled window at the rollout temperature (R2-11), weighted by the
+    # (detached) advantage. Matches the reference EBFTPolicyLoss (masked_mean
+    # over generated tokens, then batch mean; PPO ratio == 1 single-update).
     R = rows.shape[0]
     labels = torch.full_like(rows, -100)
     for i in range(R):
         labels[i, ctx_lens[i]:ctx_lens[i] + G] = rows[i, ctx_lens[i]:ctx_lens[i] + G]
     logps, counts = net.compute_logps(rows, labels, attention_mask=roll_attn,
-                                      chunk=args.ce_chunk)
+                                      chunk=args.ce_chunk,
+                                      temperature=args.temperature)
     logp_mean = logps / counts.clamp_min(1)
     rl_loss = -(adv.to(logp_mean.device) * logp_mean).mean()
 
@@ -306,10 +329,11 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
     for bi, ex in enumerate(batch):
         lab = torch.as_tensor(ex["labels"], dtype=torch.long)
         seq_labels[bi, :len(lab)] = lab
+    ce_sup = int((seq_labels[:, 1:] != -100).sum())
     ce_loss = net.compute_loss(seq_ids, seq_labels, attention_mask=seq_attn,
                                chunk=args.ce_chunk)
 
-    loss = args.rl_coef * rl_loss + args.ce_coef * ce_loss
+    loss = args.rl_coef * rl_weight * rl_loss + args.ce_coef * ce_weight * ce_loss
     metrics = {
         "rl": rl_loss.item(), "ce": ce_loss.item(),
         "reward": rw["reward"].mean().item(),
@@ -320,6 +344,7 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
         "dup": dup_frac,
         "adv_std": rw["advantage"].std().item(),
         "sup": int(counts.sum()),
+        "ce_sup": ce_sup,
         "tot": int(roll_attn.sum()) + int(seq_attn.sum()),
         "n": len(groups),
     }
@@ -418,6 +443,7 @@ def model_self_test(net, batch, pad_id, args, blocks, gen=None):
     # (fused fp16 kernels vs dequant matmul). Reported, and loosely asserted:
     # either the argmax tokens agree or the top-20 logprob gap is small.
     ctx = torch.as_tensor(ex["input_ids"][:48], dtype=torch.long).tolist()
+    RealtimeQLoRA.invalidate_generator_cache(gen)
     net.apply_to_native()
     try:
         job = Job(input_ids=torch.tensor([ctx], dtype=torch.long),
@@ -699,6 +725,14 @@ def _run_main():
     ap.add_argument("--live-report-port", type=int, default=0,
                     help="Port for --live-report (default 0 = pick a free one).")
     args = ap.parse_args()
+    if args.temperature <= 0.0:
+        raise SystemExit("--temperature must be > 0 for EBFT rollouts.")
+    if args.top_k > 0 or args.top_p < 1.0:
+        raise SystemExit(
+            "EBFT on-policy scoring (compute_logps) uses full-vocab temperature "
+            "softmax and does not support truncated rollout filtering "
+            "(--top-k > 0 or --top-p < 1.0); use --top-k 0 --top-p 1.0 (R2-11)."
+        )
 
     # Process-wide, before any renderer is built (see chat_jinja).
     from chat_jinja import set_strip_sys_prompt_extras
@@ -858,10 +892,11 @@ def _run_main():
     # present, else builds one over the small cache allocated before load().
     sample_gen = None
     build_prompt = None
+    sample_eot = None
     from chat_jinja import parse_template_vars
     template_vars = parse_template_vars(args.template_vars)
     if args.sample_every:
-        build_prompt, _ = format_prompt_and_eot(
+        build_prompt, sample_eot = format_prompt_and_eot(
             model, tokenizer, args.prompt_format,
             chat_template_file=args.chat_template_file,
             template_vars=template_vars)
@@ -882,7 +917,7 @@ def _run_main():
         try:
             with torch.inference_mode():
                 txt = sample(model, sampler_cache, tokenizer, sample_gen,
-                             build_prompt, args.sample_prompt)
+                             build_prompt, args.sample_prompt, eot=sample_eot)
         finally:
             net.remove_from_native()
             net.train()
@@ -1280,32 +1315,53 @@ def _run_main():
             step_m = {}
             timer.begin_step()
             window = [next(bgen) for _ in range(args.grad_accum)]
-            timer.mark("data")
-            n_micro = 0
-            step_finite = True
+            # Pre-select anchors and count shifted CE tokens across the entire
+            # accumulation window so RL uses the exact rollout-group denominator
+            # and CE uses the exact shifted supervised-token denominator (R2-13).
+            win_plan = []
             for batch in window:
+                groups, per_ex_anchors = [], []
+                for bi, ex in enumerate(batch):
+                    anchors = pick_anchors(ex, args.gen_len, args.anchors,
+                                           args.min_context, rng)
+                    per_ex_anchors.append(anchors)
+                    groups += [(bi, a) for a in anchors]
+                if not groups:
+                    continue
+                ce_sup = sum(sum(1 for l in ex["labels"][1:] if l != -100)
+                             for ex in batch)
+                win_plan.append((batch, (groups, per_ex_anchors), len(groups), ce_sup))
+            timer.mark("data")
+            if not win_plan:
+                print(f"  step {step}: no usable anchors in window, skipped")
+                continue
+            total_groups = max(sum(g for _, _, g, _ in win_plan), 1)
+            total_ce_sup = max(sum(c for _, _, _, c in win_plan), 1)
+            step_finite = True
+            for batch, prepicked, n_grp, ce_sup in win_plan:
+                rl_w = n_grp / total_groups
+                ce_w = ce_sup / total_ce_sup
                 loss, m = ebft_batch(net, batch, pad_id, args, rng, blocks,
-                                     gen=gen)
+                                     gen=gen, prepicked=prepicked,
+                                     rl_weight=rl_w, ce_weight=ce_w)
                 if loss is None:
                     continue
-                n_micro += 1
                 loss_val = loss.item()
                 timer.mark("fwd")
                 if not math.isfinite(loss_val):
                     step_finite = False
                     break
-                (loss / len(window)).backward()
+                loss.backward()
                 timer.mark("bwd")
-                accum_loss += loss_val / len(window)
+                accum_loss += loss_val
                 step_sup += m["sup"]
                 step_tot += m["tot"]
-                for k in ("rl", "ce", "reward", "align", "div", "cfm",
+                for k in ("rl", "reward", "align", "div", "cfm",
                           "fmw", "dup", "adv_std"):
                     s, c = step_m.get(k, (0.0, 0))
                     step_m[k] = (s + m[k] * m["n"], c + m["n"])
-            if not n_micro:
-                print(f"  step {step}: no usable anchors in window, skipped")
-                continue
+                s, c = step_m.get("ce", (0.0, 0))
+                step_m["ce"] = (s + m["ce"] * m["ce_sup"], c + m["ce_sup"])
 
             is_finite, gnorm = clip_grad_norm_if_finite(
                 net.trainable_parameters(), args.max_grad_norm,

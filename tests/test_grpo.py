@@ -327,3 +327,86 @@ def test_exact_answer_reduces_worked_reference():
     assert rewards_mod.exact_answer(["q"], ["So the answer is 18."], answer=[raw]) == [1.0]
     assert rewards_mod.exact_answer(["q"], ["#### 17"], answer=[raw]) == [0.0]
     assert rewards_mod.exact_answer(["q"], ["x = \\boxed{18}"], answer=["\\boxed{18}"]) == [1.0]
+
+
+def test_grpo_phase2_invariants():
+    """M03, R2-10/R3-15, R2-12: logical vocab masking in exact sampler,
+    exact budget without prefix shifting on EOS, and short final micro-batch
+    weighting invariance for grpo / dr_grpo."""
+    # (a) M03: padded vocab columns past logical_vocab_size() are never sampled
+    class _PadNet(nn.Module):
+        final_softcap = 0.0
+        device = torch.device("cpu")
+        def logical_vocab_size(self): return 4
+        def forward(self, ids, attention_mask=None):
+            return torch.ones(ids.shape[0], ids.shape[1], 8)
+        def lm_head_weight_fn(self):
+            w = torch.zeros(8, 8)
+            w[:, 4:] = 50.0
+            return lambda: w
+
+    out = sample_completions_exact(_PadNet(), [[1]], 5, temperature=1.0, stop_ids=())
+    assert all(t < 4 for t in out[0][0]), f"sampled padded token: {out[0][0]}"
+
+    # (b) R2-12: len(idx)/R weighting matches single full batch for R=10, batch=4
+    torch.manual_seed(0)
+    R, T = 10, 6
+    logps = torch.randn(R, T)
+    mask = torch.ones(R, T)
+    mask[8:, 3:] = 0.0
+    adv = torch.randn(R)
+    for ltype in ("grpo", "dr_grpo"):
+        full, _ = grpo_loss(logps, mask, adv, loss_type=ltype, max_completion_length=T)
+        accum = 0.0
+        for i in range(0, R, 4):
+            idx = slice(i, min(i + 4, R))
+            mb, _ = grpo_loss(logps[idx], mask[idx], adv[idx],
+                              loss_type=ltype, max_completion_length=T)
+            accum = accum + mb * ((min(i + 4, R) - i) / R)
+        assert torch.allclose(full, accum, atol=1e-6), f"{ltype} short micro-batch drift"
+
+    # (c) R2-10 / R3-15: native completion budget handling (EOS at N-1, N, N+1)
+    src = open(os.path.join(_ROOT, "training", "qlora_train_grpo.py")).read()
+    lo = src.index("def sample_completions_native(")
+    hi = src.index("def generate_and_score(")
+    class _FakeJob:
+        def __init__(self, **kw): self.__dict__.update(kw)
+
+    ns = {"torch": torch, "ComboSampler": lambda **kw: kw, "Job": _FakeJob}
+    exec(src[lo:hi], ns)
+    args = types.SimpleNamespace(temperature=1.0, top_k=0, top_p=1.0)
+
+    class _FakeGen:
+        def __init__(self, payloads):
+            self.jobs = []
+            self.seen_budgets = []
+            self.payloads = payloads
+        def enqueue(self, job):
+            self.jobs.append(job)
+            self.seen_budgets.append(job.max_new_tokens)
+        def num_remaining_jobs(self): return len(self.jobs)
+        def iterate(self):
+            ev = []
+            for j, p in zip(self.jobs, self.payloads):
+                ev.append({"job": j, **p})
+            self.jobs.clear()
+            return ev
+
+    # max_new_tokens = 4; stop = 99
+    # row 0: EOS at token 3 (within budget, stop included)
+    # row 1: EOS at token 4 (exact budget, stop omitted from token_ids -> appended within budget)
+    # row 2: EOS at token 5 (past budget -> truncated to first 4, token 0 preserved, truncated=True)
+    # row 3: max_new_tokens hit (no stop -> truncated=True)
+    gen = _FakeGen([
+        {"token_ids": torch.tensor([[10, 11, 99]]), "eos": True, "eos_reason": "stop_token", "eos_triggering_token_id": 99},
+        {"token_ids": torch.tensor([[20, 21, 22]]), "eos": True, "eos_reason": "stop_token", "eos_triggering_token_id": 99},
+        {"token_ids": torch.tensor([[30, 31, 32, 33]]), "eos": True, "eos_reason": "stop_token", "eos_triggering_token_id": 99},
+        {"token_ids": torch.tensor([[40, 41, 42, 43]]), "eos": True, "eos_reason": "max_new_tokens"},
+    ])
+    res = ns["sample_completions_native"](gen, [[1]] * 4, 4, args, [99], seed=0)
+    assert gen.seen_budgets == [4, 4, 4, 4], f"expected exact budget 4, got {gen.seen_budgets}"
+    assert res[0] == ([10, 11, 99], False)
+    assert res[1] == ([20, 21, 22, 99], False)
+    assert res[2] == ([30, 31, 32, 33], True)  # token 30 NOT dropped, still truncated
+    assert res[3] == ([40, 41, 42, 43], True)
+    print("[grpo] phase 2 invariants (vocab mask, budget, micro-batch weighting) PASSED")

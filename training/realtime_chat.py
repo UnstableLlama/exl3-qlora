@@ -348,7 +348,7 @@ def main():
             return generator.generate(
                 prompt=prompt, max_new_tokens=args.max_new_tokens,
                 stop_conditions=stop, completion_only=True, add_bos=False,
-                embeddings=embeds)
+                encode_special_tokens=True, embeddings=embeds)
 
     def ingest(samples, **kw):
         """rt.ingest, with a refused sample (image parts without --vision,
