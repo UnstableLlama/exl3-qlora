@@ -49,8 +49,9 @@ from qlora_train_native import (  # noqa: E402
     make_batch_iterator, make_batch_index_iterator, balance_for_ddp,
     parse_lr_group_specs,
     resolve_steps_and_warmup, ThroughputMeter, StepTimer, append_run_log,
-    checkpoint_dir, prune_checkpoints,
+    checkpoint_dir, final_dir, prune_checkpoints,
     save_trainer_state, load_trainer_state, restore_optimizer_state,
+    restore_scheduler_state, restore_training_extras, _opt_param_names, _defer_sigint,
     snapshot_datasets, resolve_resumed_datasets,
     format_prompt_and_eot, sample,
     _FAIL_CTX, _log_failure, _REPORT, _finish_report,
@@ -740,29 +741,29 @@ def _run_main():
     # Restore optimizer/schedule/step from the resumed checkpoint (every rank loads
     # the same trainer_state.pt; ranks hold identical synced state after each
     # all-reduce, so this keeps them in lockstep). --reset-optimizer skips it.
+    run_fp = {
+        "n_train": len(examples), "batch": args.batch, "grad_accum": args.grad_accum,
+        "world_size": world_size, "shuffle_seed": args.shuffle_seed,
+        "pack": bool(args.pack), "seq_len": args.seq_len,
+    }
     resume_step, resume_state = 0, None
     yaml_base_lrs = list(sched.base_lrs)  # per-group base LRs from the CONFIG
-    if args.resume and not args.reset_optimizer:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is not None:
-            restore_optimizer_state(opt, resume_state["optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
-            # Config lr wins on resume (see the single-GPU arm): re-base the
-            # restored schedule at the config value; moments/position kept.
-            # Deterministic, so every rank applies the identical override.
-            if list(sched.base_lrs) != yaml_base_lrs:
-                old_lr = sched.base_lrs[0]
-                sched.base_lrs = list(yaml_base_lrs)
-                for g, base, fn in zip(opt.param_groups, sched.base_lrs,
-                                       sched.lr_lambdas):
-                    g["initial_lr"] = base
-                    g["lr"] = base * fn(sched.last_epoch)
-                sched._last_lr = [g["lr"] for g in opt.param_groups]
-                if is_main(rank):
-                    print(f" -- resume LR override: base lr {old_lr:.2e} "
-                          f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
-                          f"optimizer moments and schedule position kept")
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True,
+                                    verbose=is_main(rank))
+        elif raw_rs is not None:
+            resume_state = raw_rs
+            restore_optimizer_state(
+                opt, resume_state["optimizer"],
+                saved_param_names=resume_state.get("param_names"),
+                current_param_names=_opt_param_names(opt, net),
+            )
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"),
+                                    yaml_base_lrs, verbose=is_main(rank))
+            restore_training_extras(resume_state, net=net, opt=opt,
+                                    fingerprint=run_fp, verbose=is_main(rank))
             resume_step = int(resume_state["step"])
             if is_main(rank):
                 print(f" -- resumed trainer state from {args.resume}: continuing at "
@@ -868,13 +869,15 @@ def _run_main():
             dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
             p.grad /= world_size
 
-    def save(tag):
+    def save(tag, directory=None):
         # Single writer; every rank holds identical adapters after the all-reduce.
+        directory = directory or args.out
         if is_main(rank):
-            net.save_adapter(args.out, base_model_name_or_path=args.model)
-            save_trainer_state(args.out, step=step, opt=opt, sched=sched,
-                               best_val=best_val, best_val_step=best_val_step, ema=ema)
-            print(f"{tag} adapter -> {args.out}")
+            net.save_adapter(directory, base_model_name_or_path=args.model)
+            save_trainer_state(directory, step=step, opt=opt, sched=sched,
+                               best_val=best_val, best_val_step=best_val_step,
+                               ema=ema, net=net, fingerprint=run_fp)
+            print(f"{tag} adapter -> {directory}")
         dist.barrier()
 
     def eval_loss(exs):
@@ -1098,9 +1101,11 @@ def _run_main():
                     print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
                           f"reduced grad detected -- skipping optimizer step")
                 continue
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
+            with _defer_sigint():
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                done_step = step
             timer.mark("opt")
             timer.end_step()
 
@@ -1207,7 +1212,10 @@ def _run_main():
                 dist.barrier()
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
 
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 # Retained per-step checkpoint. Single writer (every rank holds
@@ -1218,13 +1226,10 @@ def _run_main():
                     net.save_adapter(cdir, base_model_name_or_path=args.model)
                     save_trainer_state(cdir, step=step, opt=opt, sched=sched,
                                        best_val=best_val, best_val_step=best_val_step,
-                                       ema=ema)
+                                       ema=ema, net=net, fingerprint=run_fp)
                     print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                     prune_checkpoints(args.out, args.keep_checkpoints)
                 dist.barrier()
-
-            # Reached only if the whole iteration ran: this step is now durable.
-            done_step = step
     except KeyboardInterrupt:
         status = "interrupted"
         # Roll back to the last completed step so the saved counter, the
@@ -1232,19 +1237,23 @@ def _run_main():
         # iteration, so this stays consistent across ranks.
         step = done_step
         # Don't clobber the best-val checkpoint with the current (later, likely
-        # worse) weights when --save-best is on; it's already saved.
+        # worse) weights when --save-best is on; preserve interrupted weights in
+        # final_dir() (and populate --out if no best adapter exists yet).
         if args.save_best and val_examples:
-            if is_main(rank):
-                print(f"\nInterrupted at step {step}; keeping best-val adapter.")
+            if step > 0:
+                if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                    if is_main(rank):
+                        print(f"\nInterrupted at step {step} before any best eval; saving to {args.out}.")
+                    save("[interrupted]")
+                else:
+                    if is_main(rank):
+                        print(f"\nInterrupted at step {step}; keeping best-val adapter in {args.out}.")
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             if is_main(rank):
                 print(f"\nInterrupted at step {step}; saving.")
             if step > 0:
                 save("[interrupted]")
-
-    # With --save-best the best-val checkpoint is already saved; don't clobber it.
-    if not (args.save_best and val_examples):
-        save("Done.")
 
     # Held-out loss (all ranks compute identically; rank 0 reports) + global
     # throughput (sum supervised tokens across ranks) + this rank's peak VRAM.
@@ -1252,13 +1261,28 @@ def _run_main():
     dt = time.time() - t0
     # Reuse the last in-loop eval if it landed on the final step (all ranks share
     # it, computed in lockstep) instead of a duplicate full pass after the loop.
-    if last_eval_step == step:
+    if status == "interrupted":
+        val_loss, val2_loss = last_val, last_eval2
+    elif last_eval_step == step:
         val_loss, val2_loss = last_val, last_eval2
     else:
         if is_main(rank) and (val_examples or val2_examples):
             print(" -- computing final held-out eval (GPU busy, not hung) ...")
         val_loss = evaluate()
         val2_loss = eval_loss(val2_examples)
+    if status != "interrupted":
+        # R2-15 / R3-18: final off-cadence eval participates in --save-best selection.
+        if val_loss is not None and val_loss < best_val:
+            best_val = val_loss
+            best_val_step = step
+            if args.save_best:
+                save(f"[best final step {step}, val {val_loss:.4f}]")
+        if args.save_best and val_examples:
+            if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                save("Done. [fallback to --out]")
+            save("Done. [final weights]", directory=final_dir(args.out))
+        else:
+            save("Done.")
     tok_t = torch.tensor([float(tok_seen), float(tot_seen)], device=device)
     dist.all_reduce(tok_t, op=dist.ReduceOp.SUM)
     if is_main(rank):

@@ -1327,6 +1327,139 @@ def test_lr_groups_scalar_layer_zero():
     print("[lr_groups] R2-26 scalar layers: 0 PASSED")
 
 
+def test_phase4_save_load_and_resume_invariants(tmp_path):
+    """R2-17..23, R3-19,23,26,27,53: stale pissa sidecar cleanup on dir reuse,
+    fresh MTP head on PiSSA trunk, scale mismatch rejection, optimizer param-name
+    manifest remapping on reordered lr_groups, scheduler LR recompute on horizon
+    change, and padded-slice optimizer moment scrub."""
+    import contextlib, json, random, signal, tempfile, threading
+    import pytest
+
+    torch.manual_seed(42)
+
+    def _make_net(r=2, alpha=4.0, use_rslora=False, pissa=False, with_mtp=False, pad_out=False):
+        net = _headless_net()
+        nn.Module.__init__(net)
+        w0 = DiffLinear(MockLinear(8, 12 if pad_out else 8, key="model.layers.0.self_attn.q_proj",
+                                   dtype=torch.float32),
+                        r=r, alpha=alpha, use_rslora=use_rslora, compute_dtype=torch.float32)
+        w1 = DiffLinear(MockLinear(8, 8, key="model.layers.1.self_attn.q_proj",
+                                   dtype=torch.float32),
+                        r=r, alpha=alpha, use_rslora=use_rslora, compute_dtype=torch.float32)
+        if pad_out:
+            w0.out_real = 8
+            w0.zero_padding_()
+        if pissa:
+            for w in (w0, w1):
+                w.set_init_offset(torch.randn(w.lora_a.shape), torch.randn(w.lora_b.shape))
+        wrappers = [w0, w1]
+        mtp_wrappers = []
+        if with_mtp:
+            wm = DiffLinear(MockLinear(8, 8, key="mtp.layers.0.self_attn.q_proj",
+                                       dtype=torch.float32),
+                            r=r, alpha=alpha, use_rslora=use_rslora, compute_dtype=torch.float32)
+            wrappers.append(wm)
+            mtp_wrappers.append(wm)
+        net._wrappers = wrappers
+        net._mtp_wrappers = mtp_wrappers
+        net.mtp = types.SimpleNamespace() if with_mtp else None
+        net.mtp_target_modules = ["q_proj"] if with_mtp else []
+        net.r, net.lora_alpha, net.use_rslora = r, alpha, use_rslora
+        net.init_lora = "pissa" if pissa else "default"
+        net.embed_weight = net.head_weight = None
+        net.embed_lora_a = net.embed_lora_b = None
+        net.head_lora_a = net.head_lora_b = None
+        net.lora_embed = net.lora_head = False
+        net.tie_word_embeddings = True
+        net._module_lora_scale = alpha / r
+        return net
+
+    # 1. PiSSA -> default reuse removes stale pissa_init.safetensors (R2-20/R3-19)
+    d_reuse = tmp_path / "reuse"
+    net_p = _make_net(pissa=True)
+    net_p.save_adapter(str(d_reuse))
+    assert (d_reuse / "pissa_init.safetensors").exists()
+    cfg_p = json.loads((d_reuse / "adapter_config.json").read_text())
+    assert cfg_p["train_r"] == 2 and cfg_p["train_alpha"] == 4.0 and cfg_p["train_use_rslora"] is False
+
+    # 2. Fresh MTP head on PiSSA trunk saves & reloads cleanly (R2-22/R3-53)
+    d_mtp = tmp_path / "pissa_mtp"
+    net_mtp = _make_net(pissa=False, with_mtp=True)
+    net_mtp.load_adapter(str(d_reuse))  # trunk loads PiSSA; fresh MTP gets zero-product offsets
+    assert net_mtp._mtp_wrappers[0].init_a0 is not None
+    net_mtp.save_adapter(str(d_mtp))
+    net_mtp2 = _make_net(pissa=False, with_mtp=True)
+    assert net_mtp2.load_adapter(str(d_mtp)) == 3
+
+    # Now overwrite d_reuse with a default adapter -> stale pissa_init must be gone!
+    net_d = _make_net(pissa=False)
+    net_d.save_adapter(str(d_reuse))
+    assert not (d_reuse / "pissa_init.safetensors").exists()
+
+    # 3. Scale mismatch rejected on load_adapter (R2-17/R3-23)
+    net_bad_alpha = _make_net(alpha=16.0)
+    with pytest.raises(ValueError, match="scale mismatch"):
+        net_bad_alpha.load_adapter(str(d_reuse))
+    net_bad_rs = _make_net(use_rslora=True)
+    with pytest.raises(ValueError, match="scale mismatch"):
+        net_bad_rs.load_adapter(str(d_reuse))
+
+    # Extract pure resume helpers from qlora_train_native.py without importing CUDA exllamav3
+    src = open(os.path.join(_ROOT, "training", "qlora_train_native.py")).read()
+    lo = src.index("TRAINER_STATE_FILE = ")
+    hi = src.index("def turn_end_token(")
+    ns = {"os": os, "random": random, "signal": signal, "tempfile": tempfile,
+          "threading": threading, "contextlib": contextlib, "torch": torch}
+    exec(src[lo:hi], ns)
+
+    # 4. Optimizer param-name manifest remaps reordered groups + scrubs padding (R2-18,23)
+    net1 = _make_net(pad_out=True)
+    w0, w1 = net1._wrappers
+    opt1 = torch.optim.AdamW([
+        {"params": [w0.lora_a, w0.lora_b], "lr": 1e-3},
+        {"params": [w1.lora_a, w1.lora_b], "lr": 2e-3},
+    ])
+    for i, p in enumerate((w0.lora_a, w0.lora_b, w1.lora_a, w1.lora_b)):
+        p.grad = torch.full_like(p, float(i + 1))
+    opt1.step()
+    sched1 = torch.optim.lr_scheduler.LambdaLR(opt1, lambda s: max(0.0, 1.0 - s / 10.0))
+    for _ in range(10):
+        opt1.step()
+        sched1.step()  # old horizon reached -> LR is 0.0
+    # Inject non-zero moment into w0.lora_b's padded slice [:, 8:] AFTER stepping to verify scrub
+    opt1.state[w0.lora_b]["exp_avg"][:, 8:] = 9.0
+    assert sched1.get_last_lr()[0] == 0.0
+    d_st = tmp_path / "state"
+    ns["save_trainer_state"](str(d_st), step=10, opt=opt1, sched=sched1,
+                             best_val=1.5, best_val_step=8, ema=1.4, net=net1)
+
+    # Resume with REVERSED group order and EXTENDED horizon (steps=20)
+    net2 = _make_net(pad_out=True)
+    w0_b, w1_b = net2._wrappers
+    opt2 = torch.optim.AdamW([
+        {"params": [w1_b.lora_a, w1_b.lora_b], "lr": 2e-3},
+        {"params": [w0_b.lora_a, w0_b.lora_b], "lr": 1e-3},
+    ])
+    sched2 = torch.optim.lr_scheduler.LambdaLR(opt2, lambda s: max(0.0, 1.0 - s / 20.0))
+    rs = ns["load_trainer_state"](str(d_st))
+    ns["restore_optimizer_state"](
+        opt2, rs["optimizer"],
+        saved_param_names=rs["param_names"],
+        current_param_names=ns["_opt_param_names"](opt2, net2),
+    )
+    ns["restore_scheduler_state"](opt2, sched2, rs["scheduler"], list(sched2.base_lrs))
+    ns["restore_training_extras"](rs, net=net2, opt=opt2)
+
+    # Verify w0's moment landed on w0_b (NOT w1_b) and padded slice was scrubbed!
+    assert torch.allclose(opt2.state[w1_b.lora_a]["exp_avg"], opt1.state[w1.lora_a]["exp_avg"])
+    assert torch.allclose(opt2.state[w0_b.lora_a]["exp_avg"], opt1.state[w0.lora_a]["exp_avg"])
+    assert opt2.state[w0_b.lora_b]["exp_avg"][:, 8:].abs().max().item() == 0.0
+    # Verify scheduler LR immediately recomputed for step=10 / new horizon=20 -> 0.5 * base_lr!
+    assert abs(opt2.param_groups[0]["lr"] - 1e-3) < 1e-9
+    assert abs(opt2.param_groups[1]["lr"] - 5e-4) < 1e-9
+    print("[phase4] save/load/resume/manifest/horizon/pad-scrub invariants PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([

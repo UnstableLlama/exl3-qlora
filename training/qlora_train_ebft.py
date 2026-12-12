@@ -71,8 +71,9 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qlora_train_native import (  # noqa: E402
     ThroughputMeter, StepTimer, append_run_log,
-    checkpoint_dir, prune_checkpoints,
+    checkpoint_dir, final_dir, prune_checkpoints,
     save_trainer_state, load_trainer_state, restore_optimizer_state,
+    restore_scheduler_state, restore_training_extras, _opt_param_names, _defer_sigint,
     snapshot_datasets, resolve_resumed_datasets,
     build_sft_examples, build_lm_examples,
     build_optimizer, make_lr_scheduler, resolve_steps_and_warmup,
@@ -1028,27 +1029,26 @@ def _run_main():
     for g in opt.param_groups:
         g["betas"] = betas
     sched = make_lr_scheduler(opt, args.scheduler, args.steps, warmup_steps)
+    run_fp = {
+        "n_train": len(examples), "batch": args.batch, "grad_accum": args.grad_accum,
+        "world_size": 1, "shuffle_seed": args.shuffle_seed, "seq_len": args.seq_len,
+    }
     resume_step, resume_state = 0, None
     yaml_base_lrs = list(sched.base_lrs)  # per-group base LRs from the CONFIG
-    if args.resume and not args.reset_optimizer:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is not None:
-            restore_optimizer_state(opt, resume_state["optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
-            # Config lr wins on resume (see the SFT trainer): re-base the
-            # restored schedule at the config value; moments/position kept.
-            if list(sched.base_lrs) != yaml_base_lrs:
-                old_lr = sched.base_lrs[0]
-                sched.base_lrs = list(yaml_base_lrs)
-                for g, base, fn in zip(opt.param_groups, sched.base_lrs,
-                                       sched.lr_lambdas):
-                    g["initial_lr"] = base
-                    g["lr"] = base * fn(sched.last_epoch)
-                sched._last_lr = [g["lr"] for g in opt.param_groups]
-                print(f" -- resume LR override: base lr {old_lr:.2e} "
-                      f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
-                      f"optimizer moments and schedule position kept")
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True)
+        elif raw_rs is not None:
+            resume_state = raw_rs
+            restore_optimizer_state(
+                opt, resume_state["optimizer"],
+                saved_param_names=resume_state.get("param_names"),
+                current_param_names=_opt_param_names(opt, net),
+            )
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"), yaml_base_lrs)
+            restore_training_extras(resume_state, net=net, opt=opt, extra_rng=rng,
+                                    fingerprint=run_fp)
             resume_step = int(resume_state["step"])
             print(f" -- resumed trainer state: continuing at step "
                   f"{resume_step + 1}/{args.steps}")
@@ -1077,11 +1077,13 @@ def _run_main():
                     tot += (w.lora_b.detach().float().cpu() - b0).pow(2).sum().item()
             return tot ** 0.5
 
-    def save(tag):
-        net.save_adapter(args.out, base_model_name_or_path=args.model)
-        save_trainer_state(args.out, step=step, opt=opt, sched=sched,
-                           best_val=best_val, best_val_step=best_val_step, ema=ema)
-        print(f"{tag} Adapter written to {args.out}")
+    def save(tag, directory=None):
+        directory = directory or args.out
+        net.save_adapter(directory, base_model_name_or_path=args.model)
+        save_trainer_state(directory, step=step, opt=opt, sched=sched,
+                           best_val=best_val, best_val_step=best_val_step,
+                           ema=ema, net=net, extra_rng=rng, fingerprint=run_fp)
+        print(f"{tag} Adapter written to {directory}")
 
     # CFM eval subset (--eval-cfm-samples): the rollout pass is the expensive
     # part of eval; a fixed-seed subset keeps the CFM trend comparable across
@@ -1374,9 +1376,11 @@ def _run_main():
                 print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
                       f"loss/grad detected -- skipping optimizer step")
                 continue
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
+            with _defer_sigint():
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                done_step = step
             timer.mark("opt")
             timer.end_step()
 
@@ -1443,25 +1447,31 @@ def _run_main():
                 live_sample(f"[step {step}]")
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
 
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 cdir = checkpoint_dir(args.out, step)
                 net.save_adapter(cdir, base_model_name_or_path=args.model)
                 save_trainer_state(cdir, step=step, opt=opt, sched=sched,
                                    best_val=best_val, best_val_step=best_val_step,
-                                   ema=ema)
+                                   ema=ema, net=net, extra_rng=rng, fingerprint=run_fp)
                 print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                 prune_checkpoints(args.out, args.keep_checkpoints)
-
-            # Reached only if the whole iteration ran: this step is now durable.
-            done_step = step
     except KeyboardInterrupt:
         # Roll back to the last completed step so the saved counter, the
         # scheduler and the data stream all agree.
         step = done_step
         if args.save_best and val_examples:
-            print(f"\nInterrupted at step {step}; keeping best-val adapter.")
+            if step > 0 and not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                print(f"\nInterrupted at step {step} before any best eval; saving adapter to {args.out}.")
+                save("[interrupted]")
+            else:
+                print(f"\nInterrupted at step {step}; keeping best-val adapter in {args.out}.")
+                if step > 0:
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             print(f"\nInterrupted at step {step}; saving adapter before exit.")
             if step > 0:
@@ -1486,7 +1496,17 @@ def _run_main():
             print(f"    [eval] final: {fmt_eval(val_loss, em)}")
     else:
         val_loss = None
-    if not (args.save_best and val_examples):
+    # R2-15 / R3-18: final off-cadence eval participates in --save-best selection.
+    if val_loss is not None and val_loss < best_val:
+        best_val = val_loss
+        best_val_step = step
+        if args.save_best:
+            save(f"[best final step {step}, val {val_loss:.4f}]")
+    if args.save_best and val_examples:
+        if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+            save("Done. [fallback to --out]")
+        save("Done. [final weights]", directory=final_dir(args.out))
+    else:
         save("Done.")
     if torch.cuda.is_available():
         peak_str = " / ".join(

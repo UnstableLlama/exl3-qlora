@@ -98,6 +98,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 import torch
 import torch.nn as nn
 
@@ -4258,6 +4260,71 @@ class NativeLlamaQLoRA(nn.Module):
     def num_trainable(self) -> int:
         return sum(p.numel() for p in self.trainable_parameters())
 
+    def named_trainable_parameters(self) -> list[tuple[str, nn.Parameter]]:
+        """Deterministic ``(canonical_name, param)`` list for every currently
+        trainable parameter, used as the optimizer parameter-name manifest on
+        checkpoint save/resume (R2-18/R3-26) and for optional FP32 master
+        weight persistence (R2-24/R3-24)."""
+        out: list[tuple[str, nn.Parameter]] = []
+        for w in self._wrappers:
+            if w.r > 0 and w.lora_a.requires_grad:
+                out.append((f"{w.key}.lora_a", w.lora_a))
+                out.append((f"{w.key}.lora_b", w.lora_b))
+        if self.embed_lora_a is not None and self.embed_lora_a.requires_grad:
+            out.append(("embed_tokens.lora_a", self.embed_lora_a))
+            out.append(("embed_tokens.lora_b", self.embed_lora_b))
+        if self.head_lora_a is not None and self.head_lora_a.requires_grad:
+            out.append(("lm_head.lora_a", self.head_lora_a))
+            out.append(("lm_head.lora_b", self.head_lora_b))
+        tr = getattr(self, "token_rows", None)
+        if tr is not None and tr.requires_grad:
+            out.append(("trainable_tokens.embed", tr))
+            if self.trainable_tokens_head == "separate" and getattr(self, "head_token_rows", None) is not None:
+                if self.head_token_rows.requires_grad:
+                    out.append(("trainable_tokens.head", self.head_token_rows))
+        for name, prm in self.ple_named_parameters():
+            if prm.requires_grad:
+                out.append((f"ple.{name}", prm))
+        ngr = getattr(self, "ngram_rows", None)
+        if ngr is not None and ngr.requires_grad:
+            out.append(("ngram_rows.delta", ngr))
+        if self.embed_weight is not None and self.embed_weight.requires_grad:
+            out.append(("modules_to_save.embed_tokens", self.embed_weight))
+        if self.head_weight is not None and self.head_weight.requires_grad:
+            out.append(("modules_to_save.lm_head", self.head_weight))
+        return out
+
+    def param_name_map(self) -> dict[int, str]:
+        """Map ``id(param) -> canonical_name`` for all currently trainable params."""
+        return {id(p): name for name, p in self.named_trainable_parameters()}
+
+    @torch.no_grad()
+    def zero_optimizer_padding_(self, opt) -> int:
+        """Scrub restored optimizer moment tensors on EXL3-padded LoRA slices
+        (R2-23) so stale padding moments from older checkpoints cannot push
+        non-zero weights into the padding region on the next step."""
+        scrubbed = 0
+        pairs = []
+        for w in self._wrappers:
+            if w.r > 0 and (w.in_real < w.lora_a.shape[0] or w.out_real < w.lora_b.shape[1]):
+                pairs.append((w.lora_a, w.lora_b, w.in_real, w.out_real))
+        if getattr(self, "head_lora_a", None) is not None and hasattr(self, "_head_lora_real"):
+            in_r, out_r = self._head_lora_real
+            if in_r < self.head_lora_a.shape[0] or out_r < self.head_lora_b.shape[1]:
+                pairs.append((self.head_lora_a, self.head_lora_b, in_r, out_r))
+        for a, b, in_r, out_r in pairs:
+            if in_r < a.shape[0] and a in opt.state:
+                for v in opt.state[a].values():
+                    if isinstance(v, torch.Tensor) and v.shape == a.shape:
+                        v[in_r:].zero_()
+                        scrubbed += 1
+            if out_r < b.shape[1] and b in opt.state:
+                for v in opt.state[b].values():
+                    if isinstance(v, torch.Tensor) and v.shape == b.shape:
+                        v[:, out_r:].zero_()
+                        scrubbed += 1
+        return scrubbed
+
     @torch.no_grad()
     def apply_to_native(self, scaling: float = 1.0) -> None:
         """
@@ -4466,8 +4533,60 @@ class NativeLlamaQLoRA(nn.Module):
                 w, name = ref
                 setattr(w, name, getattr(w, name).to(dev))
 
+    _MANAGED_ADAPTER_FILES = (
+        "adapter_model.safetensors",
+        "pissa_init.safetensors",
+        "modules_to_save.safetensors",
+        "lora_modules.safetensors",
+        "trainable_tokens.safetensors",
+        "ple_modules.safetensors",
+        "ngram_rows.safetensors",
+        "adapter_config.json",
+    )
+
+    _TOKENIZER_COPY_FILES = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "added_tokens.json",
+        "special_tokens_map.json",
+        "tokenizer.model",
+    )
+
+    @staticmethod
+    def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst: str) -> None:
+        from safetensors.torch import save_file
+        d = os.path.dirname(os.path.abspath(dst))
+        fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".safetensors", dir=d)
+        os.close(fd)
+        try:
+            save_file(tensors, tmp)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _atomic_write_json(obj: dict, dst: str) -> None:
+        d = os.path.dirname(os.path.abspath(dst))
+        fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=d)
+        try:
+            with os.fdopen(fd, "w", encoding="utf8") as f:
+                json.dump(obj, f, indent=2)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
     def save_adapter(self, directory: str,
-                     base_model_name_or_path: Optional[str] = None) -> None:
+                     base_model_name_or_path: Optional[str] = None,
+                     trainable_token_pieces: Optional[dict[int, str]] = None,
+                     tokenizer_dir: Optional[str] = None) -> None:
         """
         Write the trained adapters in PEFT format, keyed by the native module
         path so they load with both PEFT and exllamav3's ``LoRA.from_directory``
@@ -4476,9 +4595,13 @@ class NativeLlamaQLoRA(nn.Module):
         Internal tensors are ``a=[in, r]`` / ``b=[r, out]``; PEFT stores
         ``lora_A=[r, in]`` / ``lora_B=[out, r]``, so we transpose on save and
         emit the *unscaled* B (the loader reapplies alpha/r).
+
+        Writes every managed file atomically (temp + ``os.replace``) and removes
+        obsolete managed sidecars (e.g. stale ``pissa_init.safetensors`` when
+        reusing an output dir across PiSSA -> default runs; R2-20/R3-19).
         """
-        from safetensors.torch import save_file
         os.makedirs(directory, exist_ok=True)
+        written_files: set[str] = set()
 
         # PiSSA (init_lora="pissa") trains against a frozen-offset residual base;
         # its true delta is s·(AB - A0B0). Exported adapters must be correct for
@@ -4487,17 +4610,27 @@ class NativeLlamaQLoRA(nn.Module):
         # [A | A0] / [s·B ; -s·B0] with alpha'=2r (loader scale 1.0), and the
         # exact fp32 training state (A/B/A0/B0) goes to a pissa_init.safetensors
         # sidecar that load_adapter prefers on resume.
-        offsets = [w.init_a0 is not None for w in self._wrappers if w.r > 0]
+        # Fresh MTP head adapters attached to a PiSSA trunk have no SVD offsets
+        # of their own; represent them with zero-product offsets (A0=0, B0=0)
+        # so the combined adapter exports and resumes cleanly (R2-22/R3-53).
+        mtp_ids = {id(w) for w in getattr(self, "_mtp_wrappers", [])}
+        active_wrappers = [w for w in self._wrappers if w.r > 0]
+        offsets = [w.init_a0 is not None for w in active_wrappers]
         has_offset = any(offsets)
-        assert not has_offset or all(offsets), \
-            "mixed pissa/non-pissa wrappers can't share one adapter export"
+        if has_offset:
+            non_mtp_missing = [w.key for w in active_wrappers
+                               if w.init_a0 is None and id(w) not in mtp_ids]
+            assert not non_mtp_missing, (
+                f"mixed pissa/non-pissa trunk wrappers can't share one adapter "
+                f"export (missing offsets on {non_mtp_missing[:4]})")
 
         state: dict[str, torch.Tensor] = {}
         sidecar: dict[str, torch.Tensor] = {}
         target_leaves: set[str] = set()
         r = alpha = None
         expert_ranks: set[int] = set()   # routed-expert ranks (may differ: expert_r)
-        use_rslora = self.use_rslora
+        orig_use_rslora = bool(self.use_rslora)
+        use_rslora = orig_use_rslora
         for w in self._wrappers:
             if w.r <= 0:
                 continue
@@ -4514,13 +4647,17 @@ class NativeLlamaQLoRA(nn.Module):
                 # adapter would corrupt the exported delta).
                 a_cpu = w.lora_a.detach().float().cpu()
                 b_cpu = w.lora_b.detach().float().cpu()
-                a = torch.cat([a_cpu, w.init_a0_master], dim=1)             # [in, 2r]
+                a0_m = (w.init_a0_master if w.init_a0_master is not None
+                        else torch.zeros_like(a_cpu))
+                b0_m = (w.init_b0_master if w.init_b0_master is not None
+                        else torch.zeros_like(b_cpu))
+                a = torch.cat([a_cpu, a0_m], dim=1)                         # [in, 2r]
                 b = torch.cat([b_cpu * w.scale,
-                               w.init_b0_master * (-w.scale)], dim=0)       # [2r, out]
+                               b0_m * (-w.scale)], dim=0)                   # [2r, out]
                 sidecar[f"{w.key}.lora_a"] = a_cpu
                 sidecar[f"{w.key}.lora_b"] = b_cpu
-                sidecar[f"{w.key}.init_a0"] = w.init_a0_master
-                sidecar[f"{w.key}.init_b0"] = w.init_b0_master
+                sidecar[f"{w.key}.init_a0"] = a0_m
+                sidecar[f"{w.key}.init_b0"] = b0_m
             else:
                 a = w.lora_a.detach()
                 b = w.lora_b.detach()
@@ -4532,7 +4669,9 @@ class NativeLlamaQLoRA(nn.Module):
             # or only expert_* targets requested); the saved config still needs
             # a rank/alpha -- use the configured ones.
             r, alpha = self.r, self.lora_alpha
-        init_lora_r = r
+        init_lora_r = int(r)
+        orig_alpha = float(alpha)
+        train_expert_r = None
         # Routed experts trained at a different rank (expert_r): record a PEFT
         # rank_pattern so external consumers scale their B by alpha/expert_r,
         # not alpha/r. (LoRA.from_directory derives each module's rank from the
@@ -4545,6 +4684,7 @@ class NativeLlamaQLoRA(nn.Module):
                 f"mixed routed-expert ranks {sorted(expert_ranks)} can't be " \
                 f"described by one rank_pattern"
             er = next(iter(odd_expert_ranks))
+            train_expert_r = int(er)
             # Match routed-expert modules on any arch: Qwen keys them under
             # ...mlp.experts.<i>..., Gemma4 under ...layers.<n>.experts.<i>...
             # (no .mlp segment). The \d+ segment keeps Qwen's shared_expert
@@ -4559,9 +4699,13 @@ class NativeLlamaQLoRA(nn.Module):
             # The exported tensors are rank 2r with the scale folded in.
             r, alpha, use_rslora = 2 * r, float(2 * r), False
         if state:
-            save_file(state, os.path.join(directory, "adapter_model.safetensors"))
+            self._atomic_save_safetensors(
+                state, os.path.join(directory, "adapter_model.safetensors"))
+            written_files.add("adapter_model.safetensors")
         if sidecar:
-            save_file(sidecar, os.path.join(directory, "pissa_init.safetensors"))
+            self._atomic_save_safetensors(
+                sidecar, os.path.join(directory, "pissa_init.safetensors"))
+            written_files.add("pissa_init.safetensors")
 
         # Fully-trained embed/head (PEFT modules_to_save). Kept in a SEPARATE file
         # so the LoRA loader (which expects only lora_A/lora_B) is undisturbed;
@@ -4579,7 +4723,9 @@ class NativeLlamaQLoRA(nn.Module):
                 self.head_weight.detach().t().contiguous().to(torch.float16).cpu()  # [d,V]->[V,d]
             modules_to_save.append("lm_head")
         if ms_state:
-            save_file(ms_state, os.path.join(directory, "modules_to_save.safetensors"))
+            self._atomic_save_safetensors(
+                ms_state, os.path.join(directory, "modules_to_save.safetensors"))
+            written_files.add("modules_to_save.safetensors")
 
         # Embed/head LoRA (the low-rank alternative to modules_to_save). Also a
         # SEPARATE file: like modules_to_save, the runtime per-linear LoRA loader
@@ -4602,7 +4748,9 @@ class NativeLlamaQLoRA(nn.Module):
             ml_state["lm_head.lora_b"] = self.head_lora_b.detach().to(torch.float16).cpu()
             module_lora.append("lm_head")
         if ml_state:
-            save_file(ml_state, os.path.join(directory, "lora_modules.safetensors"))
+            self._atomic_save_safetensors(
+                ml_state, os.path.join(directory, "lora_modules.safetensors"))
+            written_files.add("lora_modules.safetensors")
 
         # Trained token rows (trainable_tokens): a third SEPARATE file -- the
         # ids and the fp32 rows (exact for resume; tiny: n x hidden), plus the
@@ -4615,7 +4763,9 @@ class NativeLlamaQLoRA(nn.Module):
             tt_state["embed_tokens.rows"] = tr.detach().to(torch.float32).cpu()
             if self.trainable_tokens_head == "separate":
                 tt_state["lm_head.rows"] = self.head_token_rows.detach().to(torch.float32).cpu()
-            save_file(tt_state, os.path.join(directory, "trainable_tokens.safetensors"))
+            self._atomic_save_safetensors(
+                tt_state, os.path.join(directory, "trainable_tokens.safetensors"))
+            written_files.add("trainable_tokens.safetensors")
 
         # Engram / PLE layer (Qwen3.8-Flash-Next), two more sidecars: the
         # fully-trained norm / conv tensors under their checkpoint names
@@ -4628,7 +4778,9 @@ class NativeLlamaQLoRA(nn.Module):
         for name, prm in self.ple_named_parameters():
             ple_state[name] = prm.detach().to(torch.float32).cpu()
         if ple_state:
-            save_file(ple_state, os.path.join(directory, "ple_modules.safetensors"))
+            self._atomic_save_safetensors(
+                ple_state, os.path.join(directory, "ple_modules.safetensors"))
+            written_files.add("ple_modules.safetensors")
         ng_state: dict[str, torch.Tensor] = {}
         ngr = getattr(self, "ngram_rows", None)
         if ngr is not None:
@@ -4636,11 +4788,27 @@ class NativeLlamaQLoRA(nn.Module):
             moved = d.norm(dim=-1) > 0
             ng_state["ngram.uids"] = self.ngram_uids[moved].contiguous()
             ng_state["ngram.delta"] = d[moved].contiguous()
-            save_file(ng_state, os.path.join(directory, "ngram_rows.safetensors"))
+            self._atomic_save_safetensors(
+                ng_state, os.path.join(directory, "ngram_rows.safetensors"))
+            written_files.add("ngram_rows.safetensors")
 
         if not (state or ms_state or ml_state or tt_state or ple_state or ng_state):
             raise ValueError("No trainable adapters to save.")
 
+        # R3-35: record expected {id: piece} map for trained token rows (and copy
+        # tokenizer files alongside the adapter when available so merge_lora_bf16
+        # automatically ships the repurposed tokenizer).
+        tt_pieces = trainable_token_pieces
+        if tt_pieces is None:
+            tt_pieces = getattr(self, "_trainable_token_pieces", None)
+        tt_pieces_cfg = ({str(int(k)): str(v) for k, v in tt_pieces.items()}
+                         if (tt_state and tt_pieces) else None)
+        tok_src = tokenizer_dir or getattr(self, "_tokenizer_dir", None)
+        if tt_state and tok_src and os.path.isdir(tok_src):
+            for fn in self._TOKENIZER_COPY_FILES:
+                src_f = os.path.join(tok_src, fn)
+                if os.path.isfile(src_f):
+                    shutil.copy2(src_f, os.path.join(directory, fn))
 
         config = {
             "peft_type": "LORA",
@@ -4670,6 +4838,7 @@ class NativeLlamaQLoRA(nn.Module):
             # own tensor (separate) or frozen (off).
             **({"trainable_tokens": self.token_ids.tolist(),
                 "trainable_tokens_head": self.trainable_tokens_head} if tt_state else {}),
+            **({"trainable_tokens_pieces": tt_pieces_cfg} if tt_pieces_cfg else {}),
             # Engram / PLE sidecars (provenance + what the loader should expect).
             **({"train_ple": sorted(ple_state)} if ple_state else {}),
             **({"ngram_rows": int(ng_state["ngram.uids"].numel()),
@@ -4678,11 +4847,15 @@ class NativeLlamaQLoRA(nn.Module):
                     next(iter(self._ple_modules.values()))).key} if ng_state else {}),
             "base_model_name_or_path": base_model_name_or_path,
 
-            # Provenance: how the adapter was initialized. For pissa the
-            # exported r/alpha above describe the CONVERTED rank-2r tensors;
-            # init_lora_r is the rank that actually trained.
+            # Training scale provenance (R2-17/R3-23): exact original r / alpha /
+            # use_rslora / expert_r used during training (preserved even under
+            # PiSSA where the exported PEFT r/alpha are converted to 2r/2r).
             "init_lora": getattr(self, "init_lora", "default"),
             "init_lora_r": init_lora_r,
+            "train_r": init_lora_r,
+            "train_alpha": orig_alpha,
+            "train_use_rslora": orig_use_rslora,
+            **({"train_expert_r": train_expert_r} if train_expert_r is not None else {}),
             # Provenance only (not consumed at load): the quant-aware training
             # mode the adapter was trained under (training.quant_aware).
             "quant_aware": getattr(self, "quant_aware", "none"),
@@ -4694,8 +4867,20 @@ class NativeLlamaQLoRA(nn.Module):
             **({"mtp_target_modules": list(self.mtp_target_modules)}
                if getattr(self, "mtp", None) is not None else {}),
         }
-        with open(os.path.join(directory, "adapter_config.json"), "w", encoding="utf8") as f:
-            json.dump(config, f, indent=2)
+        self._atomic_write_json(config, os.path.join(directory, "adapter_config.json"))
+        written_files.add("adapter_config.json")
+
+        # Clean up obsolete managed sidecars from prior runs in this dir so stale
+        # pissa_init.safetensors / sidecars can never silently revive (R2-20/R3-19).
+        for stale in self._MANAGED_ADAPTER_FILES:
+            if stale not in written_files:
+                sp = os.path.join(directory, stale)
+                if os.path.exists(sp):
+                    try:
+                        os.unlink(sp)
+                    except OSError:
+                        pass
+
         extra = f" + modules_to_save {modules_to_save}" if modules_to_save else ""
         extra += f" + module_lora {module_lora}" if module_lora else ""
         extra += (f" + {len(self.token_ids)} trained token rows"
@@ -4707,19 +4892,61 @@ class NativeLlamaQLoRA(nn.Module):
         print(f" -- saved native QLoRA adapter ({len(target_leaves)} target types"
               f"{extra}) to {directory}")
 
-    def load_adapter(self, directory: str) -> int:
+    def load_adapter(self, directory: str,
+                     allow_scale_mismatch: bool = False) -> int:
         """
         Load adapter weights previously written by :meth:`save_adapter` back into
         the trainable wrappers, to *continue* training from a checkpoint. Inverts
         the save transpose (PEFT ``lora_A=[r, in]`` / ``lora_B=[out, r]`` ->
         internal ``a=[in, r]`` / ``b=[r, out]``).
 
-        Only the adapter weights are restored, NOT optimizer state -- AdamW
-        resumes cold (a brief, harmless re-warmup for LoRA). The target modules /
-        rank must match the current model (a shape mismatch raises). Returns the
-        number of wrappers loaded.
+        Validates that the checkpoint's training ``r``, ``alpha``, ``use_rslora``,
+        and ``module_lora_scale`` match the current model (R2-17/R3-23) unless
+        ``allow_scale_mismatch=True``. Returns the number of wrappers loaded.
         """
         from safetensors.torch import load_file
+
+        # R2-17 / R3-23: verify training scale hyperparams match the checkpoint
+        # before loading weights, so resuming with a different --alpha / --use-rslora
+        # cannot silently rescale the existing adapter delta.
+        cfg_path = os.path.join(directory, "adapter_config.json")
+        saved_cfg = None
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, encoding="utf8") as f:
+                saved_cfg = json.load(f)
+        no_linear_ckpt = adapter_has_no_linear(directory)
+        if saved_cfg is not None and not allow_scale_mismatch:
+            has_live_linear = any(w.r > 0 for w in self._wrappers)
+            if has_live_linear and not no_linear_ckpt:
+                is_pissa_ckpt = (saved_cfg.get("init_lora") == "pissa"
+                                 or os.path.exists(os.path.join(directory, "pissa_init.safetensors")))
+                # Prefer explicit train_* fields; for legacy non-PiSSA checkpoints
+                # fall back to r / lora_alpha / use_rslora (which are the training values).
+                s_r = saved_cfg.get("train_r", saved_cfg.get("init_lora_r") if is_pissa_ckpt else saved_cfg.get("r"))
+                s_alpha = saved_cfg.get("train_alpha", None if is_pissa_ckpt else saved_cfg.get("lora_alpha"))
+                s_rs = saved_cfg.get("train_use_rslora", None if is_pissa_ckpt else saved_cfg.get("use_rslora"))
+                live_r = getattr(self, "r", None)
+                live_alpha = getattr(self, "lora_alpha", None)
+                live_rs = bool(getattr(self, "use_rslora", False))
+                diffs = []
+                if s_r is not None and live_r is not None and int(s_r) != int(live_r):
+                    diffs.append(f"r {s_r} -> {live_r}")
+                if s_alpha is not None and live_alpha is not None and abs(float(s_alpha) - float(live_alpha)) > 1e-9:
+                    diffs.append(f"alpha {s_alpha} -> {live_alpha}")
+                if s_rs is not None and bool(s_rs) != live_rs:
+                    diffs.append(f"use_rslora {bool(s_rs)} -> {live_rs}")
+                if diffs:
+                    raise ValueError(
+                        f"resume scale mismatch vs {directory} ({', '.join(diffs)}): "
+                        f"changing r/alpha/use_rslora on resume silently rescales the "
+                        f"existing adapter delta. Match the checkpoint's LoRA config.")
+            if ((self.embed_lora_a is not None or self.head_lora_a is not None)
+                    and "module_lora_scale" in saved_cfg):
+                s_ms = float(saved_cfg["module_lora_scale"])
+                if abs(s_ms - float(self._module_lora_scale)) > 1e-9:
+                    raise ValueError(
+                        f"resume module_lora_scale mismatch vs {directory}: "
+                        f"checkpoint {s_ms} vs current {self._module_lora_scale}")
 
         # A pissa checkpoint's adapter_model.safetensors holds the CONVERTED
         # rank-2r export (correct for external consumers, wrong shapes for
@@ -4744,7 +4971,7 @@ class NativeLlamaQLoRA(nn.Module):
         # and only the sidecars below are restored. A config that names
         # targets but lacks the tensors is a broken checkpoint and still
         # fails below.
-        if adapter_has_no_linear(directory):
+        if no_linear_ckpt:
             n_fresh = sum(1 for w in self._wrappers if w.r > 0)
             if n_fresh:
                 print(f" -- note: {directory} carries no per-linear adapters; {n_fresh} "
@@ -4757,6 +4984,13 @@ class NativeLlamaQLoRA(nn.Module):
                     if w.r <= 0:
                         continue
                     if id(w) in mtp_ids and f"{w.key}.lora_a" not in sc:
+                        # R2-22 / R3-53: fresh MTP wrapper on a PiSSA trunk gets
+                        # zero-product offsets so subsequent saves succeed cleanly.
+                        if w.init_a0 is None:
+                            w.set_init_offset(
+                                torch.zeros_like(w.lora_a, dtype=torch.float32, device="cpu"),
+                                torch.zeros_like(w.lora_b, dtype=torch.float32, device="cpu"),
+                            )
                         fresh_mtp += 1
                         continue
                     try:

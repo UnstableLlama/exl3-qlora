@@ -38,6 +38,7 @@ The adapter is saved in PEFT format, loadable by exllamav3.model.lora.LoRA
 """
 
 import argparse
+import contextlib
 import csv
 import datetime
 import hashlib
@@ -47,7 +48,10 @@ import os
 import random
 import re
 import shutil
+import signal
 import sys
+import tempfile
+import threading
 import time
 from collections import deque
 import torch
@@ -346,16 +350,57 @@ def prune_checkpoints(out, keep):
 TRAINER_STATE_FILE = "trainer_state.pt"
 
 
+@contextlib.contextmanager
+def _defer_sigint():
+    """Defer ``SIGINT`` across an atomic optimizer+scheduler+``done_step``
+    update boundary so Ctrl-C can never split ``opt.step()``, ``sched.step()``,
+    and ``done_step = step`` (R2-16/R3-20,22)."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    interrupted = False
+    prev = signal.getsignal(signal.SIGINT)
+
+    def _handler(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    try:
+        signal.signal(signal.SIGINT, _handler)
+    except (ValueError, OSError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, prev)
+    if interrupted:
+        raise KeyboardInterrupt()
+
+
+def _opt_param_names(opt, net) -> list[list[str]] | None:
+    """Return nested ``[[canonical_name, ...], ...]`` matching ``opt.param_groups``."""
+    if net is None or not hasattr(net, "param_name_map"):
+        return None
+    nmap = net.param_name_map()
+    groups = []
+    for g in opt.param_groups:
+        row = []
+        for p in g["params"]:
+            name = nmap.get(id(p))
+            if name is None:
+                return None
+            row.append(name)
+        groups.append(row)
+    return groups
+
+
 def save_trainer_state(directory, *, step, opt, sched, best_val, best_val_step, ema,
-                       offload_opt=None):
-    """Persist resumable training state next to the adapter so --resume continues
-    the optimizer + LR schedule instead of cold-restarting them (which would
-    wrongly replay warmup/cosine from step 0). Small for LoRA (AdamW moments are a
-    few MB at low rank). Written into every save target, so any checkpoint dir --
-    the best at --out, a --save-every copy, or a --checkpoint-every history dir --
-    is a complete resume point. ``offload_opt`` is the optional CPU-offload optimizer
-    for the embed/head group (its state is large -- the embed/head Adam moments --
-    but lives on CPU); stored under a separate key so a run without it still loads."""
+                       offload_opt=None, net=None, extra_rng=None, fingerprint=None):
+    """Persist resumable training state atomically next to the adapter so
+    ``--resume`` continues optimizer moments, LR schedule, exact FP32 masters,
+    RNG/QA state, and data-topology fingerprint (R2-18..25, R3-19..29)."""
+    os.makedirs(directory, exist_ok=True)
     state = {
         "step": int(step),
         "optimizer": opt.state_dict(),
@@ -366,7 +411,51 @@ def save_trainer_state(directory, *, step, opt, sched, best_val, best_val_step, 
     }
     if offload_opt is not None:
         state["offload_optimizer"] = offload_opt.state_dict()
-    torch.save(state, os.path.join(directory, TRAINER_STATE_FILE))
+    if net is not None:
+        pnames = _opt_param_names(opt, net)
+        if pnames is not None:
+            state["param_names"] = pnames
+        state["freeze_trunk"] = bool(getattr(net, "freeze_trunk", False))
+        # Save exact FP32 masters for compact trainable params (LoRA, token rows,
+        # PLE, n-gram deltas) so non-PiSSA resume does not suffer FP16 rounding
+        # jumps (R2-24/R3-24). Skip huge full embed/head matrices (modules_to_save).
+        if getattr(net, "init_lora", "default") != "pissa" and hasattr(net, "named_trainable_parameters"):
+            fp32_masters = {}
+            for name, p in net.named_trainable_parameters():
+                if not name.startswith("modules_to_save."):
+                    fp32_masters[name] = p.detach().float().cpu()
+            if fp32_masters:
+                state["fp32_masters"] = fp32_masters
+        qa_state = getattr(net, "_qa_state", None)
+        if isinstance(qa_state, dict) and "tick" in qa_state:
+            state["qa_tick"] = int(qa_state["tick"])
+    rng_state = {
+        "python": random.getstate(),
+        "torch": torch.random.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        try:
+            rng_state["cuda"] = torch.cuda.get_rng_state_all()
+        except Exception:
+            pass
+    if extra_rng is not None and hasattr(extra_rng, "getstate"):
+        rng_state["extra"] = extra_rng.getstate()
+    state["rng_state"] = rng_state
+    if fingerprint is not None:
+        state["fingerprint"] = dict(fingerprint)
+
+    dst = os.path.join(directory, TRAINER_STATE_FILE)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".pt", dir=directory)
+    os.close(fd)
+    try:
+        torch.save(state, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_trainer_state(directory):
@@ -380,16 +469,150 @@ def load_trainer_state(directory):
     return torch.load(path, map_location="cpu", weights_only=False)
 
 
-def restore_optimizer_state(opt, opt_state):
-    """Load an optimizer state_dict and move each state tensor onto its param's
-    current device -- params can be split across GPUs under --parallel split, so a
-    single map_location won't do. Matches saved state to params by order, so the
-    param_groups must be built identically (same --r/--targets/--train-*)."""
+def restore_optimizer_state(opt, opt_state, *,
+                            saved_param_names=None, current_param_names=None):
+    """Load an optimizer ``state_dict`` and move each state tensor onto its
+    param's current device.
+
+    When both ``saved_param_names`` and ``current_param_names`` are available,
+    validates that the exact parameter set matches and remaps saved state by
+    canonical parameter name into ``opt``'s current ``param_groups`` order, so
+    reordering ``--lr-groups`` never silently binds one layer's Adam moments
+    onto another (R2-18/R3-26)."""
+    if saved_param_names is not None and current_param_names is not None:
+        saved_groups = opt_state.get("param_groups", [])
+        saved_flat_ids = [pid for g in saved_groups for pid in g.get("params", [])]
+        saved_flat_names = [n for g in saved_param_names for n in g]
+        cur_flat_names = [n for g in current_param_names for n in g]
+        if len(saved_flat_ids) != len(saved_flat_names):
+            raise ValueError(
+                f"corrupt optimizer manifest: {len(saved_flat_ids)} param ids vs "
+                f"{len(saved_flat_names)} param names")
+        saved_set, cur_set = set(saved_flat_names), set(cur_flat_names)
+        if saved_set != cur_set:
+            missing = sorted(cur_set - saved_set)[:4]
+            extra = sorted(saved_set - cur_set)[:4]
+            raise ValueError(
+                f"optimizer parameter set mismatch on resume "
+                f"(missing={missing}, extra={extra})")
+        # Build name -> saved state entry, then re-index to current opt's layout
+        # while preserving current group hyperparameters (lr, weight_decay, etc.).
+        state_by_name = {}
+        raw_state = opt_state.get("state", {})
+        for pid, name in zip(saved_flat_ids, saved_flat_names):
+            if pid in raw_state:
+                state_by_name[name] = raw_state[pid]
+        new_groups = []
+        new_state = {}
+        next_id = 0
+        for g, g_names in zip(opt.param_groups, current_param_names):
+            g_copy = {k: v for k, v in g.items() if k != "params"}
+            pids = []
+            for name in g_names:
+                pids.append(next_id)
+                if name in state_by_name:
+                    new_state[next_id] = state_by_name[name]
+                next_id += 1
+            g_copy["params"] = pids
+            new_groups.append(g_copy)
+        opt_state = {"state": new_state, "param_groups": new_groups}
+
     opt.load_state_dict(opt_state)
     for p, st in opt.state.items():
         for k, v in st.items():
             if isinstance(v, torch.Tensor):
                 st[k] = v.to(p.device)
+
+
+def restore_scheduler_state(opt, sched, sched_state, yaml_base_lrs, *, verbose=True):
+    """Restore scheduler position (``last_epoch``) while ALWAYS re-basing on
+    the current config's ``yaml_base_lrs`` AND recomputing current group LRs
+    through the NEW ``lr_lambdas`` (so horizon/warmup/LR changes take effect
+    immediately on the first resumed step; R2-19/R3-27)."""
+    if sched_state is None or sched is None:
+        return
+    old_base_lrs = list(sched_state.get("base_lrs") or [])
+    last_epoch = int(sched_state.get("last_epoch", 0))
+    # Load only when group count matches; otherwise preserve last_epoch directly
+    # (e.g. when --lr-groups were reordered/regrouped across the same params).
+    if len(old_base_lrs) == len(yaml_base_lrs):
+        sched.load_state_dict(sched_state)
+    else:
+        sched.last_epoch = last_epoch
+        sched._step_count = int(sched_state.get("_step_count", last_epoch + 1))
+    sched.base_lrs = list(yaml_base_lrs)
+    for g, base, fn in zip(opt.param_groups, sched.base_lrs, sched.lr_lambdas):
+        g["initial_lr"] = base
+        g["lr"] = base * fn(sched.last_epoch)
+    sched._last_lr = [g["lr"] for g in opt.param_groups]
+    if verbose and old_base_lrs and (
+        len(old_base_lrs) != len(yaml_base_lrs)
+        or any(abs(a - b) > 1e-12 for a, b in zip(old_base_lrs, yaml_base_lrs))
+    ):
+        print(f" -- resume LR override: base lr {old_base_lrs[0]:.2e} "
+              f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
+              f"optimizer moments and schedule position kept")
+
+
+def restore_training_extras(resume_state, *, net=None, opt=None, extra_rng=None,
+                            fingerprint=None, restore_fp32=True, verbose=True):
+    """Restore non-optimizer resume state: exact FP32 masters (R2-24/R3-24),
+    padded-slice optimizer moment scrub (R2-23), RNG & QA tick (R2-25/R3-28),
+    and data/topology fingerprint verification (R3-29)."""
+    if not resume_state:
+        return
+    if restore_fp32 and net is not None and "fp32_masters" in resume_state:
+        masters = resume_state["fp32_masters"]
+        restored = 0
+        with torch.no_grad():
+            for name, p in net.named_trainable_parameters():
+                t = masters.get(name)
+                if t is not None and tuple(t.shape) == tuple(p.shape):
+                    p.copy_(t.to(p.dtype).to(p.device))
+                    restored += 1
+        if restored and verbose:
+            print(f" -- restored {restored} exact FP32 master parameter(s) from trainer_state.pt")
+    if net is not None and opt is not None and hasattr(net, "zero_optimizer_padding_"):
+        scrubbed = net.zero_optimizer_padding_(opt)
+        if scrubbed and verbose:
+            print(f" -- scrubbed {scrubbed} padded optimizer moment slice(s)")
+    qa_tick = resume_state.get("qa_tick")
+    qa_state = getattr(net, "_qa_state", None) if net is not None else None
+    if qa_tick is not None and isinstance(qa_state, dict):
+        qa_state["tick"] = int(qa_tick)
+        if verbose:
+            print(f" -- restored quant-aware noise tick={qa_state['tick']}")
+    rng_state = resume_state.get("rng_state")
+    if isinstance(rng_state, dict):
+        if "python" in rng_state:
+            try:
+                random.setstate(rng_state["python"])
+            except Exception:
+                pass
+        if "torch" in rng_state:
+            try:
+                torch.random.set_rng_state(rng_state["torch"])
+            except Exception:
+                pass
+        if "cuda" in rng_state and torch.cuda.is_available():
+            try:
+                if len(rng_state["cuda"]) == torch.cuda.device_count():
+                    torch.cuda.set_rng_state_all(rng_state["cuda"])
+            except Exception:
+                pass
+        if extra_rng is not None and "extra" in rng_state and hasattr(extra_rng, "setstate"):
+            try:
+                extra_rng.setstate(rng_state["extra"])
+            except Exception:
+                pass
+    saved_fp = resume_state.get("fingerprint")
+    if isinstance(saved_fp, dict) and isinstance(fingerprint, dict):
+        diffs = [f"{k}: {saved_fp[k]} -> {fingerprint[k]}"
+                 for k in sorted(set(saved_fp) & set(fingerprint))
+                 if saved_fp[k] != fingerprint[k]]
+        if diffs and verbose:
+            print(f" -- WARNING: resume data/topology changed since checkpoint "
+                  f"({', '.join(diffs)}); batch fast-forward may not align exactly")
 
 
 def turn_end_token(tokenizer):
@@ -1093,11 +1316,24 @@ def resolve_resumed_datasets(out_dir, resume_dir, roles, interactive=True,
             continue  # hub id, or a role this run didn't record
         snap_path = os.path.join(snap_dir, rec["copy"])
         cur = os.path.expanduser(name)
+
+        def _verify_snapshot():
+            if not os.path.isfile(snap_path):
+                raise SystemExit(
+                    f"dataset '{role}' snapshot missing: {snap_path} "
+                    f"(recorded sha256 {rec['sha256'][:12]}...)")
+            got = _sha256_file(snap_path)
+            if rec.get("sha256") and got != rec["sha256"]:
+                raise SystemExit(
+                    f"dataset '{role}' snapshot corrupted/modified: {snap_path} "
+                    f"(expected sha256 {rec['sha256'][:12]}..., got {got[:12]}...)")
+
         if not os.path.isfile(cur):
+            _verify_snapshot()
             resolved[role] = snap_path
             if verbose:
                 print(f" -- dataset '{role}': {name} no longer exists; using "
-                      f"the run's snapshot {snap_path}")
+                      f"verified snapshot {snap_path}")
             continue
         if _sha256_file(cur) == rec["sha256"]:
             if verbose:
@@ -1118,6 +1354,7 @@ def resolve_resumed_datasets(out_dir, resume_dir, roles, interactive=True,
                         "[c]urrent file (new mix mid-run), or [a]bort? "
                         ).strip().lower()
             if ans in ("s", "snapshot"):
+                _verify_snapshot()
                 resolved[role] = snap_path
                 break
             if ans in ("c", "current"):
@@ -2674,7 +2911,8 @@ def _run_main():
     # trained on stays knowable and reloadable even after the source jsonl is
     # edited or regenerated. Done before the failure-log record below so the
     # RESOLVED paths are what gets logged.
-    if args.out:
+    # R3-30: --inspect is strictly read-only (never snapshot datasets or write run logs).
+    if args.out and not args.inspect:
         data_roles = {"dataset": args.dataset,
                       "eval_dataset": args.eval_dataset,
                       "eval2_dataset": args.eval2_dataset}
@@ -2702,7 +2940,7 @@ def _run_main():
     # crash at ANY later point (bad dataset name, OOM, unsupported arch guard)
     # still produces a run-log row identifying the attempt. Progress fields
     # (steps_done, end_loss, peak VRAM, phase) are refreshed as the run advances.
-    _FAIL_CTX["run_log"] = args.run_log
+    _FAIL_CTX["run_log"] = "" if args.inspect else args.run_log
     _FAIL_CTX["phase"] = "startup"
     _FAIL_CTX["record"] = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -2846,6 +3084,7 @@ def _run_main():
     # the tokenizer, and the optional description init against the base table.
     trainable_tokens = None
     token_init = None
+    trainable_token_pieces = None
     if args.trainable_tokens is not None:
         if args.train_embeddings or args.lora_embed:
             raise SystemExit("--trainable-tokens is mutually exclusive with "
@@ -2860,6 +3099,8 @@ def _run_main():
         token_init, init_summary = build_trainable_token_init(
             tokenizer, init_map, trainable_tokens, _table, head_w)
         pieces = tokenizer.get_id_to_piece_list(include_special_tokens=True)
+        trainable_token_pieces = {tid: pieces[tid] for tid in trainable_tokens
+                                  if 0 <= tid < len(pieces)}
         shown = ", ".join(f"{pieces[t] if t < len(pieces) else '?'}({t})"
                           for t in trainable_tokens[:12])
         print(f" -- trainable token rows: {len(trainable_tokens)} "
@@ -2892,6 +3133,9 @@ def _run_main():
         mtp_model=mtp_model, mtp_targets=(args.mtp_targets or None),
         mtp_loss_weight=args.mtp_loss_weight, freeze_trunk=args.freeze_trunk,
     )
+    if trainable_token_pieces:
+        net._trainable_token_pieces = trainable_token_pieces
+        net._tokenizer_dir = args.model
     net.train()
     if net.mtp is not None:
         if not net.mtp_parameters():
@@ -3285,29 +3529,42 @@ def _run_main():
     # 5a. Optionally restore optimizer/schedule/step from the resumed checkpoint so
     #     the run continues instead of cold-restarting warmup/cosine. resume_state
     #     seeds best_val/ema below; resume_step shifts the loop's start.
+    run_fp = {
+        "n_train": len(examples), "batch": args.batch, "grad_accum": args.grad_accum,
+        "world_size": 1, "shuffle_seed": args.shuffle_seed, "pack": bool(args.pack),
+        "seq_len": args.seq_len, "freeze_trunk": bool(args.freeze_trunk),
+    }
     resume_step, resume_state = 0, None
     yaml_base_lrs = list(sched.base_lrs)  # per-group base LRs from the CONFIG
-    # --freeze-trunk changes the trainable set (head only), so the resumed
-    # optimizer state (trunk adapters) can't apply: always a cold start there.
-    if args.resume and not args.reset_optimizer and not args.freeze_trunk:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is None:
+    # R3-25: allow --freeze-trunk resume when the checkpoint's trainable stage
+    # matches (i.e. resuming an interrupted stage-2 MTP run). If resuming a
+    # stage-1 trunk checkpoint into --freeze-trunk, the param-name manifest
+    # mismatch cleanly triggers the cold-start fallback below.
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            # Weights-only resume still benefits from exact FP32 masters if saved.
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True)
+        elif raw_rs is None:
             print(f" -- {args.resume} has no trainer_state.pt; resuming weights "
                   f"only (cold optimizer + schedule from step 0).")
+        elif args.freeze_trunk and "param_names" not in raw_rs and not raw_rs.get("freeze_trunk", False):
+            # Legacy trunk checkpoint (pre-manifest) resumed with --freeze-trunk: cold start.
+            print(f" -- {args.resume} is a trunk checkpoint; starting --freeze-trunk "
+                  f"head optimizer and schedule cold from step 0.")
         else:
+            resume_state = raw_rs
             try:
-                restore_optimizer_state(opt, resume_state["optimizer"])
+                restore_optimizer_state(
+                    opt, resume_state["optimizer"],
+                    saved_param_names=resume_state.get("param_names"),
+                    current_param_names=_opt_param_names(opt, net),
+                )
             except ValueError as e:
                 if net.mtp is None and n_resumed:
                     raise
-                # The trainable set grew between the checkpoint and this run
-                # -- a trunk checkpoint resumed into a joint trunk+MTP run, or
-                # a rows-only stage-1 adapter (trainable_tokens, targets [])
-                # resumed into the stage-2 SFT -- so the saved moments don't
-                # line up with the param groups. load_adapter has already
-                # checked the weights themselves against the checkpoint, so
-                # continue cold (weights restored, schedule from step 0)
-                # rather than die -- the same as --reset-optimizer.
+                # The trainable set changed between stages (trunk -> joint/frozen MTP,
+                # or stage-1 rows-only -> stage-2 SFT) -- continue cold rather than die.
                 print(f" -- note: optimizer state in {args.resume} does not match "
                       f"this run's parameter set ({e}); starting the optimizer "
                       f"and schedule cold (as --reset-optimizer).")
@@ -3319,29 +3576,11 @@ def _run_main():
                 resume_state = None
         if resume_state is not None:
             # The CPU-offload optimizer manages its own (CPU) state placement, so
-            # load it directly rather than through restore_optimizer_state (which would
-            # move state onto the params' GPU devices). Absent in pre-offload runs.
+            # load it directly rather than through restore_optimizer_state.
             if offload_opt is not None and resume_state.get("offload_optimizer") is not None:
                 offload_opt.load_state_dict(resume_state["offload_optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
-            # The config is the source of truth for the base LR on resume: the
-            # restored optimizer/scheduler state carries the ORIGINAL run's lr
-            # in param_groups/base_lrs, which used to silently override an
-            # edited lr:. Re-base the schedule at the config value -- moments,
-            # step counter and schedule position all kept. A byte-identical
-            # config leaves everything exactly as restored.
-            if list(sched.base_lrs) != yaml_base_lrs:
-                old_lr = sched.base_lrs[0]
-                sched.base_lrs = list(yaml_base_lrs)
-                for g, base, fn in zip(opt.param_groups, sched.base_lrs,
-                                       sched.lr_lambdas):
-                    g["initial_lr"] = base
-                    g["lr"] = base * fn(sched.last_epoch)
-                sched._last_lr = [g["lr"] for g in opt.param_groups]
-                print(f" -- resume LR override: base lr {old_lr:.2e} "
-                      f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
-                      f"optimizer moments and schedule position kept")
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"), yaml_base_lrs)
+            restore_training_extras(resume_state, net=net, opt=opt, fingerprint=run_fp)
             resume_step = int(resume_state["step"])
             print(f" -- resumed trainer state from {args.resume}: continuing at "
                   f"step {resume_step + 1}/{args.steps} (best_val "
@@ -3388,14 +3627,14 @@ def _run_main():
 
     def save(tag, directory=None):
         # Always leave net in train mode after; saving touches the adapter only.
-        # ``directory`` defaults to --out (the best-val / --save-every target);
-        # the final and interrupted saves pass final_dir() so they never clobber
-        # a kept best-val adapter.
+        # ``directory`` defaults to --out (the best-val / latest target);
+        # final, interrupted, and --save-every-under---save-best saves pass
+        # final_dir() so they never clobber a kept best-val adapter.
         directory = directory or args.out
         net.save_adapter(directory, base_model_name_or_path=args.model)
         save_trainer_state(directory, step=step, opt=opt, sched=sched,
                            best_val=best_val, best_val_step=best_val_step, ema=ema,
-                           offload_opt=offload_opt)
+                           offload_opt=offload_opt, net=net, fingerprint=run_fp)
         print(f"{tag} Adapter written to {directory}")
 
     def eval_loss(exs):
@@ -3840,17 +4079,22 @@ def _run_main():
                 print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
                       f"loss/grad detected -- skipping optimizer step")
                 continue
-            if offload_opt is not None:
-                # Mirror the schedule's current LR (the one opt.step() is about to use)
-                # onto the offload optimizer, which has no scheduler support, then step
-                # both. Set before stepping so embed/head move at the same LR as LoRA.
-                set_offload_lr(offload_opt, sched.get_last_lr()[0])
-                offload_opt.step()
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
-            if offload_opt is not None:
-                offload_opt.zero_grad(set_to_none=True)
+            with _defer_sigint():
+                if offload_opt is not None:
+                    # Mirror the schedule's current LR (the one opt.step() is about to use)
+                    # onto the offload optimizer, which has no scheduler support, then step
+                    # both. Set before stepping so embed/head move at the same LR as LoRA.
+                    set_offload_lr(offload_opt, sched.get_last_lr()[0])
+                    offload_opt.step()
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                if offload_opt is not None:
+                    offload_opt.zero_grad(set_to_none=True)
+                # Commit done_step atomically with the optimizer+scheduler step so
+                # Ctrl-C during eval/sample/checkpointing never rolls back a
+                # completed step (R2-16/R3-20,22).
+                done_step = step
             timer.mark("opt")
             timer.end_step()
 
@@ -3967,14 +4211,20 @@ def _run_main():
                 print(f"\n  \U0001f3ad  [step {step}] {args.sample_prompt}\n     -> {txt}\n")
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                # R3-17: never overwrite --out when --save-best owns it; route
+                # periodic latest saves to final_dir(args.out) instead.
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
 
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 cdir = checkpoint_dir(args.out, step)
                 net.save_adapter(cdir, base_model_name_or_path=args.model)
                 save_trainer_state(cdir, step=step, opt=opt, sched=sched,
                                    best_val=best_val, best_val_step=best_val_step,
-                                   ema=ema, offload_opt=offload_opt)
+                                   ema=ema, offload_opt=offload_opt,
+                                   net=net, fingerprint=run_fp)
                 print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                 print_trainable_token_stats(net, tokenizer)
                 print_engram_stats(net)
@@ -3987,9 +4237,6 @@ def _run_main():
                 if (step - resume_step) >= 5 + args.torch_profile:
                     prof.stop()
                     prof = None
-
-            # Reached only if the whole iteration ran: this step is now durable.
-            done_step = step
     except KeyboardInterrupt:
         if prof is not None:   # window incomplete: no artifacts, just release
             prof.stop()
@@ -4002,12 +4249,17 @@ def _run_main():
         # Stopping early at the loss plateau is a normal workflow; never discard
         # the adapter trained so far. Under --save-best, --out belongs to the
         # best-val adapter, so the interrupted weights go to final_dir() instead
-        # of clobbering it with later (likely overfit) weights.
+        # of clobbering it with later (likely overfit) weights (unless no best
+        # adapter has been written to --out yet, in which case populate --out too).
         if args.save_best and val_examples:
-            print(f"\nInterrupted at step {step}; best-val adapter kept in "
-                  f"{args.out}.")
-            if step > 0:
-                save("[interrupted, final weights]", directory=final_dir(args.out))
+            if step > 0 and not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                print(f"\nInterrupted at step {step} before any best eval; saving adapter to {args.out}.")
+                save("[interrupted]")
+            else:
+                print(f"\nInterrupted at step {step}; best-val adapter kept in "
+                      f"{args.out}.")
+                if step > 0:
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             print(f"\nInterrupted at step {step}; saving adapter before exit.")
             if step > 0:
@@ -4038,7 +4290,17 @@ def _run_main():
         final_eval2 = eval_loss(val2_examples) if val2_examples else None
     else:
         val_loss, final_eval2 = None, None
+    # R2-15 / R3-18: final off-cadence eval participates in --save-best selection.
+    if val_loss is not None and val_loss < best_val:
+        best_val = val_loss
+        best_val_step = step
+        if args.save_best:
+            save(f"[best final step {step}, val {val_loss:.4f}]")
     if args.save_best and val_examples:
+        # R3-21: guarantee --out holds a saved adapter on completion even if
+        # best_val came from a resumed run in another dir or eval was skipped.
+        if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+            save("Done. [fallback to --out]")
         # --out holds the best-val adapter; keep the final-step weights too, in
         # final_dir(), so a run whose last step misses a --checkpoint-every
         # boundary doesn't lose them.
