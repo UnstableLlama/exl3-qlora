@@ -210,6 +210,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, asdict
@@ -693,22 +694,30 @@ def preference_rows(rows: Sequence[tuple]) -> list:
              "labels": [IGNORE_INDEX] * len(p) + list(c)} for p, c in rows]
 
 
+_CKPT_NAME_RE = re.compile(r"^ckpt-(\d{8}-\d{6})-step(\d+)$")
+
+
 def checkpoint_name(step: int, now: Optional[time.struct_time] = None) -> str:
-    """Timestamped checkpoint directory name. The timestamp leads (sorts
-    chronologically, which is also step order); the step disambiguates two
-    checkpoints inside one second and makes the name self-describing."""
+    """Timestamped checkpoint directory name. The timestamp leads; the step
+    disambiguates two checkpoints inside one second and is sorted numerically
+    by :func:`list_realtime_checkpoints`."""
     ts = time.strftime("%Y%m%d-%H%M%S", now if now is not None else time.localtime())
     return f"ckpt-{ts}-step{step}"
 
 
 def list_realtime_checkpoints(directory: str) -> list:
-    """Checkpoint subdirectories of ``directory``, oldest first (name order ==
-    time order by construction)."""
+    """Owned checkpoint subdirectories of ``directory``, oldest first, sorted
+    by ``(timestamp, int(step))`` so ``step10`` always sorts after ``step9``
+    and unrelated ``ckpt-*`` dirs are never touched (R3-32)."""
     if not os.path.isdir(directory):
         return []
-    return sorted(d for d in os.listdir(directory)
-                  if d.startswith("ckpt-")
-                  and os.path.isdir(os.path.join(directory, d)))
+    found = []
+    for d in os.listdir(directory):
+        m = _CKPT_NAME_RE.match(d)
+        if m and os.path.isdir(os.path.join(directory, d)):
+            found.append(((m.group(1), int(m.group(2))), d))
+    found.sort(key=lambda item: item[0])
+    return [d for _, d in found]
 
 
 class RealtimeQLoRA:
@@ -815,7 +824,7 @@ class RealtimeQLoRA:
         self.pad_id = pad if pad is not None else 0
 
         if adapter_dir:
-            self.load(adapter_dir)
+            self._load_locked(adapter_dir)
 
         # Nothing trains until the first ingest -- park the training state now
         # so a freshly loaded server starts at its serving footprint. (No-op if
@@ -946,15 +955,19 @@ class RealtimeQLoRA:
             return
         fn = getattr(self.net, "offload_training_state", None)
         moved = bool(fn()) if fn is not None else False
-        homes: list = []
-        for state in self.opt.state.values():
-            for k, v in state.items():
-                if torch.is_tensor(v) and v.device.type != "cpu":
-                    homes.append((state, k, v.device))
-                    state[k] = v.to("cpu")
-        self._opt_state_homes = homes
+        self._opt_state_homes = []
+        try:
+            for state in self.opt.state.values():
+                for k, v in state.items():
+                    if torch.is_tensor(v) and v.device.type != "cpu":
+                        dev = v.device
+                        state[k] = v.to("cpu")
+                        self._opt_state_homes.append((state, k, dev))
+        except Exception:
+            self._idle_offloaded = True
+            raise
         self._idle_offloaded = True
-        if (moved or homes) and torch.cuda.is_available():
+        if (moved or self._opt_state_homes) and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def _restore_idle(self) -> None:
@@ -966,9 +979,14 @@ class RealtimeQLoRA:
         fn = getattr(self.net, "restore_training_state", None)
         if fn is not None:
             fn()
-        for state, k, dev in self._opt_state_homes:
-            state[k] = state[k].to(dev)
+        homes = self._opt_state_homes
         self._opt_state_homes = []
+        for i, (state, k, dev) in enumerate(homes):
+            try:
+                state[k] = state[k].to(dev)
+            except Exception:
+                self._opt_state_homes = homes[i:]
+                raise
         self._idle_offloaded = False
 
     def _park_aux(self) -> None:
@@ -1053,8 +1071,6 @@ class RealtimeQLoRA:
         ingested), duration, lr, checkpoints written.
         """
         cfg = self.config
-        if lr is not None:
-            self.lr = lr
 
         t0 = time.time()
         stats_steps = 0
@@ -1069,6 +1085,10 @@ class RealtimeQLoRA:
         ckpts: list = []
 
         with self._lock.write(lock_timeout):
+            # R2-33 / R3-50: apply lr override strictly INSIDE the write lock so
+            # a timed-out or queued ingest never mutates another ingest's LR.
+            if lr is not None:
+                self.lr = lr
             self._wait_generators_idle()
             # Encode under the lock, before the aux models are parked: an
             # image sample runs the vision tower here (serving has drained,
@@ -1076,8 +1096,17 @@ class RealtimeQLoRA:
             # the example from now on -- the tower can leave VRAM for the
             # training forwards without anything needing it again.
             encoded = [self._encode(s, image_base_dir) for s in samples]
-            examples = [e for e in encoded
-                        if e is not None and (e["kind"] != "sft" or e["input_ids"])]
+            # R3-16: an SFT example must have at least one shifted target token
+            # (len >= 2 and labels[1:] has a non-ignored entry); otherwise skip
+            # before touching optimizer / counters.
+            examples = [
+                e for e in encoded
+                if e is not None and (
+                    e["kind"] != "sft"
+                    or (len(e["input_ids"]) >= 2
+                        and any(l != IGNORE_INDEX for l in e["labels"][1:]))
+                )
+            ]
             skipped = len(encoded) - len(examples)
             img_n = sum(1 for e in examples if e.get("images"))
             img_tok = sum(f.n_tokens for e in examples
@@ -1100,14 +1129,14 @@ class RealtimeQLoRA:
                 else:
                     runs.append((e["kind"], [e]))
 
-            # Aux component models (vision tower, MTP/draft head) leave VRAM
-            # first, so the training state and activations land in the space
-            # they vacate; they come back last, into the space the re-parked
-            # training state frees -- and they come back even when the ingest
-            # fails, so serving resumes whole.
-            self._park_aux()
-            self._park_caches()
+            # R2-35,36 / R3-49: park aux models & caches INSIDE the try/finally
+            # so a partial failure during parking, training, or checkpointing
+            # still clears partial grads, syncs any already-committed steps,
+            # re-offloads training state, and restores caches + aux models.
+            synced_this_ingest = False
             try:
+                self._park_aux()
+                self._park_caches()
                 self._restore_idle()
                 self.net.train()
 
@@ -1122,6 +1151,10 @@ class RealtimeQLoRA:
                         n_win = sum(len(mb) for mb in window)
                         if kind == "sft":
                             w_loss, w_sup, w_tok = self._train_window_sft(window)
+                            if w_loss is None or w_sup <= 0:
+                                self.opt.zero_grad(set_to_none=True)
+                                skipped += n_win
+                                continue
                             win_finite = math.isfinite(w_loss)
                             win_acc = None
                         else:
@@ -1153,14 +1186,33 @@ class RealtimeQLoRA:
 
                         if (cfg.checkpoint_every and cfg.checkpoint_dir
                                 and self.step % cfg.checkpoint_every == 0):
-                            ckpts.append(self.checkpoint())
+                            ckpts.append(self._checkpoint_locked())
 
                 self.opt.zero_grad(set_to_none=True)
                 self.sync_to_inference()
-                self._offload_idle()
+                synced_this_ingest = True
             finally:
-                self._unpark_caches()
-                self._unpark_aux()
+                # Always clear any leftover partial gradients, keep serving
+                # synced with any steps that already committed before an error,
+                # vacate training state from VRAM before reloading caches/aux,
+                # and restore caches & aux independently so one failure cannot
+                # strand the other.
+                try:
+                    self.opt.zero_grad(set_to_none=True)
+                except Exception:
+                    pass
+                if stats_steps > 0 and not synced_this_ingest:
+                    try:
+                        self.sync_to_inference()
+                    except Exception:
+                        pass
+                try:
+                    self._offload_idle()
+                finally:
+                    try:
+                        self._unpark_caches()
+                    finally:
+                        self._unpark_aux()
 
         d, k = pref["dpo"], pref["kto"]
         return {
@@ -1206,10 +1258,14 @@ class RealtimeQLoRA:
         # supervised tokens, counted on the SHIFTED labels to match the CE
         # denominator.
         n_sups = [int((lb[:, 1:] != IGNORE_INDEX).sum()) for _, lb, _ in batches]
-        total_sup = max(sum(n_sups), 1)
+        total_sup = sum(n_sups)
+        if total_sup <= 0:
+            return None, 0, 0
         window_loss = 0.0
         tok = 0
         for (input_ids, labels, attn), n_sup, extra in zip(batches, n_sups, extras):
+            if n_sup <= 0:
+                continue
             loss = self.net.compute_loss(
                 input_ids, labels, attention_mask=attn, chunk=DEFAULT_CHUNK,
                 **extra)
@@ -1652,50 +1708,107 @@ class RealtimeQLoRA:
 
     # -- checkpointing ---------------------------------------------------------
 
-    def checkpoint(self, directory: Optional[str] = None) -> str:
-        """Write a timestamped adapter checkpoint (PEFT dir + optimizer state
-        + meta) under ``directory`` (default ``config.checkpoint_dir``) and
-        prune to ``keep_checkpoints``. Returns the checkpoint path."""
+    def _checkpoint_locked(self, directory: Optional[str] = None) -> str:
+        """Internal checkpoint implementation; caller must hold ``self._lock.write``."""
         root = directory or self.config.checkpoint_dir
         if not root:
             raise ValueError("no checkpoint_dir configured")
         os.makedirs(root, exist_ok=True)
-        path = os.path.join(root, checkpoint_name(self.step))
+        ckpt_basename = checkpoint_name(self.step)
+        path = os.path.join(root, ckpt_basename)
         self.net.save_adapter(
             path, base_model_name_or_path=self.base_model_name_or_path)
-        torch.save({"step": self.step, "samples_seen": self.samples_seen,
-                    "optimizer": self.opt.state_dict()},
-                   os.path.join(path, "realtime_trainer_state.pt"))
-        with open(os.path.join(path, "realtime_meta.json"), "w",
-                  encoding="utf8") as f:
-            json.dump({"step": self.step, "samples_seen": self.samples_seen,
-                       "lr": self.lr, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                       "config": self.config.to_dict()}, f, indent=2)
+        # Atomic writes for state and metadata so a crash mid-save never
+        # leaves half-written files.
+        st_dst = os.path.join(path, "realtime_trainer_state.pt")
+        fd, st_tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".pt", dir=path)
+        os.close(fd)
+        try:
+            torch.save({"step": self.step, "samples_seen": self.samples_seen,
+                        "optimizer": self.opt.state_dict()}, st_tmp)
+            os.replace(st_tmp, st_dst)
+        except Exception:
+            try:
+                os.unlink(st_tmp)
+            except OSError:
+                pass
+            raise
+        meta_dst = os.path.join(path, "realtime_meta.json")
+        fd, meta_tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf8") as f:
+                json.dump({"step": self.step, "samples_seen": self.samples_seen,
+                           "lr": self.lr, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           "config": self.config.to_dict()}, f, indent=2)
+            os.replace(meta_tmp, meta_dst)
+        except Exception:
+            try:
+                os.unlink(meta_tmp)
+            except OSError:
+                pass
+            raise
         if self.config.keep_checkpoints > 0:
             names = list_realtime_checkpoints(root)
-            for stale in names[:-self.config.keep_checkpoints]:
+            # R3-32: protect the just-created checkpoint even if wall clock
+            # stepped backwards.
+            prune_pool = [n for n in names if n != ckpt_basename]
+            keep_others = max(self.config.keep_checkpoints - 1, 0)
+            to_delete = prune_pool[:-keep_others] if keep_others > 0 else prune_pool
+            for stale in to_delete:
                 shutil.rmtree(os.path.join(root, stale))
         return path
 
-    def load(self, directory: str) -> None:
-        """Resume adapter weights (and, when present, optimizer state / step
-        counter) from a checkpoint written by :meth:`checkpoint` -- or any
-        PEFT adapter dir saved by the offline trainers (weights only). The
-        resumed adapter is pushed to inference immediately."""
+    def checkpoint(self, directory: Optional[str] = None,
+                   lock_timeout: Optional[float] = None) -> str:
+        """Write a timestamped adapter checkpoint (PEFT dir + optimizer state
+        + meta) under ``directory`` (default ``config.checkpoint_dir``) and
+        prune to ``keep_checkpoints``. Serialized under the write lock (R2-33/R3-50)."""
+        with self._lock.write(lock_timeout):
+            return self._checkpoint_locked(directory=directory)
+
+    def _load_locked(self, directory: str) -> None:
+        """Internal load implementation; caller must hold ``self._lock.write``
+        (or be inside ``__init__`` before publication)."""
         # Un-park first: load_adapter writes into the masters at their home
         # devices, and load_state_dict maps optimizer state to the params'
         # CURRENT devices -- both want the training state on-device.
         self._restore_idle()
-        self.net.load_adapter(directory)
-        state_path = os.path.join(directory, "realtime_trainer_state.pt")
-        if os.path.exists(state_path):
-            state = torch.load(state_path, map_location="cpu",
-                               weights_only=True)
-            self.opt.load_state_dict(state["optimizer"])
-            self.step = int(state["step"])
-            self.samples_seen = int(state.get("samples_seen", 0))
-            # load_state_dict restores the checkpoint's lr; the configured /
-            # externally set constant lr wins.
-            self.lr = self.config.lr
-        self.sync_to_inference()
-        self._offload_idle()
+        try:
+            self.net.load_adapter(directory)
+            state_path = os.path.join(directory, "realtime_trainer_state.pt")
+            if os.path.exists(state_path):
+                state = torch.load(state_path, map_location="cpu",
+                                   weights_only=True)
+                self.opt.load_state_dict(state["optimizer"])
+                for p, st in self.opt.state.items():
+                    for k, v in st.items():
+                        if isinstance(v, torch.Tensor):
+                            st[k] = v.to(p.device)
+                self.step = int(state["step"])
+                self.samples_seen = int(state.get("samples_seen", 0))
+                # load_state_dict restores the checkpoint's lr; the configured /
+                # externally set constant lr wins.
+                self.lr = self.config.lr
+            else:
+                # R2-34 / R3-51: weights-only load (no realtime_trainer_state.pt)
+                # must reset optimizer state, step, and samples_seen so stale
+                # Adam moments from a previous adapter never carry over.
+                cur_lr = self.lr
+                self.opt = torch.optim.AdamW(
+                    self.net.param_groups(self.config.weight_decay), lr=cur_lr)
+                self._opt_state_homes = []
+                self.step = 0
+                self.samples_seen = 0
+            self.sync_to_inference()
+        finally:
+            self._offload_idle()
+
+    def load(self, directory: str, lock_timeout: Optional[float] = None) -> None:
+        """Resume adapter weights (and, when present, optimizer state / step
+        counter) from a checkpoint written by :meth:`checkpoint` -- or any
+        PEFT adapter dir saved by the offline trainers (weights only, which
+        resets optimizer state and counters). Serialized under the write lock
+        after draining active generation (R2-33,34/R3-50,51)."""
+        with self._lock.write(lock_timeout):
+            self._wait_generators_idle()
+            self._load_locked(directory)

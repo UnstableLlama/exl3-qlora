@@ -207,16 +207,22 @@ def main():
     # -- ordinary exllamav3 serving setup (nothing realtime-specific yet) --
     config = Config.from_directory(args.model)
     model = Model.from_config(config)
-    cache = Cache(model, max_num_tokens=args.cache_size)
-    model.load(progressbar=True)
-    tokenizer = Tokenizer.from_config(config)
     draft_model, draft_cache = None, None
     if args.mtp:
         if "mtp" not in config.model_classes:
             raise SystemExit(f" !! --mtp: {config.architecture} does not "
                              f"define an MTP head")
         draft_model = Model.from_config(config, component="mtp")
-        draft_cache = Cache(draft_model, max_num_tokens=args.cache_size)
+    # R3-41: resolve MTP draft width BEFORE sizing trunk Cache(..., max_history=...)
+    # so recurrent / hybrid models can rewind speculative draft tokens cleanly.
+    max_history = (draft_model.caps.get("default_draft_size", 4)
+                   if draft_model is not None else 0)
+    cache = Cache(model, max_num_tokens=args.cache_size, max_history=max_history)
+    model.load(progressbar=True)
+    tokenizer = Tokenizer.from_config(config)
+    if draft_model is not None:
+        draft_cache = Cache(draft_model, max_num_tokens=args.cache_size,
+                            max_history=max_history)
         draft_model.load(progressbar=True)
     generator = Generator(model=model, cache=cache, tokenizer=tokenizer,
                           draft_model=draft_model, draft_cache=draft_cache)
