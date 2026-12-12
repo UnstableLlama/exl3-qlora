@@ -46,10 +46,10 @@ Graph::Graph()
     captured_epoch = structure_epoch;
 }
 
-bool Graph::refresh()
+bool Graph::refresh_slow()
 {
-    if (!ready || captured_epoch == structure_epoch) return false;
     capture_abort();
+    captured_epoch = structure_epoch;
     return true;
 }
 

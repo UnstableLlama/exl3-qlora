@@ -731,10 +731,11 @@ void BC_Attention::run_gr
     if (use_qkv)
     {
         // K and V already written by the sliced bundle; only their runtime LoRA deltas remain
+        // (stacked_in uses separate key/value inputs x2k / x2v)
         at::Tensor k2 = kv2.select(0, 0);
         at::Tensor v2 = kv2.select(0, 1);
-        if (k_proj) k_proj->lora_gr(x2, k2, graph);
-        if (v_proj) v_proj->lora_gr(x2, v2, graph);
+        if (k_proj) k_proj->lora_gr(x2k, k2, graph);
+        if (v_proj) v_proj->lora_gr(x2v, v2, graph);
     }
     else if (split_in)
     {
@@ -744,9 +745,11 @@ void BC_Attention::run_gr
         exl3_gemm_gr(x2k, k_proj->trellis, k2, k_proj->suh, xh_k, k_proj->svh, -1, k_proj->mcg, k_proj->mul1, 0, graph);
         if (k_proj->bias)
             add_gr(k2, k_proj->bias.value(), k2, graph);
+        k_proj->lora_gr(x2k, k2, graph);
         exl3_gemm_gr(x2v, v_proj->trellis, v2, v_proj->suh, xh_k, v_proj->svh, -1, v_proj->mcg, v_proj->mul1, 0, graph);
         if (v_proj->bias)
             add_gr(v2, v_proj->bias.value(), v2, graph);
+        v_proj->lora_gr(x2v, v2, graph);
     }
     else if (use_k_as_v)
     {
@@ -805,6 +808,7 @@ void BC_Attention::run_gr
         at::Tensor rel2 = s.rel_st.view({R, -1});
         if (!(use_qkv && qkv_has_rel))
             exl3_gemm_gr(x2, rel_proj->trellis, rel2, rel_proj->suh, xh_q, rel_proj->svh, -1, rel_proj->mcg, rel_proj->mul1, 0, graph);
+        rel_proj->lora_gr(x2, rel2, graph);
         at::Tensor qs2 = s.qsinks.view({R, num_q_heads});
         row_proj_gr(x2, sink_weight, sink_bias, qs2, graph);
     }
@@ -919,6 +923,7 @@ void BC_Attention::run_gr
                          xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs}),
                          qsa_qk_proj->svh, -1, qsa_qk_proj->mcg, qsa_qk_proj->mul1, 0, graph);
         }
+        qsa_qk_proj->lora_gr(x2, s.qsa_qk, graph);
         if (s.qsa_fused_prep)
         {
             const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
@@ -1321,73 +1326,78 @@ void BC_Attention::run
     void* xvptr = split_in ? (void*) xv.value().data_ptr() : xptr;
 
     // Runtime LoRA nodes follow each projection in run_gr; their sites are patched in the same
-    // order (static intermediates included, to keep the site walk aligned)
-    // (raw offsets: s.kv is exactly the (2, R, kv_dim) buffer run_gr views it as, so V starts at
-    // the midpoint; no per-step tensor views on the replay path)
-    void* q_out = gate_mode == 3 ? s.qg2.data_ptr() : s.q2.data_ptr();
-    void* g_out = gate_mode != 0 ? s.g2.data_ptr() : nullptr;
-    void* k_out = s.kv.data_ptr();
-    void* v_out = (void*) ((char*) k_out + s.kv.nbytes() / 2);
+    // order (static intermediates included, to keep the site walk aligned). Output pointers are
+    // only read when the corresponding projection carries an adapter (zero work on the non-LoRA path)
+    auto q_out_ptr = [&]() -> void* { return gate_mode == 3 ? s.qg2.data_ptr() : s.q2.data_ptr(); };
+    auto g_out_ptr = [&]() -> void* { return s.g2.data_ptr(); };
+    auto k_out_ptr = [&]() -> void* { return s.kv.data_ptr(); };
+    auto v_out_ptr = [&]() -> void* { return (void*) ((char*) s.kv.data_ptr() + s.kv.nbytes() / 2); };
 
     // Q / gate projections (an fp16 gate is a cublas node with no patchable sites)
     if (use_qkv)
     {
         params.emplace_back(GP_mgemm_A, xptr);   // one sliced mgemm covers q, k, v (and a quantized gate)
-        if (gate_mode == 2 && g_weight && g_proj_fp16)
-            g_proj_fp16->lora_args(params, xptr, g_out);
-        q_proj->lora_args(params, xptr, q_out);
-        if (gate_mode == 2 && g_proj)
-            g_proj->lora_args(params, xptr, g_out);
+        if (gate_mode == 2 && g_weight && g_proj_fp16 && g_proj_fp16->has_lora())
+            g_proj_fp16->lora_args(params, xptr, g_out_ptr());
+        if (q_proj->has_lora())
+            q_proj->lora_args(params, xptr, q_out_ptr());
+        if (gate_mode == 2 && g_proj && g_proj->has_lora())
+            g_proj->lora_args(params, xptr, g_out_ptr());
     }
     else if (use_qg_mgemm)
     {
         params.emplace_back(GP_mgemm_A, xptr);
-        q_proj->lora_args(params, xptr, q_out);
-        if (g_proj)
-            g_proj->lora_args(params, xptr, g_out);
+        if (q_proj->has_lora())
+            q_proj->lora_args(params, xptr, q_out_ptr());
+        if (g_proj && g_proj->has_lora())
+            g_proj->lora_args(params, xptr, g_out_ptr());
     }
     else
     {
         params.emplace_back(GP_gemm_A, xptr);
-        q_proj->lora_args(params, xptr, q_out);
+        if (q_proj->has_lora())
+            q_proj->lora_args(params, xptr, q_out_ptr());
         if (gate_mode == 2 && !g_weight)
         {
             params.emplace_back(GP_gemm_A, xptr);
-            g_proj->lora_args(params, xptr, g_out);
+            if (g_proj->has_lora())
+                g_proj->lora_args(params, xptr, g_out_ptr());
         }
-        else if ((gate_mode == 1 || gate_mode == 2) && g_proj_fp16)
-            g_proj_fp16->lora_args(params, xptr, g_out);
+        else if ((gate_mode == 1 || gate_mode == 2) && g_proj_fp16 && g_proj_fp16->has_lora())
+            g_proj_fp16->lora_args(params, xptr, g_out_ptr());
     }
 
     // K/V projections
     if (use_qkv)
     {
-        // written by the bundle above
-        if (k_proj) k_proj->lora_args(params, xptr, k_out);
-        if (v_proj) v_proj->lora_args(params, xptr, v_out);
+        // written by the bundle above (stacked_in uses separate key/value inputs xkptr / xvptr)
+        if (k_proj && k_proj->has_lora()) k_proj->lora_args(params, xkptr, k_out_ptr());
+        if (v_proj && v_proj->has_lora()) v_proj->lora_args(params, xvptr, v_out_ptr());
     }
     else if (split_in)
     {
         params.emplace_back(GP_gemm_A, xkptr);
+        if (k_proj->has_lora()) k_proj->lora_args(params, xkptr, k_out_ptr());
         params.emplace_back(GP_gemm_A, xvptr);
+        if (v_proj->has_lora()) v_proj->lora_args(params, xvptr, v_out_ptr());
     }
     else if (use_k_as_v)
     {
         params.emplace_back(GP_gemm_A, xptr);
-        k_proj->lora_args(params, xptr, k_out);
+        if (k_proj->has_lora()) k_proj->lora_args(params, xptr, k_out_ptr());
     }
     else if (use_mgemm)
     {
         params.emplace_back(GP_mgemm_A, xptr);
-        if (k_proj) k_proj->lora_args(params, xptr, k_out);
-        if (v_proj) v_proj->lora_args(params, xptr, v_out);
+        if (k_proj && k_proj->has_lora()) k_proj->lora_args(params, xptr, k_out_ptr());
+        if (v_proj && v_proj->has_lora()) v_proj->lora_args(params, xptr, v_out_ptr());
     }
     else
     {
         params.emplace_back(GP_gemm_A, xptr);
-        k_proj->lora_args(params, xptr, k_out);
+        if (k_proj->has_lora()) k_proj->lora_args(params, xptr, k_out_ptr());
         params.emplace_back(GP_gemm_A, xptr);
-        v_proj->lora_args(params, xptr, v_out);
+        if (v_proj->has_lora()) v_proj->lora_args(params, xptr, v_out_ptr());
     }
 
     // Per-query terms: relative-state projection and sink logits, both from the query input
@@ -1395,6 +1405,8 @@ void BC_Attention::run
     {
         if (!(use_qkv && qkv_has_rel))
             params.emplace_back(GP_gemm_A, xptr);
+        if (rel_proj->has_lora())
+            rel_proj->lora_args(params, xptr, s.rel_st.data_ptr());
         params.emplace_back(GP_row_proj_x, xptr);
     }
 
@@ -1458,6 +1470,8 @@ void BC_Attention::run
     {
         if (!(use_qkv && qkv_has_qsa))
             params.emplace_back(GP_gemm_A, xptr);
+        if (qsa_qk_proj->has_lora())
+            qsa_qk_proj->lora_args(params, xptr, s.qsa_qk.data_ptr());
         if (s.qsa_fused_prep)
         {
             const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
@@ -1542,7 +1556,8 @@ void BC_Attention::run
         params.emplace_back(GP_add_x, yptr);
         params.emplace_back(GP_add_z, yptr);
     }
-    o_proj->lora_args(params, s.o2.data_ptr(), yptr);
+    if (o_proj->has_lora())
+        o_proj->lora_args(params, s.o2.data_ptr(), yptr);
     if (padded)
         params.emplace_back(GP_copy2d_dst, (void*) y.data_ptr());
     s.graph->launch(params, stream);

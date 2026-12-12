@@ -730,8 +730,12 @@ class Attention(Module):
         self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
         self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
         self._lora_bc = (
-            lora_graphed(self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj) and
-            not has_runtime_lora(getattr(self, "kv_proj", None))
+            lora_graphed(
+                self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
+                getattr(self.qsa_indexer, "index_qk_proj", None),
+                getattr(self.rel_bias, "proj", None),
+            ) and
+            not has_runtime_lora(getattr(self, "kv_proj", None), self.sink_proj)
         )
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:

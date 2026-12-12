@@ -1496,6 +1496,8 @@ class MLAttention(Module):
     def bc_mla_step(self, x, params, layer, block_table, cache_seqlens):
         """Graph-captured decode block, or None when the module/cache-layer pair is not
         supported (caller falls back to the dispatch path)."""
+        if self._lora_any:
+            return None
         key = ("bcm", id(layer))
         bcm = self.dispatch_cache.get(key)
         if bcm is None:

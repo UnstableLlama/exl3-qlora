@@ -553,9 +553,6 @@ void BC_GatedDeltaNetSplit::run_bszN
     // Runtime LoRA sites follow their projections in run_bszN_gr and are patched in the same
     // order (static outputs with their own addresses); no entries without an adapter
     void* xptr = (void*) x.data_ptr();
-    // a_proj's half of the (R, 2 * num_v_heads) ba buffer as a raw offset (what
-    // s.ba.narrow(-1, num_v_heads, num_v_heads) addresses): no per-step tensor views on the replay path
-    void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
     std::vector<PPTR> args;
     args.reserve(24);
     if (kda)
@@ -574,22 +571,35 @@ void BC_GatedDeltaNetSplit::run_bszN
             args.emplace_back(GP_conv1d_state, (void*) conv_state.data_ptr());
             args.emplace_back(GP_conv1d_slots, (void*) slots.data_ptr());
         }
-        else
+        else if (qkv_proj->has_lora())
             qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
-        z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
+        if (z_proj->has_lora())
+            z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
         args.emplace_back(GP_gdn_ba_x, xptr);
-        if (b_proj) b_proj->lora_args(args, xptr, s.ba.data_ptr());
-        if (a_proj) a_proj->lora_args(args, xptr, ba_a_ptr);
+        if (b_proj && b_proj->has_lora())
+            b_proj->lora_args(args, xptr, s.ba.data_ptr());
+        if (a_proj && a_proj->has_lora())
+        {
+            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
+            a_proj->lora_args(args, xptr, ba_a_ptr);
+        }
     }
     else
     {
         args.emplace_back(GP_gemm_A, xptr);                           // qkv_proj input
-        qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
+        if (qkv_proj->has_lora())
+            qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
         args.emplace_back(GP_gemm_A, xptr);                           // z_proj input
-        z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
+        if (z_proj->has_lora())
+            z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
         args.emplace_back(GP_gdn_ba_x, xptr);
-        if (b_proj) b_proj->lora_args(args, xptr, s.ba.data_ptr());
-        if (a_proj) a_proj->lora_args(args, xptr, ba_a_ptr);
+        if (b_proj && b_proj->has_lora())
+            b_proj->lora_args(args, xptr, s.ba.data_ptr());
+        if (a_proj && a_proj->has_lora())
+        {
+            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
+            a_proj->lora_args(args, xptr, ba_a_ptr);
+        }
     }
     if (!s.graph_conv_fused)
     {

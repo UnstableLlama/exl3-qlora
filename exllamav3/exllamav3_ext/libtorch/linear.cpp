@@ -91,11 +91,11 @@ void BC_LoRA::set(c10::optional<at::Tensor> a_, c10::optional<at::Tensor> b_, in
         // (the kernels read only the first K / N columns), never narrower
         TORCH_CHECK(av.size(1) >= K, "BC_LoRA::set: A is narrower than the linear's in_features");
         TORCH_CHECK(bv.size(1) >= N, "BC_LoRA::set: B is narrower than the linear's out_features");
-        t = at::empty({MAX_ROWS, av.size(0)}, av.options().dtype(at::kFloat));
     }
-    else
-        t = at::Tensor();
 
+    // Release any previous scratch; gr() allocates on the first eager warmup run so non-graphed
+    // linears (routed MoE experts, lm_head) never hold unused scratch memory
+    t = at::Tensor();
     a = std::move(a_);
     b = std::move(b_);
     Graph::bump_structure_epoch();
@@ -105,13 +105,11 @@ void BC_LoRA::gr(const at::Tensor& x, at::Tensor& y, Graph* graph)
 {
     if (!a) return;
     TORCH_CHECK(x.numel() / x.size(-1) <= MAX_ROWS, "BC_LoRA::gr: too many rows for the LoRA scratch");
+    if (!t.defined())
+    {
+        TORCH_CHECK(!graph, "BC_LoRA::gr: scratch must be allocated on an eager run before graph capture");
+        t = at::empty({MAX_ROWS, a->size(0)}, a->options().dtype(at::kFloat));
+    }
     lora_a_gr(x, a.value(), t, graph);
     lora_b_gr(t, b.value(), y, graph);
-}
-
-void BC_LoRA::args(std::vector<PPTR>& params, void* x, void* y) const
-{
-    if (!a) return;
-    params.emplace_back(GP_lora_x, x);
-    params.emplace_back(GP_lora_y, y);
 }

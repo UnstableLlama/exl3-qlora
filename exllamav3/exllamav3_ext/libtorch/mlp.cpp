@@ -127,8 +127,6 @@ void BC_GatedMLP::run_bszN
 
         // The two slots of the (2, num_tokens, width) view run_bszN_gr takes of gu
         // (slot_pair_view), as raw offsets: no per-step tensor views on the replay path
-        void* gu0 = (void*) gu.data_ptr();
-        void* gu1 = (void*) ((char*) gu0 + (size_t) num_tokens * gu.size(2) * gu.element_size());
         std::vector<PPTR> args;
         if (gu_ptrs_trellis)
         {
@@ -136,6 +134,8 @@ void BC_GatedMLP::run_bszN
         }
         else
         {
+            void* gu0 = (void*) gu.data_ptr();
+            void* gu1 = (void*) ((char*) gu0 + (size_t) num_tokens * gu.size(2) * gu.element_size());
             // The gate/up GEMMs record their own GP_gemm_C sites ahead of the down projection's;
             // patch them with their (static) values so the site walk stays aligned and the final
             // GP_gemm_C entry binds to the down projection
@@ -145,15 +145,25 @@ void BC_GatedMLP::run_bszN
             args.emplace_back(GP_gemm_C, gu1);
         }
         // Runtime LoRA sites, in run_bszN_gr's order (static outputs patched with their own values)
-        if (gate) gate->lora_args(args, (void*) x.data_ptr(), gu0);
-        if (up) up->lora_args(args, (void*) x.data_ptr(), gu1);
+        if ((gate && gate->has_lora()) || (up && up->has_lora()))
+        {
+            void* gu0 = (void*) gu.data_ptr();
+            if (gate && gate->has_lora())
+                gate->lora_args(args, (void*) x.data_ptr(), gu0);
+            if (up && up->has_lora())
+            {
+                void* gu1 = (void*) ((char*) gu0 + (size_t) num_tokens * gu.size(2) * gu.element_size());
+                up->lora_args(args, (void*) x.data_ptr(), gu1);
+            }
+        }
         args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
         if (down->bias)
         {
             args.emplace_back(GP_add_x, (void*) d.data_ptr());
             args.emplace_back(GP_add_z, (void*) d.data_ptr());
         }
-        down->lora_args(args, (void*) a.data_ptr(), (void*) d.data_ptr());
+        if (down->has_lora())
+            down->lora_args(args, (void*) a.data_ptr(), (void*) d.data_ptr());
 
         g.launch(args, stream);
     }
