@@ -500,6 +500,13 @@ class TransformersBackend:
                     self.model = AutoModelForImageTextToText.from_pretrained(source, **load_args)
             self.model.eval()
 
+        # SenseNova Loop's bundled remote code returns hf.Qwen3_5ModelOutputWithPast, which
+        # newer transformers unified into BaseModelOutputWithPast
+        if getattr(self.model.config, "model_type", None) == "sensenova_loop":
+            import transformers.models.qwen3_5.modeling_qwen3_5 as _q35_mod
+            if not hasattr(_q35_mod, "Qwen3_5ModelOutputWithPast") and hasattr(_q35_mod, "BaseModelOutputWithPast"):
+                _q35_mod.Qwen3_5ModelOutputWithPast = _q35_mod.BaseModelOutputWithPast
+
         self.time_step_limit = self._apply_time_step_limit(options.get("time_step_limit"))
 
         self.settings = {
@@ -563,7 +570,7 @@ class TransformersBackend:
                 continue
             # Match the exl3/GGUF conventions (Linear-module weights only): hyper-connection
             # matrices, short-conv kernels and scalar shared-expert gates are excluded there
-            if "hyper_connection" in name or "shared_expert_gate" in name \
+            if "hyper_connection" in name or ".mhc_" in name or "shared_expert_gate" in name \
                     or name.endswith("conv1d.weight"):
                 continue
             is_qmeta = any(name.endswith(s) for s in qmeta_suffixes)

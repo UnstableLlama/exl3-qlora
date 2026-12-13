@@ -110,7 +110,7 @@ class SparseHead:
             next step's lookup. Its width may differ from the head's input width
         """
         self.linear = linear
-        self.device = linear.device
+        self.device = torch.device(linear.device)
         self.k = linear.in_features
         self.capacity = min(capacity, vocab_size)
         self.vocab_size = vocab_size

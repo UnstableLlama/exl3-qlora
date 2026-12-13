@@ -23,6 +23,8 @@ class TransformerBlock(Module):
         mlp_post_norm: RMSNorm | LayerNorm | None = None,
         attn_hc: HyperConnection | None = None,
         mlp_hc: HyperConnection | None = None,
+        hc_enter: bool = False,
+        hc_leave: bool = False,
         key_layer_scalar: str | None = None,
         key_attn_resid_scalar: str | None = None,
         key_mlp_resid_scalar: str | None = None,
@@ -41,6 +43,8 @@ class TransformerBlock(Module):
         self.mlp_post_norm = mlp_post_norm
         self.attn_hc = attn_hc
         self.mlp_hc = mlp_hc
+        self.hc_enter = hc_enter
+        self.hc_leave = hc_leave
         self.qbits_key = qbits_key
         self.out_dtype = out_dtype
 
@@ -183,6 +187,10 @@ class TransformerBlock(Module):
         elif fuse_in and pending_ar is not None and not fuse_in_ar:
             backend.all_reduce(pending, pending_ar)
 
+        if self.hc_enter:
+            hc_mult = (self.attn_hc or self.mlp_hc).hc_mult
+            x = x.float().unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
+
         if self.attn:
             if self.attn_hc:
                 hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
@@ -275,7 +283,8 @@ class TransformerBlock(Module):
                 not self.mlp_hc and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
                 getattr(self.mlp, "routed_post_norm", None) is None and
                 getattr(self.mlp, "shared_experts_post_norm", None) is None and
-                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                params.get("resid_defer") and "forward" not in self.__dict__ and
+                not export_state and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             )
             deferred_mlp = None
@@ -304,13 +313,18 @@ class TransformerBlock(Module):
             elif self.mlp_post_norm:
                 self.mlp_post_norm.forward(y, params, residual = x)
             elif (
-                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                params.get("resid_defer") and "forward" not in self.__dict__ and
+                not export_state and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             ):
                 params["resid_pending"] = y
                 return x
             else:
                 x += y
+
+        if self.hc_leave:
+            hc_flush(params)
+            x = x.mean(dim = 2)
 
         tail_hc = self.mlp_hc or self.attn_hc
         if (
@@ -333,7 +347,7 @@ class TransformerBlock(Module):
             # With hyperconnections the residual is a stream stack; export the stream mean as
             # the collapsed hidden state (streams start as broadcast copies of the embedding),
             # unless the connection names the state itself
-            if not self.attn_hc:
+            if not self.attn_hc or self.hc_leave:
                 x_ = x
             elif hasattr(self.attn_hc, "export_state"):
                 x_ = self.attn_hc.export_state(x)
@@ -349,6 +363,11 @@ class TransformerBlock(Module):
         if self.layer_scalar_f is not None:
             hc_flush(params)
             x *= self.layer_scalar_f
+
+        # A monkey-patched Module.forward (steering, activation capture) expects the returned
+        # tensor to carry this block's completed residual, not an unapplied params["hc_pending"]
+        if "forward" in self.__dict__ and "hc_pending" in params:
+            hc_flush(params)
 
         return to2(x, out_dtype, self.out_dtype)
 
@@ -373,6 +392,8 @@ class TransformerBlock(Module):
                 "key": self.key,
                 "layer_idx": self.layer_idx,
                 "out_dtype": self.out_dtype,
+                "hc_enter": self.hc_enter,
+                "hc_leave": self.hc_leave,
                 "key_layer_scalar": self.key_layer_scalar,
                 "key_attn_resid_scalar": self.key_attn_resid_scalar,
                 "key_mlp_resid_scalar": self.key_mlp_resid_scalar,

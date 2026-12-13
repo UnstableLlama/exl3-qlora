@@ -34,10 +34,10 @@ def inference_mode():
         yield
 
 
-def build(slots, device, root, disk_size = 1 << 30, fingerprint = "test"):
-    tensor = torch.zeros((NUM_PAGES, 64), dtype = torch.float16, device = device)
+def build(slots, device, root, disk_size = 1 << 30, fingerprint = "test", width = 64):
+    tensor = torch.zeros((NUM_PAGES, width), dtype = torch.float16, device = device)
     cache_obj = SimpleNamespace(layers = {0: FakeCacheLayer([tensor, None])})
-    tier = CPUPageCache([cache_obj], slots * 4096)
+    tier = CPUPageCache([cache_obj], slots * max(4096, width * 2))
     # Checkpoint spacing off unless a test sets it: the small positions used here would otherwise be refused
     disk = DiskPageCache(str(root), [cache_obj], tier, disk_size, fingerprint = fingerprint, min_state_distance = 0)
     tier.attach_disk(disk)
@@ -498,7 +498,7 @@ def test_unreadable_checkpoint_falls_back_to_a_lower_one():
 
     class Table:
         metrics = {"alloc_cached_pages": 0, "alloc_kv_only_pages": 0}
-        def allocate_pages(self, page_hashes, new_unique_pages, recurrent_pages, protected, restore_limit):
+        def allocate_pages(self, page_hashes, new_unique_pages, recurrent_pages, protected, restore_limit, salt_hash = None):
             assert recurrent_pages == [1, 3]
             self.metrics["alloc_cached_pages"] += 4
             return [SimpleNamespace(page_index = i) for i in range(6)], 4 * PAGE_SIZE, 4, 0
@@ -508,6 +508,7 @@ def test_unreadable_checkpoint_falls_back_to_a_lower_one():
     seq.max_cached_pages = None
     seq.mm_first_page = None
     seq.new_unique_pages = 0
+    seq.salt_hash = None
     table = Table()
     _, cached_pages, _, stashed = seq.allocate_pages(table, Recurrent())
     assert cached_pages == 2 and seq.kv_position == 2 * PAGE_SIZE and stashed["position"] == 2 * PAGE_SIZE
@@ -681,8 +682,10 @@ def test_make_room_terminates_when_only_anchored_checkpoints_remain(device, tmp_
 def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device, tmp_path):
     # Directory A is in use (its tier is open) and holds a chain of four. B opens with a root budget that
     # leaves it no share; its writes make room by taking A's least recently used leaf pages, tail first, and
-    # A's owner finds the taken page gone on its next read
-    tier_a, disk_a, _ = build(8, device, tmp_path, disk_size = 1 << 40, fingerprint = "aaaa")
+    # A's owner finds the taken page gone on its next read. Pages are 64 KiB here so SQLite's open -shm/-wal
+    # files (~50 KiB) on B do not exceed A's remaining share when A refreshes before B closes
+    w = 32768
+    tier_a, disk_a, _ = build(8, device, tmp_path, disk_size = 1 << 40, fingerprint = "aaaa", width = w)
     prev = None
     for tag in range(1, 5):
         tier_a.store(page(tag, tag, prev), serial = tag)
@@ -696,7 +699,7 @@ def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device
     disk_a._retract_budget()
     disk_a.root_size = disk_a.max_size = root
     disk_a._declare_budget()
-    tier_b, disk_b, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "bbbb")
+    tier_b, disk_b, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "bbbb", width = w)
     assert os.path.isdir(disk_a.dir) and 0 <= disk_b.max_size < page_bytes
     # Over B's share but within the reclaim chunk: written, with the reclaim queued behind it
     tier_b.store(page(11, 11 % NUM_PAGES), serial = 11)
@@ -713,10 +716,11 @@ def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device
     assert disk_a.has_page(phash(4))                                # A's mirror has not noticed yet
     assert disk_a.read_page_into(phash(4), None) is None            # ... and drops it when the read misses
     assert not disk_a.has_page(phash(4))
+    disk_a.flush()                                                  # refresh while B is still open must keep A's root
     disk_b.close(); tier_b.close()
     disk_a.close(); tier_a.close()
     # Reopened, A's index agrees with its files
-    tier_a2, disk_a2, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "aaaa")
+    tier_a2, disk_a2, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "aaaa", width = w)
     assert not disk_a2.has_page(phash(4)) and disk_a2.has_page(phash(1))
     disk_a2.close(); tier_a2.close()
 
@@ -889,3 +893,36 @@ def test_adopt_does_not_take_back_an_entry_whose_delete_is_queued(device, tmp_pa
     assert not disk.has_state(h) and disk.total_size == index_size() == size
     disk.close()
     tier.close()
+
+
+def test_state_roundtrip_with_zero_sized_multidim_and_scalar_tensors(device, tmp_path):
+    # A stashed recurrent/sliding-window/DSA checkpoint can include >=2D zero-length slices (e.g.
+    # (0, kv_heads, head_dim) at position 0 or (rows, 0, head_dim) on an empty TP shard) or 0-D scalars.
+    # Previously _raw() preserved the multi-dim shape and _write_bg()'s memoryview.cast("B") failed with
+    # TypeError("memoryview: cannot cast view with zeros in shape or strides").
+    tier, disk, _ = build(4, device, tmp_path)
+    try:
+        h = phash(1)
+        stashed = {
+            "position": 0,
+            "checkpoint_size": 4096,
+            "layer.swa": (
+                torch.empty((0, 8, 128), dtype = torch.bfloat16),
+                torch.empty((4, 0, 128), dtype = torch.float16),
+            ),
+            "layer.scalar": torch.tensor(3.5, dtype = torch.float32),
+            "layer.live": torch.arange(64, dtype = torch.float32).reshape(2, 4, 8).to(torch.bfloat16),
+        }
+        assert disk.write_state(h, stashed)
+        disk.flush()
+        assert disk.has_state(h)
+
+        restored = disk.read_state(h)
+        assert restored is not None
+        assert restored["layer.swa"][0].shape == (0, 8, 128) and restored["layer.swa"][0].dtype == torch.bfloat16
+        assert restored["layer.swa"][1].shape == (4, 0, 128) and restored["layer.swa"][1].dtype == torch.float16
+        assert restored["layer.scalar"].shape == () and restored["layer.scalar"].item() == 3.5
+        assert torch.equal(restored["layer.live"], stashed["layer.live"])
+    finally:
+        disk.close()
+        tier.close()

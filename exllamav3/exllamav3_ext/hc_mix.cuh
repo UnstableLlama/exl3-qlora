@@ -20,7 +20,8 @@ void hc_mix
     at::Tensor partials,
     at::Tensor post,
     at::Tensor comb,
-    at::Tensor collapsed
+    at::Tensor collapsed,
+    bool transpose_comb = true
 );
 
 void hc_mix_nocomb
@@ -74,7 +75,8 @@ void hc_mix_fused
     const c10::optional<at::Tensor>& norm_y,
     double norm_eps,
     double norm_bias,
-    double norm_scale
+    double norm_scale,
+    bool transpose_comb = true
 );
 
 void hc_head

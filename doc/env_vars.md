@@ -253,6 +253,29 @@ blocks any row of a group selected are loaded from the K/V cache once and masked
 prefill chunks of 256 rows or more whose compression ratio and head dimension are powers of two
 in the supported range. Set to `0` to disable.
 
+### `EXL3_SPARSE_KV_SYSMEM` (default: `0`)
+
+Offload the large K/V pools of eligible sparse attention layers — QSA layers (`k`/`v` or quantized
+`qk`/`qv`/`sk`/`sv`, plus `raw_k`) and fine-grained DSA CSA layers (`compress_rate <= 16`:
+`pool_c`/`pool_q`/`pool_s` and `pool_r`) — to page-locked host RAM exposed via zero-copy device
+views (`pinned_cuda_view`), leaving only the compact indexer planes (`pooled` / `pool_idx`) and
+coarse HCA pools in VRAM. Decode kernels (including the graphed `BC_Attention` and
+`BC_DSV4Attention` paths) read the selected tokens directly over PCIe; multi-query prefill chunks
+stage only the unique referenced blocks/entries once into transient VRAM so GPU L2 bypass does not
+re-read them across query groups. Each offloaded layer is backed by a `PinnedArena` that checks
+`MemAvailable` against `EXL3_HOST_MEM_RESERVE_MB` before mapping and refuses cleanly rather than
+triggering an OS OOM. Equivalent to `Cache(..., sysmem=True)` (an explicit `sysmem` or
+`sysmem_num_layers` argument on `Cache`, or `-csl` / `--cache_sysmem_layers` via `model_init`,
+overrides this variable). Ignored on dense / non-sparse cache layers.
+
+### `EXL3_SPARSE_KV_SYSMEM_LAYERS` (default: unset)
+
+Integer cap on how many eligible sparse layers (first N, skipping dense and DSA HCA layers) to
+offload to pinned system RAM: `0` disables, `-1` offloads all eligible layers, and a positive value
+`N` enables sysmem offload for up to `N` layers without needing `EXL3_SPARSE_KV_SYSMEM=1`. When set,
+takes precedence over `EXL3_SPARSE_KV_SYSMEM`; overridden by `Cache(..., sysmem=False)` or an
+explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`) argument.
+
 ### `EXL3_SDPA_PREFILL` (default: on for sm_75, off elsewhere)
 
 Prefill chunks (more than 8 query rows, causal, no sliding window, softcap or sinks) attend over a
@@ -1079,6 +1102,26 @@ hard limit when that suffices; `ulimit -l unlimited`, `LimitMEMLOCK=infinity` fo
 services) or the interpreter needs `CAP_IPC_LOCK`; this is checked before the table loads. Also
 `--ngram_lock` / `-ngl` in `model_init`-based scripts.
 
+### `EXL3_NGRAM_CACHE_MB` (default: `0` on Linux/POSIX, `256` on Windows)
+
+Default for `Config.infer_params.ngram_cache_mb`: bounded C++ RAM cache (in MiB) for a
+disk-streamed n-gram embedding table (`EXL3_NGRAM_STREAM=1`). Uses a 4-way set-associative
+LFU-victim cache with 4-bit decayed Count-Min Sketch (TinyLFU) admission so frequently used
+n-grams stay resident and resist eviction during one-off prefill scans.
+
+Defaults to `256` on Windows, where unbuffered streaming (`FILE_FLAG_NO_BUFFERING`) bypasses the
+OS file cache so every cache hit avoids a direct random NVMe read, and to `0` on Linux/POSIX,
+where warm `preadv2(RWF_NOWAIT)` / `mmap` reads from the OS page cache already match or beat the
+cache at typical steady-state hit rates (set e.g. `256` or `512` on Linux if host RAM is too
+tight to keep active table pages warm in the OS page cache).
+
+Clamped to the table's row count (switching automatically to collision-free direct indexing when
+the full table fits) and to available host memory minus `EXL3_HOST_MEM_RESERVE_MB` so it cannot
+OOM a memory-constrained host. When an auxiliary `scale` table is present, the budget is split
+proportionally between the two tables. Forwarded to the owning rank under tensor parallelism (and
+skipped on the TP coordinator during export, or when `--ngram_ram` / `--ngram_lock` holds the
+table in RAM). Set to `0` to disable explicitly on any platform.
+
 ### `EXL3_EMBED_STREAM` (default: `0`)
 
 Default for `Config.infer_params.embed_stream_from_disk`: stream the token embedding table from
@@ -1140,6 +1183,14 @@ Default for `Config.infer_params.vision_pinned`: store the vision component's li
 weights (fp16 or EXL3 trellis) in pinned host memory instead of VRAM, computing straight from
 a zero-copy device alias. Trades vision-tower speed for VRAM. Set before loading the vision
 component.
+
+### `EXL3_DFLASH2_HOST_CB` (default: `1`)
+
+Store the DFlash2 candidate selector's predecessor and successor codebooks (`[vocab, rank]`
+fp16/bf16, typically ~200–250 MiB) in pinned host RAM and serve `dflash2_selector_walk` via
+a zero-copy device alias (`pinned_cuda_view`), falling back to VRAM if pinning or mapping
+fails. The walk reads only ~60 KB per 7-token draft round (~6–15 µs at `bsz = 1`). Set to
+`0` to keep the codebooks in VRAM.
 
 ## Multi-GPU
 

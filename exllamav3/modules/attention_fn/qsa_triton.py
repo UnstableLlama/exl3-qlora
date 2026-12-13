@@ -700,6 +700,9 @@ def _qsa_union_attn_kernel(
         od1 = HD2 + od0
         q0 = tl.load(q_base + od0[None, :], mask = valid_m[:, None], other = 0.0)
         q1 = tl.load(q_base + od1[None, :], mask = valid_m[:, None], other = 0.0)
+        if QCK > 0:
+            q0 = _rot_h32(q0, h32, BM, HD2)
+            q1 = _rot_h32(q1, h32, BM, HD2)
         acc0 = tl.zeros((BM, HD2), tl.float32)
         acc1 = tl.zeros((BM, HD2), tl.float32)
     else:
@@ -728,7 +731,14 @@ def _qsa_union_attn_kernel(
         bmask = tl.load(um_base + u_off, mask = u_valid, other = 0)
         kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
 
-        if QCK > 0:
+        if SPLIT_D and QCK > 0:
+            # Each half of a packed head is a run of whole 32-value groups, so it loads as a head of
+            # its own (head_dim / 2, twice the heads per row)
+            k0 = _qc_load_kt(k_cache, k_scales, ptok, kv_head * 2, od0, kv_valid, QCK, n_kv_heads * 2, HD2, HD2)
+            scores = tl.dot(q0, k0)
+            k1 = _qc_load_kt(k_cache, k_scales, ptok, kv_head * 2 + 1, od0, kv_valid, QCK, n_kv_heads * 2, HD2, HD2)
+            scores = tl.dot(q1, k1, scores) * qk_scale_log2e
+        elif QCK > 0:
             k_tile = _qc_load_kt(
                 k_cache, k_scales, ptok, kv_head, offs_d, kv_valid,
                 QCK, n_kv_heads, head_dim, head_dim,
@@ -756,7 +766,12 @@ def _qsa_union_attn_kernel(
         l = l * alpha + tl.sum(p, axis = 1)
         ph = p.to(tl.float16)
 
-        if QCV > 0:
+        if SPLIT_D and QCV > 0:
+            v0 = _qc_load_v(v_cache, v_scales, ptok, kv_head * 2, od0, kv_valid, QCV, n_kv_heads * 2, HD2, HD2)
+            acc0 = tl.dot(ph, v0, acc0 * alpha[:, None])
+            v1 = _qc_load_v(v_cache, v_scales, ptok, kv_head * 2 + 1, od0, kv_valid, QCV, n_kv_heads * 2, HD2, HD2)
+            acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
+        elif QCV > 0:
             v_tile = _qc_load_v(
                 v_cache, v_scales, ptok, kv_head, offs_d, kv_valid,
                 QCV, n_kv_heads, head_dim, head_dim,
@@ -775,8 +790,13 @@ def _qsa_union_attn_kernel(
     denom = tl.where(l == 0.0, 1.0, l)
     o_base = o + (q_row[:, None].to(tl.int64) * n_q_heads + q_head[:, None]) * head_dim
     if SPLIT_D:
-        tl.store(o_base + od0[None, :], (acc0 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
-        tl.store(o_base + od1[None, :], (acc1 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
+        o0 = (acc0 / denom[:, None]).to(tl.float16)
+        o1 = (acc1 / denom[:, None]).to(tl.float16)
+        if QCV > 0:
+            o0 = _rot_h32(o0, h32, BM, HD2)
+            o1 = _rot_h32(o1, h32, BM, HD2)
+        tl.store(o_base + od0[None, :], o0, mask = valid_m[:, None])
+        tl.store(o_base + od1[None, :], o1, mask = valid_m[:, None])
     else:
         o_tile = (acc / denom[:, None]).to(tl.float16)
         if QCV > 0:
@@ -827,6 +847,7 @@ def qsa_sparse_attend_union(
     out: torch.Tensor | None = None,
     qc: tuple | None = None,
     n_kv_heads: int | None = None,
+    stage_unique: bool = False,
 ) -> torch.Tensor:
     """Exact union-grouped QSA sparse attention for one sequence of R consecutive query rows.
     qc: optional (k_scales, v_scales, k_bits, v_bits) for online dequantization of packed pages."""
@@ -864,9 +885,21 @@ def qsa_sparse_attend_union(
     union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
     is_quant = k_bits > 0 or v_bits > 0
-    split_d = (hd >= 256) and not is_quant
+    # Quantized K/V take the split-head path as well (bit-identical to the full-head one). Tile order
+    # differs by architecture: gfx12 (RDNA4) needs BN=16 to avoid register spilling (78 ms -> 15 ms on
+    # R9700), gfx11 (RDNA3, 7900 XTX) is fastest at BN=64 (23-27 ms -> 10.8 ms), and CUDA (RTX 3090 /
+    # PRO 6000) regresses at BN=16 and wins cleanly at BN=32 (+37-60% over full-head).
+    split_d = hd >= 256
     if ROCM:
-        bn_cands = [(64, 4, 1), (32, 4, 1), (16, 4, 1)] if is_quant else [(64, 4, 1), (32, 4, 1)]
+        if is_quant:
+            if device_capability(dev)[0] >= 12:
+                bn_cands = [(16, 4, 1), (32, 4, 1), (64, 4, 1)]
+            else:
+                bn_cands = [(64, 4, 1), (32, 4, 1), (16, 4, 1)]
+        else:
+            bn_cands = [(64, 4, 1), (32, 4, 1)]
+    elif split_d and is_quant:
+        bn_cands = [(32, 4, 1), (64, 4, 1), (32, 4, 2), (16, 4, 1)]
     elif split_d and device_capability(dev) == (12, 1):
         # GB10: the narrow kv tile at 4 warps is the fastest at every context length
         bn_cands = [(32, 4, 1), (128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2)]
@@ -891,6 +924,28 @@ def qsa_sparse_attend_union(
             CR = cr, page_size = ps, PAGED = 1 if paged else 0, BC = 256,
             num_warps = 4,
         )
+        if stage_unique and paged:
+            # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by
+            # any query group in this chunk once into contiguous VRAM, then remap union_phys to it.
+            # union_blks keeps the original logical block ids so the tail causality check holds.
+            any_blk = (bitmap.view(torch.uint8)[:, :nb] != 0).any(dim = 0)
+            uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
+            u_cnt = int(uniq_blks.numel())
+            if u_cnt > 0:
+                bpp = ps // cr
+                phys_blk = block_table[uniq_blks // bpp].long() * bpp + (uniq_blks % bpp).long()
+                if is_quant:
+                    k = k.view(-1, cr, k.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k.shape[-1])
+                    v = v.view(-1, cr, v.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v.shape[-1])
+                    k_scales = k_scales.view(-1, cr, k_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k_scales.shape[-1])
+                    v_scales = v_scales.view(-1, cr, v_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v_scales.shape[-1])
+                else:
+                    k = k.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                    v = v.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                remap = torch.empty((nb,), dtype = torch.int32, device = dev)
+                remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
+                union_phys = remap[union_blks.clamp(0, nb - 1)]
+                kv_rows = u_cnt * cr
         pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
         block_blks, nw, ns = pick_config(
             dev, "qsa_union_attn", pick_key, cands,
