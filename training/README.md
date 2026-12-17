@@ -196,6 +196,78 @@ python training/qlora_infer_native.py --model /path/to/exl3-model --adapter out/
   for server backends (e.g. tabbyAPI's `backends/exllamav3/model.py`); the
   `[integration]`-marked lines are the complete glue. CPU-tested in
   `tests/test_realtime.py`.
+  **Head-only training, and the inference CPU expert offload.** With an empty
+  `--targets` nothing in the trunk trains and it becomes a frozen feature
+  extractor (no checkpointing, no backward through the blocks) for whichever
+  head does: `--lora-head` (`RealtimeConfig.lora_head`) puts a low-rank
+  adapter on the LM output head, pushed into the head's runtime LoRA slot
+  after every ingest so generation follows; `--mtp --mtp-targets [LEAF ...]`
+  (`train_mtp` + `RealtimeQLoRA(..., mtp_model=draft_model)`) adapts the MTP
+  draft head the generator speculates with, which then stays in VRAM during
+  ingests instead of being parked. Both can be on at once, and either can
+  ride next to ordinary trunk targets. `--serving-trunk` (`serving_trunk`,
+  head-only runs only) goes one step further and takes the trunk's final-norm
+  state from the *inference* forward (`backbone.serving_final_state`, the
+  export hook the generator's MTP draft wiring already reads) instead of the
+  differentiable one. That is the only trunk forward that runs on a model
+  loaded with `EXL3_MOE_CPU_OFFLOAD` / `EXL3_MOE_CPU_SPLIT` -- the offloaded
+  experts are neither differentiable nor on the GPU, and a head-only run
+  needs neither -- so this is how realtime training works on a CPU-offloaded
+  MoE:
+  ```
+  EXL3_MOE_CPU_SPLIT=96 python training/realtime_chat.py --model M \
+      --targets --lora-head --serving-trunk
+  ```
+  Limits: SFT samples only while a head trains (the preference objectives
+  score through the frozen head), text only and unpacked under
+  `--serving-trunk`, no decoder without a final RMSNorm there
+  (Qwen3.8-Flash-Next's stream-stack mixer), and the trained MTP head itself
+  must be GPU-resident. A fully trained head (`train_head`) has no runtime
+  form and is not offered on the realtime path. CPU-tested in
+  `tests/test_serving_trunk.py`: loss and head gradients through the serving
+  route equal the native route's on the same batch (exactly with an fp32
+  state, to rounding with the hook's fp16 one), against a plain-torch
+  stand-in for `Model.forward`. **Not yet box-validated** -- the real
+  inference forward needs the compiled extension; the on-box gate is a
+  same-batch loss comparison of `serving_trunk` on/off on a resident load,
+  then one ingest on a CPU-offloaded one. Head-only runs also skip main
+  trunk KV-cache invalidation on adapter updates (so with
+  `--no-cache-offload` / `offload_cache_when_training=False`, prefix-cached
+  pages survive ingests untouched).
+  **Continual MTP adaptation & idle EXL3 baking (`ContinualMTP`, `bake_mtp`).**
+  An MTP draft head can continuously adapt to live serving traffic with zero
+  output-quality risk (speculative decoding verifies every drafted token) and
+  periodically bake its adapter back into EXL3 weights so inference runs
+  pure native kernels with zero runtime LoRA overhead:
+  - *Drop-in generator capture (`exllamav3.training.ContinualMTP`):*
+    `cmtp.attach_generator(generator)` installs a lightweight observer on
+    `Generator` (no-op when unset, zero host-side state plumbing) that taps
+    each completed generation's tokens, assistant-only mask, cached
+    `trunk_hidden` (`export_states`, skipping the trunk completely during
+    idle training), optional top-K target logits (`capture_topk` for
+    streaming full-vocab-normalized KL distillation via
+    `fused_linear_topk_kl` / `fused_linear_topk_kl_vocab_chunked`), and
+    per-job draft acceptance stats. Long (50k+) agentic sessions are
+    automatically tail-cropped to `max_window_tokens` while keeping full-50k
+    trunk representations inside `trunk_hidden`; turns sit in a byte-bounded
+    host-RAM ring buffer with rejection-weighted replay.
+  - *ReLoRA-style idle baking (`rt.bake_mtp()` / `exllamav3.training.mtp_bake`):*
+    Merges adapted MTP LoRA deltas into clean fp32 host-RAM masters (never
+    re-quantizing a previously baked quant, eliminating generational drift;
+    persisted as `mtp_master.safetensors`), quantizes them with EXL3's
+    calibration-free trellis encoder (`quantize_exl3`), writes an atomic
+    standalone `mtp.safetensors` overlay, hot-swaps `draft_model` in VRAM
+    (rebuilding all C++ `BC_*` handles), resets MTP LoRA weights + Adam
+    moments, and clears MTP runtime LoRA slots. On restart, call
+    `load_baked_mtp(config, path)` before `draft_model.load(...)`.
+  - *Self-stabilizing idle hook:* `cmtp.step_idle()` runs an idle training
+    burst, auto-bakes every `bake_every_steps`, and monitors post-bake
+    rolling acceptance rate via `MTPAcceptanceWatchdog` — automatically
+    calling `rt.rollback_mtp()` (to the previous overlay or bit-exact base
+    shards) if acceptance regresses. Demo flags on `realtime_chat.py`:
+    `--continual-mtp`, `--mtp-capture-topk K`, `--mtp-bake-dir DIR`,
+    `--mtp-overlay PATH`, and `/mtp-idle`, `/bake-mtp`, `/rollback-mtp`.
+    CPU-tested in `tests/test_continual_mtp.py` (**not yet GPU box-validated**).
 - `qlora_validate_native.py` — the correctness gates: compares the
   differentiable training forward against exllamav3's own inference forward.
   Run this FIRST on any new model/architecture.
@@ -460,7 +532,8 @@ acceptance rate drifts down; `--mtp-targets` retrains it.
   Qwen3.5/3.6 head (two pre-fc norms + `fc` over `[embedding | trunk state]`,
   N TransformerBlocks, final norm); the DeepSeek/GLM pre-norm-residual heads
   and the Qwen3.8 hyper-connection head are rejected loudly. Not wired into
-  the DDP / preference / EBFT trainers or the realtime coordinator; not
+  the DDP / preference / EBFT trainers; the realtime coordinator trains it
+  through `train_mtp` (see `realtime_chat.py` above). Not
   combinable with `--vision` image batches. **Not yet box-validated** -- the
   CPU test (`tests/test_native_llama.py`) checks the forward against an
   independent reference, the `--check-mtp` gate is the on-box proof.
