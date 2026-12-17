@@ -167,6 +167,18 @@ class LoRA:
         if model.modules_dict is None:
             model.modules_dict = {m.key: m for m in model}
 
+        # Fallback suffix map keyed by ".layers.<rest>" -> unique Linear, so text-only PEFT
+        # adapters (model.layers.*) match VL checkpoints (model.language_model.layers.*) and
+        # vice versa when direct suffix matching misses.
+        layers_suffix_map: dict[str, tuple[str, Linear] | None] = {}
+        for mkey, mod in model.modules_dict.items():
+            if not isinstance(mod, Linear):
+                continue
+            idx = mkey.find(".layers.")
+            if idx >= 0:
+                suf = mkey[idx + 1:]
+                layers_suffix_map[suf] = None if suf in layers_suffix_map else (mkey, mod)
+
         # Load per-linear LoRA weights, if present. Native QLoRA can also save
         # module-only adapters (--targets [] with --lora-head/--lora-embed or
         # --train-head/--train-embeddings); those are loaded below from their
@@ -207,6 +219,13 @@ class LoRA:
                     break
 
             if target is None:
+                lidx = full_path.find(".layers.")
+                if lidx >= 0:
+                    match = layers_suffix_map.get(full_path[lidx + 1:])
+                    if match is not None:
+                        module_key, target = match
+
+            if target is None:
                 skipped_keys.append(key)
                 continue
 
@@ -215,23 +234,27 @@ class LoRA:
                 tp_skipped.append(key)
                 continue
 
-            if tensor.dtype in (torch.bfloat16, torch.float32):
-                tensor = tensor.to(torch.float16)
-
             # PEFT stores lora_A as [rank, in_features] and
             # lora_B as [out_features, rank].
             # A is kept as is: the python path computes x @ A.T @ B (a free
             # transposed view) and the graph kernels read A as (rank, in).
-            # B is transposed to [rank, out_features] and pre-scaled. The
+            # B is transposed to [rank, out_features] and pre-scaled (in fp32 before
+            # casting to fp16 so small/large scales don't underflow or overflow). The
             # module's rank is the tensor's own leading dim (post-transpose
             # [r, out]), NOT config r: a rank_pattern adapter (e.g. smaller
             # rank on MoE routed experts) has per-module ranks, and
             # alpha_pattern can override alpha per module.
             if lora_half == "lora_B":
-                tensor = tensor.T.contiguous()
-                scaling = self._module_scaling(full_path, tensor.shape[0])
+                scaling = self._module_scaling(full_path, tensor.shape[1])
                 if scaling != 1.0:
-                    tensor.mul_(scaling)
+                    tensor = tensor.float().mul_(scaling)
+                if tensor.dtype in (torch.bfloat16, torch.float32):
+                    tensor = tensor.to(torch.float16)
+                tensor = tensor.T.contiguous()
+            else:
+                if tensor.dtype in (torch.bfloat16, torch.float32):
+                    tensor = tensor.to(torch.float16)
+                tensor = tensor.contiguous()
 
             # Pad to match target dimensions (quantized layers may pad features to multiples of block size)
             if lora_half == "lora_A" and tensor.shape[1] < target.in_features:
@@ -250,10 +273,12 @@ class LoRA:
                 target.lora_a_tensors[self] = tensor
             else:
                 target.lora_b_tensors[self] = tensor
-            bump_runtime_lora_epoch()
 
             self.target_modules[module_key] = target
             loaded += 1
+
+        if loaded:
+            bump_runtime_lora_epoch()
 
         print(
             f" -- LoRA '{self.name}': loaded {loaded} tensors "

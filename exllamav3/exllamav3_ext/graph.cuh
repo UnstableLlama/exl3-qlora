@@ -152,9 +152,15 @@ public:
     void capture_end();
     // Best effort, no throwing. Call on the thread/device that began capture.
     void capture_abort() noexcept;
-    // Drop a graph captured before the current structure epoch so the owner re-records it (its
-    // first run after this is eager again). Returns true when the graph was dropped
-    bool refresh();
+    // Drop a graph captured (or warmed up) before the current structure epoch so the owner
+    // re-warms and re-records it. Fast path is a single inline integer compare when no adapter
+    // has changed. Returns true when the graph was invalidated
+    inline bool refresh()
+    {
+        if (captured_epoch == structure_epoch) return false;
+        return refresh_slow();
+    }
+    bool refresh_slow();
 
     void record_param(void* kernel, int param_id, int param_offset, int size = 8);
     void launch(std::vector<PPTR> params, cudaStream_t stream);

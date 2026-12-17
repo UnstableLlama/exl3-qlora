@@ -23,13 +23,20 @@ struct BC_LoRA
     at::Tensor t;
 
     // Attach (both given) or detach (both nullopt); K and N are the owner's padded in/out widths.
-    // Bumps the graph structure epoch so every captured graph re-records on its next run
+    // Bumps the graph structure epoch so every captured graph re-records on its next run. The
+    // rank intermediate t is allocated lazily on the first eager gr() call so non-graphed linears
+    // (routed MoE experts, lm_head) never hold unused scratch
     void set(c10::optional<at::Tensor> a_, c10::optional<at::Tensor> b_, int64_t K, int64_t N, const at::Device& device);
-    bool has() const { return a.has_value(); }
+    inline bool has() const { return a.has_value(); }
     // y += (x @ A) @ B; no-op without an adapter. x (.., K) half, y (.., N) half or fp32
     void gr(const at::Tensor& x, at::Tensor& y, Graph* graph);
-    // The replay patches for gr()'s nodes, in recording order; nothing without an adapter
-    void args(std::vector<PPTR>& params, void* x, void* y) const;
+    // The replay patches for gr()'s nodes, in recording order; inline no-op without an adapter
+    inline void args(std::vector<PPTR>& params, void* x, void* y) const
+    {
+        if (!a) return;
+        params.emplace_back(GP_lora_x, x);
+        params.emplace_back(GP_lora_y, y);
+    }
 };
 
 struct BC_LinearFP16
@@ -53,10 +60,10 @@ struct BC_LinearFP16
 
     void set_lora(c10::optional<at::Tensor> a, c10::optional<at::Tensor> b)
         { lora.set(std::move(a), std::move(b), weight.size(0), weight.size(1), weight.device()); }
-    bool has_lora() const { return lora.has(); }
-    void lora_gr(const at::Tensor& x, at::Tensor& y, Graph* graph) { lora.gr(x, y, graph); }
+    inline bool has_lora() const { return lora.has(); }
+    inline void lora_gr(const at::Tensor& x, at::Tensor& y, Graph* graph) { if (lora.has()) lora.gr(x, y, graph); }
     void run_lora(const at::Tensor& x, at::Tensor& y) { lora.gr(x, y, nullptr); }
-    void lora_args(std::vector<PPTR>& params, void* x, void* y) const { lora.args(params, x, y); }
+    inline void lora_args(std::vector<PPTR>& params, void* x, void* y) const { lora.args(params, x, y); }
 };
 
 struct BC_LinearEXL3
@@ -100,8 +107,8 @@ struct BC_LinearEXL3
 
     void set_lora(c10::optional<at::Tensor> a, c10::optional<at::Tensor> b)
         { lora.set(std::move(a), std::move(b), trellis.size(0) * 16, trellis.size(1) * 16, trellis.device()); }
-    bool has_lora() const { return lora.has(); }
-    void lora_gr(const at::Tensor& x, at::Tensor& y, Graph* graph) { lora.gr(x, y, graph); }
+    inline bool has_lora() const { return lora.has(); }
+    inline void lora_gr(const at::Tensor& x, at::Tensor& y, Graph* graph) { if (lora.has()) lora.gr(x, y, graph); }
     void run_lora(const at::Tensor& x, at::Tensor& y) { lora.gr(x, y, nullptr); }
-    void lora_args(std::vector<PPTR>& params, void* x, void* y) const { lora.args(params, x, y); }
+    inline void lora_args(std::vector<PPTR>& params, void* x, void* y) const { lora.args(params, x, y); }
 };

@@ -98,6 +98,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 import torch
 import torch.nn as nn
 
@@ -111,6 +113,7 @@ from .expert_bank import build_bank
 from .fused_ce import (
     fused_linear_cross_entropy, fused_linear_cross_entropy_vocab_chunked,
     fused_linear_topk_kl, fused_linear_topk_kl_vocab_chunked,
+    trainable_head_cross_entropy,
     DEFAULT_CHUNK, DEFAULT_VOCAB_CHUNK, IGNORE_INDEX,
 )
 from .gdn import (
@@ -387,6 +390,16 @@ def _lr_group_module_match(key: str, modules) -> bool:
     return False
 
 
+def _lr_spec_list(val) -> list:
+    """Normalize a ``modules`` / ``layers`` selector value to a list without
+    treating scalar ``0`` as falsy/empty (R2-26 / R3-45)."""
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        return list(val)
+    return [val]
+
+
 def parse_lr_group_specs(specs):
     """Parse ``--lr-groups`` entries into the dict form ``NativeLlamaQLoRA.param_groups``
     takes (``{"name", "lr" | "lr_mul", "modules": [...], "layers": [...]}``).
@@ -408,6 +421,12 @@ def parse_lr_group_specs(specs):
             d = json.loads(s)
             if not isinstance(d, dict):
                 raise ValueError(f"--lr-groups entry {i}: expected a JSON object, got {s!r}")
+            # Normalize scalar selectors (e.g. layers: 0 or modules: "q_proj")
+            # up front so logging and matching see identical list forms.
+            if "modules" in d and d["modules"] is not None:
+                d["modules"] = _lr_spec_list(d["modules"])
+            if "layers" in d and d["layers"] is not None:
+                d["layers"] = _lr_spec_list(d["layers"])
             out.append(d)
             continue
         parts = s.split(":", 2)
@@ -444,9 +463,11 @@ def describe_lr_groups(groups) -> str:
     parts = []
     for g in groups:
         lr = f"{g['lr']:.2e}" if "lr" in g else f"x{g['lr_mul']:g}"
-        sel = ",".join(list(map(str, g.get("modules") or [])) +
+        mods = _lr_spec_list(g.get("modules"))
+        lays = _lr_spec_list(g.get("layers"))
+        sel = ",".join(list(map(str, mods)) +
                        [f"L{x}" if not str(x).endswith("_attention") else str(x)
-                        for x in (g.get("layers") or [])])
+                        for x in lays])
         parts.append(f"{g.get('name', '?')}={lr}[{sel}]")
     return " ".join(parts)
 
@@ -491,8 +512,8 @@ def resolve_lr_groups(wrappers, block_meta, specs: list[dict], base_lr: float,
     for si, spec in enumerate(specs):
         if not isinstance(spec, dict):
             raise ValueError(f"lr_groups entry {si} must be a mapping, got {spec!r}")
-        modules = spec.get("modules") or []
-        layers = spec.get("layers") or []
+        modules = _lr_spec_list(spec.get("modules"))
+        layers = _lr_spec_list(spec.get("layers"))
         if isinstance(modules, str):
             modules = [modules]
         if isinstance(layers, (str, int)):
@@ -656,9 +677,16 @@ class DiffLinear(nn.Module):
     qa_state = None       # shared {"tick", "seed"} dict owned by the net
     qa_layer_id = 0       # stable per-layer seed offset
 
-    # LoRA-branch dropout (PEFT's lora_dropout). Class default so headless
-    # instances and pre-feature checkpoints behave exactly as before.
-    lora_drop = None
+    # Padding / output-trimming defaults so headless instances (built via
+    # __new__) behave as unpadded, untrimmed linears (M07).
+    trim_padded_out = False
+    out_real = None
+
+    # NOTE: Do NOT define a class attribute `lora_drop = None` here! Assigning
+    # `self.lora_drop = nn.Dropout(...)` registers it in `self._modules`, NOT
+    # `self.__dict__`, so a class attribute would shadow `_modules["lora_drop"]`
+    # and silently disable LoRA dropout (R2-02). Initialized per-instance in
+    # __init__; readers use getattr(self, "lora_drop", None) for headless mocks.
 
     # Whether the frozen Linear's bias enters the forward. Class default so
     # headless instances behave as before. False on MoE ROUTERS: the inference
@@ -690,6 +718,17 @@ class DiffLinear(nn.Module):
         self.r = r
         self.lora_alpha = float(alpha)
         self.use_rslora = use_rslora
+        # Record real (unpadded) widths and output-trimming for BOTH adapted
+        # (r > 0) and frozen (r == 0) linears so forward matches Linear.forward
+        # on padded dimensions (M07).
+        self.in_real, self.out_real = lora_pad_bounds(
+            linear, self.in_features, self.out_features)
+        self.has_padding = (self.in_real < self.in_features
+                            or self.out_real < self.out_features)
+        self.trim_padded_out = bool(getattr(linear, "trim_padded_out", False))
+        # PEFT-style lora_dropout: initialized per-instance (never as a class
+        # attribute, which would shadow _modules["lora_drop"]).
+        self.lora_drop = None
 
         if r > 0:
             denom = (r ** 0.5) if use_rslora else r
@@ -706,10 +745,6 @@ class DiffLinear(nn.Module):
             # exactly zero (zeroed here, gradient-masked for the whole run,
             # asserted at save -- see lora_pad_bounds). Unpadded layers pay
             # nothing: no hook, no mask.
-            self.in_real, self.out_real = lora_pad_bounds(
-                linear, self.in_features, self.out_features)
-            self.has_padding = (self.in_real < self.in_features
-                                or self.out_real < self.out_features)
             if self.has_padding:
                 zero_lora_padding_(self.lora_a, self.lora_b,
                                    self.in_real, self.out_real, count=False)
@@ -718,13 +753,12 @@ class DiffLinear(nn.Module):
             # PEFT-style lora_dropout: dropout on the LoRA branch's input only,
             # the frozen base path always sees the undropped x. Train-time only
             # (nn.Dropout is identity in eval; forward also gates on training).
-            self.lora_drop = nn.Dropout(dropout) if dropout > 0.0 else None
+            if dropout > 0.0:
+                self.lora_drop = nn.Dropout(dropout)
         else:
             self.scale = 1.0
             self.register_parameter("lora_a", None)
             self.register_parameter("lora_b", None)
-            self.in_real, self.out_real = self.in_features, self.out_features
-            self.has_padding = False
 
         # Frozen PiSSA offset (see lora_init): when set, the frozen weight is
         # served as W_q - scale·(a0@b0), realizing the PiSSA residual base
@@ -846,12 +880,28 @@ class DiffLinear(nn.Module):
         """The LoRA branch on the DROPPED input, through plain autograd
         (grads reach the fp32 masters through the .to casts, same as the
         fused Functions' cast-back)."""
+        dropped = self.lora_drop(xc)
+        if xc.dtype == torch.float16:
+            # Avoid fp16 pre-scale overflow in low-rank matmuls / backward (M05).
+            a = self.lora_a.to(torch.float32)
+            b = self.lora_b.to(torch.float32)
+            return (self.scale * ((dropped.to(torch.float32) @ a) @ b)).to(xc.dtype)
         a = self.lora_a.to(xc.dtype)
         b = self.lora_b.to(xc.dtype)
-        return self.scale * ((self.lora_drop(xc) @ a) @ b)
+        return self.scale * ((dropped @ a) @ b)
+
+    def _maybe_trim_out(self, y: torch.Tensor) -> torch.Tensor:
+        if (self.trim_padded_out and self.out_real is not None
+                and self.out_real < self.out_features):
+            return y[..., :self.out_real].contiguous()
+        return y
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xc = x.to(self.compute_dtype)
+        # Match Linear.forward (M07): zero-extend inputs narrower than the
+        # padded weight width (e.g. hidden_size not divisible by pad_to=128).
+        if xc.shape[-1] < self.in_features:
+            xc = F.pad(xc, (0, self.in_features - xc.shape[-1]))
 
         # lora_dropout: the fused Functions share ONE input between the frozen
         # base matmul and the LoRA branch, but PEFT dropout must hit only the
@@ -862,7 +912,8 @@ class DiffLinear(nn.Module):
         # path, so parity/gradcheck numerics are untouched. Incompatible with
         # quant_aware=ste (rejected at configure time): ste's closure relies
         # on the un-dropped branch cancelling its -delta term.
-        drop_lora = (self.lora_drop is not None and self.training
+        lora_drop = getattr(self, "lora_drop", None)
+        drop_lora = (lora_drop is not None and self.training
                      and self.adapter_enabled and self.lora_a is not None)
 
         # Fast path (audit A1): trellis inner + activation-side transforms.
@@ -877,31 +928,34 @@ class DiffLinear(nn.Module):
             bias = self._bias()
             if not self.adapter_enabled:
                 # Reference view: pure frozen base -- no LoRA, no pissa offset.
-                return EXL3LoRAHadFunction.apply(
+                y = EXL3LoRAHadFunction.apply(
                     xc, None, None, bias, 1.0,
                     inner_fn, suh, svh, had, None, None, 1.0)
+                return self._maybe_trim_out(y)
             if drop_lora:
                 y = EXL3LoRAHadFunction.apply(
                     xc, None, None, bias, 1.0,
                     inner_fn, suh, svh, had,
                     self.init_a0, self.init_b0, self.scale)
-                return y + self._lora_drop_term(xc)
-            return EXL3LoRAHadFunction.apply(
+                return self._maybe_trim_out(y + self._lora_drop_term(xc))
+            y = EXL3LoRAHadFunction.apply(
                 xc, self.lora_a, self.lora_b, bias, self.scale,
                 inner_fn, suh, svh, had,
                 # PiSSA residual base as a low-rank activation term instead of
                 # the per-reconstruction full-weight addmm of _weight_closure.
                 self.init_a0, self.init_b0, self.scale)
+            return self._maybe_trim_out(y)
 
         if not self.adapter_enabled:
             # Reference view: pure frozen base -- no LoRA term, no pissa offset
             # (backbone.frozen_weight_closure directly, bypassing the residual).
-            return EXL3LoRAFunction.apply(
+            y = EXL3LoRAFunction.apply(
                 xc, None, None,
                 self._bias(),
                 1.0,
                 backbone.frozen_weight_closure(self.linear, self.compute_dtype),
             )
+            return self._maybe_trim_out(y)
         if drop_lora:
             # Closure includes the pissa residual and any quant-aware NOISE
             # perturbation; only the trainable low-rank term moves outside.
@@ -911,13 +965,14 @@ class DiffLinear(nn.Module):
                 1.0,
                 self._weight_closure_qa(),
             )
-            return y + self._lora_drop_term(xc)
-        return EXL3LoRAFunction.apply(
+            return self._maybe_trim_out(y + self._lora_drop_term(xc))
+        y = EXL3LoRAFunction.apply(
             xc, self.lora_a, self.lora_b,
             self._bias(),
             self.scale,
             self._weight_closure_qa(),
         )
+        return self._maybe_trim_out(y)
 
     def _bias(self):
         if not self.use_bias:
@@ -925,10 +980,11 @@ class DiffLinear(nn.Module):
         return backbone.frozen_bias(self.linear, self.compute_dtype)
 
     def extra_repr(self) -> str:
+        ld = getattr(self, "lora_drop", None)
         return (f"key={self.key}, in={self.in_features}, out={self.out_features}, "
                 f"r={self.r}, compute_dtype={self.compute_dtype}"
                 f"{', pissa_offset' if self.init_a0 is not None else ''}"
-                f"{f', dropout={self.lora_drop.p}' if self.lora_drop is not None else ''}")
+                f"{f', dropout={ld.p}' if ld is not None else ''}")
 
 
 class NativeLlamaQLoRA(nn.Module):
@@ -1745,20 +1801,35 @@ class NativeLlamaQLoRA(nn.Module):
             getattr(getattr(model, "config", None), "tie_word_embeddings", False))
         self.embed_weight = None    # [vocab, hidden], trainable, or None
         self.head_weight = None     # [hidden, vocab], trainable, or None
+        self._tied_embed_head = False
 
-        # The base embedding is often loaded on CPU (prefer_cpu); put the trainable
-        # copies on the GPU compute devices so training isn't bottlenecked on a CPU
-        # optimizer / matmul. First-block device for the input embedding, head
-        # device for the output projection (identical under single-device / DDP).
-        # Reconstruct in fp32, then cast to the chosen master dtype.
-        if self.train_embeddings:
+        # R2-30: align tied train_embeddings / train_head with documented HF
+        # semantics: on a tie_word_embeddings base, requesting either
+        # --train-embeddings or --train-head trains ONE shared parameter
+        # (self.embed_weight) used for BOTH input lookup and LM head projection
+        # (unless lora_embed/lora_head explicitly separates one side).
+        if (self.tie_word_embeddings and (self.train_embeddings or self.train_head)
+                and not (lora_embed or lora_head)):
             w = backbone.embed_weight(self.embed).detach().to(torch.float32)   # [V, d]
             self.embed_weight = nn.Parameter(
                 w.clone().to(self._block_devices[0]).to(modules_to_save_dtype))
-        if self.train_head:
-            hw = backbone.head_weight_closure(self.lm_head)().detach().to(torch.float32)  # [d, V]
-            self.head_weight = nn.Parameter(
-                hw.clone().to(self._head_device).to(modules_to_save_dtype))
+            self.train_embeddings = True
+            self.train_head = True
+            self._tied_embed_head = True
+        else:
+            # The base embedding is often loaded on CPU (prefer_cpu); put the trainable
+            # copies on the GPU compute devices so training isn't bottlenecked on a CPU
+            # optimizer / matmul. First-block device for the input embedding, head
+            # device for the output projection (identical under single-device / DDP).
+            # Reconstruct in fp32, then cast to the chosen master dtype.
+            if self.train_embeddings:
+                w = backbone.embed_weight(self.embed).detach().to(torch.float32)   # [V, d]
+                self.embed_weight = nn.Parameter(
+                    w.clone().to(self._block_devices[0]).to(modules_to_save_dtype))
+            if self.train_head:
+                hw = backbone.head_weight_closure(self.lm_head)().detach().to(torch.float32)  # [d, V]
+                self.head_weight = nn.Parameter(
+                    hw.clone().to(self._head_device).to(modules_to_save_dtype))
 
         # --- optional LoRA on the embedding / LM head (the low-rank alternative
         # to fully training them above) ---------------------------------------
@@ -2548,7 +2619,15 @@ class NativeLlamaQLoRA(nn.Module):
             # raw affinities normalized over the selected set (+1e-20) and
             # scaled by routed_scaling_factor. Differentiable through the
             # affinities; the selection is piecewise-constant / fixed.
-            scores = F.softplus(logits).sqrt()                  # [nt, E] >=fp32
+            # Asymptotically exact tail branch avoids 0 * inf = NaN in sqrt
+            # backward when F.softplus(z) underflows to 0 on very negative
+            # unselected router logits (M08): for z < -40, sqrt(log(1+e^z)) ==
+            # exp(0.5 * z) to full float64 precision with finite derivative.
+            scores = torch.where(
+                logits < -40.0,
+                torch.exp(0.5 * logits.clamp_max(-40.0)),
+                torch.sqrt(F.softplus(logits.clamp_min(-40.0))),
+            )                                                   # [nt, E] >=fp32
             if rtype == "sqrtsp_hash":
                 assert input_ids is not None, \
                     "sqrtsp_hash (DeepSeek-V4 hash-MoE) routing needs the input ids"
@@ -3134,38 +3213,53 @@ class NativeLlamaQLoRA(nn.Module):
             raise ValueError("forward(mtp=True) but no MTP head is attached")
         if mtp and mm is not None:
             raise ValueError("MTP head training is not supported on image batches (mm)")
-        if trunk_hidden is not None:
-            if mm is not None:
-                raise ValueError("trunk_hidden is not supported on image batches (mm)")
-            if self.trunk_needs_grad():
-                raise ValueError(
-                    "trunk_hidden cannot be used while the trunk trains "
-                    "(target_modules / embeddings need gradients through the trunk)")
-            with torch.no_grad():
-                hidden, ctx = self._build_trunk_ctx_from_state(
-                    input_ids, trunk_hidden, attention_mask, position_ids, seg_ids)
-        elif getattr(self, "serving_trunk", False):
-            # Head-only over the inference forward: the trunk state comes from
-            # model.forward (frozen by construction -- no trunk entries exist).
-            with torch.no_grad():
-                hidden, ctx = self._forward_trunk_serving(
-                    input_ids, attention_mask, position_ids, seg_ids, mm)
-        else:
-            # The trunk is a frozen feature extractor -- no checkpointing, no
-            # saved activations, no block recompute in backward -- when nothing
-            # in or upstream of it trains: the MTP head alone, or the LM head
-            # alone (lora_head / train_head), or both. The head's own gradient
-            # needs only the VALUE of the final-norm state.
-            frozen = ((mtp and not self.trunk_trainable())
-                      or (not self.trunk_needs_grad()
-                          and (self.head_trainable() or mtp)))
-            trunk_grad = torch.is_grad_enabled() and not frozen
-            with torch.set_grad_enabled(trunk_grad):
-                hidden, ctx = self._forward_trunk(input_ids, attention_mask, position_ids,
-                                                  seg_ids, mm)
-        if not mtp:
-            return hidden
-        return hidden, self._forward_mtp(input_ids, ctx)
+        # R2-21: advance quant-aware noise tick BEFORE entering frozen-trunk
+        # no_grad (so stage-2 --freeze-trunk MTP runs draw fresh noise per
+        # micro-batch), and capture an immutable qa_tick to pin across both
+        # forward and checkpoint recomputation.
+        qa_state = getattr(self, "_qa_state", None)
+        qa_tick: Optional[int] = None
+        if qa_state is not None:
+            if self.training and torch.is_grad_enabled() and not self._adapters_off:
+                qa_state["tick"] += 1
+            qa_tick = int(qa_state["tick"])
+        with _qa.pin_qa_tick(qa_state, qa_tick):
+            if trunk_hidden is not None:
+                if mm is not None:
+                    raise ValueError("trunk_hidden is not supported on image batches (mm)")
+                if self.trunk_needs_grad():
+                    raise ValueError(
+                        "trunk_hidden cannot be used while the trunk trains "
+                        "(target_modules / embeddings need gradients through the trunk)")
+                with torch.no_grad():
+                    hidden, ctx = self._build_trunk_ctx_from_state(
+                        input_ids, trunk_hidden, attention_mask, position_ids, seg_ids)
+                ctx.setdefault("qa_tick", qa_tick)
+            elif getattr(self, "serving_trunk", False):
+                # Head-only over the inference forward: the trunk state comes from
+                # model.forward (frozen by construction -- no trunk entries exist).
+                with torch.no_grad():
+                    hidden, ctx = self._forward_trunk_serving(
+                        input_ids, attention_mask, position_ids, seg_ids, mm)
+                ctx.setdefault("qa_tick", qa_tick)
+            else:
+                # The trunk is a frozen feature extractor -- no checkpointing, no
+                # saved activations, no block recompute in backward -- when nothing
+                # in or upstream of it trains: the MTP head alone, or the LM head
+                # alone (lora_head / train_head), or both. The head's own gradient
+                # needs only the VALUE of the final-norm state.
+                frozen = ((mtp and not self.trunk_trainable())
+                          or (not self.trunk_needs_grad()
+                              and (self.head_trainable() or mtp)))
+                trunk_grad = torch.is_grad_enabled() and not frozen
+                with torch.set_grad_enabled(trunk_grad):
+                    hidden, ctx = self._forward_trunk(
+                        input_ids, attention_mask, position_ids, seg_ids, mm,
+                        qa_tick=qa_tick,
+                    )
+            if not mtp:
+                return hidden
+            return hidden, self._forward_mtp(input_ids, ctx)
 
     def _embed(self, input_ids: torch.Tensor, device) -> torch.Tensor:
         """The token embedding as the trunk's first block sees it -- the frozen
@@ -3215,31 +3309,39 @@ class NativeLlamaQLoRA(nn.Module):
         return hidden
 
 
+    def _run_with_qa_tick(self, qa_tick, fn, *args):
+        with _qa.pin_qa_tick(getattr(self, "_qa_state", None), qa_tick):
+            return fn(*args)
+
     def _run_block(self, meta, entry, hidden, position_ids, dev, ctx, ckpt, inst=0):
         """One decoder block (trunk or MTP head) on ``hidden``, dispatching on
         the block kind, with the attention backend / bias / packing descriptor
         drawn from the per-forward ``ctx`` (built by ``_forward_trunk``).
         ``inst``: the pass instance of a looped layer (Inkling2), 0 elsewhere."""
+        qa_tick = ctx.get("qa_tick")
         if meta.get("kind", "attn") == "inkling":
             # Inkling2 block: its own eager attention (relative bias + sink,
             # no flash kernel for this form), block-state residual sites.
             am = ctx.get("attention_mask")
             if ckpt:
                 return torch.utils.checkpoint.checkpoint(
-                    self._inkling_forward, meta, entry, hidden, position_ids, am, inst,
+                    self._run_with_qa_tick, qa_tick, self._inkling_forward,
+                    meta, entry, hidden, position_ids, am, inst,
                     use_reentrant=False,
                 )
-            return self._inkling_forward(meta, entry, hidden, position_ids, am, inst)
+            return self._run_with_qa_tick(
+                qa_tick, self._inkling_forward, meta, entry, hidden, position_ids, am, inst)
         if meta.get("kind", "attn") == "gdn":
             # GatedDeltaNet block: no RoPE, no attention bias, no packing
             # (packing is rejected up front -- the recurrence would carry
             # state across packed document boundaries).
             if ckpt:
                 return torch.utils.checkpoint.checkpoint(
-                    self._gdn_forward, meta, entry, hidden,
+                    self._run_with_qa_tick, qa_tick, self._gdn_forward,
+                    meta, entry, hidden,
                     use_reentrant=False,
                 )
-            return self._gdn_forward(meta, entry, hidden)
+            return self._run_with_qa_tick(qa_tick, self._gdn_forward, meta, entry, hidden)
         if meta.get("kind", "attn") == "dsv4":
             # DeepSeek-V4 block: its own sliding / compressed / sink attention
             # (eager; no flash kernel for this form), hash-MoE by token id.
@@ -3247,19 +3349,22 @@ class NativeLlamaQLoRA(nn.Module):
             ids = ctx.get("input_ids")
             if ckpt:
                 return torch.utils.checkpoint.checkpoint(
-                    self._dsv4_forward, meta, entry, hidden, position_ids, am, ids,
+                    self._run_with_qa_tick, qa_tick, self._dsv4_forward,
+                    meta, entry, hidden, position_ids, am, ids,
                     use_reentrant=False,
                 )
-            return self._dsv4_forward(meta, entry, hidden, position_ids, am, ids)
+            return self._run_with_qa_tick(
+                qa_tick, self._dsv4_forward, meta, entry, hidden, position_ids, am, ids)
         if meta.get("kind", "attn") == "shortconv":
             # ShortConv block (LFM2): causal conv, no RoPE, no
             # attention bias, no packing (rejected up front).
             if ckpt:
                 return torch.utils.checkpoint.checkpoint(
-                    self._shortconv_forward, meta, entry, hidden,
+                    self._run_with_qa_tick, qa_tick, self._shortconv_forward,
+                    meta, entry, hidden,
                     use_reentrant=False,
                 )
-            return self._shortconv_forward(meta, entry, hidden)
+            return self._run_with_qa_tick(qa_tick, self._shortconv_forward, meta, entry, hidden)
         mode = self._attn_mode_for(meta, ctx["mem_eff"])
         # eager: seg-aware additive bias. flash + sdpa both isolate
         # documents via pack_ctx (cu_seqlens for flash-varlen; per-
@@ -3270,10 +3375,12 @@ class NativeLlamaQLoRA(nn.Module):
         pack = pack_ctx if (mode in ("flash", "sdpa") and pack_ctx is not None) else None
         if ckpt:
             return torch.utils.checkpoint.checkpoint(
-                self._block_forward, meta, entry, hidden, position_ids, attn_bias,
+                self._run_with_qa_tick, qa_tick, self._block_forward,
+                meta, entry, hidden, position_ids, attn_bias,
                 mode, pack, use_reentrant=False,
             )
-        return self._block_forward(meta, entry, hidden, position_ids, attn_bias, mode, pack)
+        return self._run_with_qa_tick(
+            qa_tick, self._block_forward, meta, entry, hidden, position_ids, attn_bias, mode, pack)
 
     def _ple_forward(self, pe, streams, emb):
         """The differentiable half of a PLE layer (``training.ple``) on the
@@ -3456,21 +3563,19 @@ class NativeLlamaQLoRA(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         seg_ids: Optional[torch.Tensor] = None,
         mm: Optional[dict] = None,
+        qa_tick: Optional[int] = None,
     ):
         """The trunk half of :meth:`forward`: returns ``(hidden, ctx)`` where
         ``hidden`` is the (head-pre-scaled) final-norm state and ``ctx`` the
         per-forward attention context (positions, mask, packing descriptor,
         bias builder, the UNSCALED final-norm state) that the MTP head's
         forward consumes."""
-        # Quant-aware noise tick: advance once per grad-enabled training
-        # forward so each micro-batch draws fresh noise while the (up to 3)
-        # weight reconstructions within its forward + backward all see the
-        # same draw. No-grad forwards (eval, the DPO/KTO reference / KL
-        # passes) do not advance it -- see quant_aware's determinism contract.
+        # If called directly (bypassing forward()), preserve QA tick behavior.
         qa_state = getattr(self, "_qa_state", None)
-        if (qa_state is not None and self.training and torch.is_grad_enabled()
-                and not self._adapters_off):
-            qa_state["tick"] += 1
+        if qa_tick is None and qa_state is not None:
+            if self.training and torch.is_grad_enabled() and not self._adapters_off:
+                qa_state["tick"] += 1
+            qa_tick = int(qa_state["tick"])
         if seg_ids is not None and (getattr(self, "has_gdn", False)
                                     or getattr(self, "has_shortconv", False)
                                     or getattr(self, "has_ple", False)
@@ -3605,7 +3710,7 @@ class NativeLlamaQLoRA(nn.Module):
                "attention_mask": attention_mask, "seg_ids": seg_ids,
                # DeepSeek-V4: hash-MoE layers route by token id; the DSV4
                # block forward also builds its own window masks.
-               "input_ids": input_ids}
+               "input_ids": input_ids, "qa_tick": qa_tick}
 
         # Activation offload: park the (grad-checkpointed) block-boundary activations
         # saved for backward in CPU RAM, trading CPU<->GPU copies for GPU memory.
@@ -3639,6 +3744,10 @@ class NativeLlamaQLoRA(nn.Module):
                     pe = ple_entries[str(bi)]
                     if pe.device != cur_device:
                         hidden = backbone.to_device(hidden, pe.device)
+                        # R2-27: migrate position_ids alongside hidden on split-GPU
+                        # PLE transitions so the following block on pe.device sees
+                        # position_ids on the same device.
+                        position_ids = backbone.to_device(position_ids, pe.device)
                         cur_device = pe.device
                     hidden = self._run_ple(bi, pe, hidden, input_ids, ckpt)
                 # Cross the device boundary if this block sits on another card. All
@@ -3661,12 +3770,12 @@ class NativeLlamaQLoRA(nn.Module):
                 # that the EBFT reference implementation reads its features from.
                 if self._collect_spec is not None:
                     want, pos = self._collect_spec
-                    if bi in want:
+                    # R2-28: use execution coordinate (ei) for looped decoders
+                    # (Inkling2 layer_plan) consistently with feature_block_indices.
+                    coord = ei if self.layer_plan is not None else bi
+                    if coord in want:
                         # Stream stack: tap the stream MEAN, the collapsed
-                        # hidden state the inference block exports. A looped
-                        # decoder (Inkling2) taps every layer EXECUTION, keyed
-                        # by its position in the layer plan, as the inference
-                        # export appends one state per execution.
+                        # hidden state the inference block exports.
                         h = hidden.detach().float()
                         if h.dim() == 4 and self.res_max_blocks:
                             h = h[:, :, ink.SLOT_STATE]     # the running state
@@ -3675,7 +3784,7 @@ class NativeLlamaQLoRA(nn.Module):
                         if pos is not None:
                             p = pos.to(h.device).unsqueeze(-1).expand(-1, -1, h.shape[-1])
                             h = h.gather(1, p)
-                        self.collected[ei if self.layer_plan is not None else bi] = h
+                        self.collected[coord] = h
 
         # Final norm + head live on the output device (the last split device).
         # Return fp32 hidden so the head / cross-entropy path keeps its existing
@@ -3861,6 +3970,26 @@ class NativeLlamaQLoRA(nn.Module):
 
     # --- heads -------------------------------------------------------------
 
+    def logical_vocab_size(self) -> Optional[int]:
+        """Unpadded logical vocabulary width when the LM head has padded
+        output columns (e.g. EXL3 ``pad_to=128``), else ``None`` (M03)."""
+        lm_head = getattr(self, "lm_head", None)
+        if lm_head is None:
+            return None
+        v_pad = int(getattr(lm_head, "out_features", 0) or 0)
+        if v_pad <= 0:
+            return None
+        v_real = getattr(lm_head, "out_features_unpadded", None)
+        if v_real is None:
+            model = getattr(self, "model", None)
+            cfg = getattr(model, "config", None) if model is not None else None
+            if cfg is not None:
+                v_real = (getattr(cfg, "unpadded_vocab_size", None)
+                          or getattr(cfg, "vocab_size", None))
+        if v_real is not None and 0 < int(v_real) < v_pad:
+            return int(v_real)
+        return None
+
     def lm_head_weight_fn(self) -> Callable[[], torch.Tensor]:
         """Frozen LM-head weight closure in ``[hidden, vocab]`` orientation."""
         return backbone.head_weight_closure(self.lm_head)
@@ -3887,8 +4016,29 @@ class NativeLlamaQLoRA(nn.Module):
                                      mtp=True)
         return self._head_logits(mtp_hidden)
 
+    def _effective_head_weight(self) -> torch.Tensor:
+        """Shared effective LM-head weight ``[hidden, vocab]`` (R2-30/R2-31):
+        returns the tied ``embed_weight.t()`` when ``_tied_embed_head`` is on,
+        the separate ``head_weight`` when ``train_head`` is on, or the frozen
+        base head weight otherwise (never mutating inference tensors)."""
+        if not getattr(self, "_adapters_off", False):
+            if getattr(self, "_tied_embed_head", False) and self.embed_weight is not None:
+                return self.embed_weight.t()
+            if getattr(self, "train_head", False) and self.head_weight is not None:
+                return self.head_weight
+        return self.lm_head_weight_fn()()
+
     def _head_logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        if self.head_vocab_chunk > 0 and self._head_slice is not None:
+        """Shared effective LM-head projection (R2-31): applies ``train_head``
+        (including tied ``embed_weight``), ``lora_head``, ``head_token_rows``,
+        and ``final_softcap`` consistently with ``_head_loss``."""
+        adapters_on = not getattr(self, "_adapters_off", False)
+        has_head_overlay = adapters_on and (
+            getattr(self, "train_head", False)
+            or getattr(self, "lora_head", False)
+            or getattr(self, "head_token_rows", None) is not None
+        )
+        if not has_head_overlay and self.head_vocab_chunk > 0 and self._head_slice is not None:
             # --head-vocab-chunk: reconstruct the head in vocab-column tiles, as
             # the chunked CE does, so the full [hidden, vocab] weight + its fp32
             # upcast is never held at once (~20 GB for a 16k x 128k head).
@@ -3904,11 +4054,29 @@ class NativeLlamaQLoRA(nn.Module):
                 del w
             logits = torch.cat(parts, dim=-1)
         else:
-            w = self.lm_head_weight_fn()()
-            h = backbone.to_device(hidden, w.device).to(w.dtype)
-            if h.shape[-1] < w.shape[0]:
-                h = F.pad(h, (0, w.shape[0] - h.shape[-1]))
-            logits = h @ w
+            w = self._effective_head_weight()
+            if torch.is_inference(w):
+                w = w.clone()
+            h_dev = backbone.to_device(hidden, w.device)
+            # An EXL3 LM head pads in_features to a multiple of 128 when
+            # hidden_size isn't one; zero-extend the state to match (exact:
+            # the padded weight / LoRA rows are zero).
+            d_in = h_dev.shape[-1]
+            if d_in < w.shape[0]:
+                h_dev = F.pad(h_dev, (0, w.shape[0] - d_in))
+            logits = h_dev.to(w.dtype) @ w
+            if adapters_on and getattr(self, "lora_head", False):
+                ha = self.head_lora_a.to(w.device)
+                hb = self.head_lora_b.to(w.device)
+                delta = ((h_dev.to(ha.dtype) @ ha) @ hb) * self._module_lora_scale
+                logits = logits.float() + delta.float()
+            htr = getattr(self, "head_token_rows", None) if adapters_on else None
+            if htr is not None:
+                tids = self.token_ids.to(w.device)
+                htr_d = htr.to(w.device)
+                logits = logits.float().clone()
+                # Tied rows carry the unpadded hidden width; crop to match.
+                logits[..., tids] = h_dev[..., :htr_d.shape[1]].float() @ htr_d.float().t()
         if self.final_softcap:
             logits = self.final_softcap * torch.tanh(logits / self.final_softcap)
         return logits
@@ -4010,9 +4178,9 @@ class NativeLlamaQLoRA(nn.Module):
             lbl = labels[:, 1:].reshape(-1).to(hs.device)
             valid = lbl != ignore_index
 
-            # train_head -> the trainable full head; otherwise the frozen head weight
-            # (a lora_head delta is added to its logits below).
-            w = self.head_weight if self.train_head else self.lm_head_weight_fn()()  # [d, V]
+            # train_head -> the trainable full head (or shared tied embed_weight.t());
+            # otherwise the frozen head weight (a lora_head delta is added below).
+            w = self._effective_head_weight()                     # [d, V]
             # The frozen base loads under inference_mode, so its head weight is an
             # inference tensor. hs requires grad, so `hs @ w` would save w for backward
             # -- forbidden for inference tensors. Clone to a normal tensor when the head
@@ -4032,55 +4200,62 @@ class NativeLlamaQLoRA(nn.Module):
                     z = z + (htr.sum() * 0.0).to(z.device)
                 return z
 
-            hs = backbone.to_device(hs[valid], w.device).to(w.dtype)
+            hs_valid = backbone.to_device(hs[valid], w.device)
             # Match Linear.forward: an EXL3 LM head pads in_features to a
             # multiple of 128 when hidden_size isn't one (head_lora_a is sized
             # to lm_head.in_features as well). Zero-extend hs to match; the
             # padded weight / LoRA rows are zero, so this is exact.
-            if hs.shape[-1] < w.shape[0]:
-                hs = F.pad(hs, (0, w.shape[0] - hs.shape[-1]))
-            # Keep logits in the head's dtype: an extra fp32 copy of [supervised
-            # tokens, vocab] doubles the single biggest allocation on the head device
-            # (~6.7 GB on a 262k-vocab base) and OOMs. The matmul already accumulates
-            # in fp32 internally; F.cross_entropy is stable on the resulting logits.
-            logits = hs @ w
-            if self.lora_head:
-                # Low-rank head shift: logits += scale * (hs @ A) @ B.
-                # a/b are fp32 masters (like every other LoRA here) but hs was cast
-                # to w.dtype above, so they must be cast to match or the matmul
-                # raises. Cast to hs.dtype, NOT compute_dtype (the lora_embed path's
-                # convention): the delta is added to `logits`, which is w.dtype --
-                # an exl3 head reconstructs fp16 even in a bf16 run, and a bf16 delta
-                # would type-promote that add to fp32, i.e. a [supervised_tok, vocab]
-                # fp32 buffer (~2 GB at 202k vocab) on the head device.
-                ha = self.head_lora_a.to(hs.dtype)
-                hb = self.head_lora_b.to(hs.dtype)
-                logits = logits + self._module_lora_scale * ((hs @ ha) @ hb)
-            if htr is not None:
-                # Trained head columns: the logits of the trained tokens come
-                # from the trained rows (out-of-place index_copy keeps the
-                # [tokens, vocab] buffer count at one and is differentiable
-                # w.r.t. the rows). Same dtype rule as the head LoRA above.
-                # Tied rows carry the unpadded hidden width even when hs was
-                # zero-extended above; crop hs to match (tail is zero).
-                cols = hs[:, :htr.shape[1]] @ htr.to(hs.device).to(hs.dtype).t()  # [tokens, n]
-                logits = logits.index_copy(1, self.token_ids.to(logits.device), cols)
-            if self.final_softcap:
-
-                # In place: the out-of-place chain (`cap * tanh(logits / cap)`)
-                # holds three [supervised, vocab] buffers at its peak; div_/tanh_
-                # reuse the logits buffer so the peak is two. Safe: matmul/add
-                # save their inputs, not outputs; div-by-scalar saves nothing;
-                # tanh_'s backward uses its own output, which the final
-                # out-of-place scalar mul leaves unmodified.
-                logits = logits.div_(self.final_softcap).tanh_() * self.final_softcap
-            ce_loss = F.cross_entropy(logits, lbl[valid].to(w.device)) if use_ce else None
+            if hs_valid.shape[-1] < w.shape[0]:
+                hs_valid = F.pad(hs_valid, (0, w.shape[0] - hs_valid.shape[-1]))
+            tgt_valid = lbl[valid].to(w.device)
+            ha = self.head_lora_a.to(w.device) if self.lora_head else None
+            hb = self.head_lora_b.to(w.device) if self.lora_head else None
+            htr_dev = htr.to(w.device) if htr is not None else None
+            tids_dev = self.token_ids.to(w.device) if htr is not None else None
+            # Tied rows carry the unpadded hidden width even when hs was
+            # zero-extended above; zero-extend the rows to match (hs's tail is
+            # zero, so the product is unchanged).
+            if htr_dev is not None and htr_dev.shape[1] < hs_valid.shape[-1]:
+                htr_dev = F.pad(htr_dev, (0, hs_valid.shape[-1] - htr_dev.shape[1]))
+            v_lim = self.logical_vocab_size() or 0
             if not use_kl:
-                return ce_loss
+                # Token-chunked fp32-softmax CE (M21): avoids materializing [M, V]
+                # AND prevents fp16 logit-gradient subnormal underflow on EXL3
+                # heads when lora_head / head_token_rows / train_head is active.
+                return trainable_head_cross_entropy(
+                    hs_valid,
+                    tgt_valid,
+                    w,
+                    train_head=bool(self.train_head),
+                    head_lora_a=ha,
+                    head_lora_b=hb,
+                    lora_scale=self._module_lora_scale if self.lora_head else 1.0,
+                    head_token_rows=htr_dev,
+                    token_ids=tids_dev,
+                    chunk=chunk,
+                    softcap=self.final_softcap,
+                    vocab_limit=v_lim,
+                )
+            # Top-K KL distillation through a trainable head: materialize the
+            # supervised-position logits once, in fp32 (same M21 concern as the
+            # CE above: no fp16 softmax / logit gradient), and take both the KL
+            # and any blended CE from them.
+            logits = (hs_valid.to(w.dtype) @ w).float()
+            hs32 = hs_valid.float()
+            if ha is not None:
+                logits = logits + self._module_lora_scale * ((hs32 @ ha.float()) @ hb.float())
+            if htr_dev is not None:
+                logits = logits.index_copy(1, tids_dev, hs32 @ htr_dev.float().t())
+            if self.final_softcap:
+                logits = self.final_softcap * torch.tanh(logits / self.final_softcap)
+            if 0 < v_lim < logits.shape[-1]:
+                # Dropping the padded columns == masking them to -inf.
+                logits = logits[:, :v_lim]
+            ce_loss = F.cross_entropy(logits, tgt_valid) if use_ce else None
             t_ids = topk_ids[:, 1:, :].reshape(-1, topk_ids.shape[-1])[valid.to(topk_ids.device)].to(w.device).long()
             t_lp = topk_logprobs[:, 1:, :].reshape(-1, topk_logprobs.shape[-1])[valid.to(topk_logprobs.device)].to(w.device, torch.float32)
             temp = float(kl_temperature)
-            zt = logits.float() / temp if temp != 1.0 else logits.float()
+            zt = logits / temp if temp != 1.0 else logits
             log_q = F.log_softmax(t_lp / temp if temp != 1.0 else t_lp, dim=-1)
             q = torch.exp(log_q)
             lse = torch.logsumexp(zt, dim=-1)
@@ -4093,6 +4268,7 @@ class NativeLlamaQLoRA(nn.Module):
         # lives on the head's device; co-locate them (no-op single-device).
         hidden = backbone.to_device(hidden, self._head_device)
         labels = labels.to(hidden.device)
+        v_lim = self.logical_vocab_size() or 0
         # Chunked-vocab head: reconstruct + matmul the head in vocab tiles so the
         # full [hidden, vocab] weight is never built at once (frees the output card
         # for big vocabs). Falls through to the single-shot fused head when off or
@@ -4106,13 +4282,13 @@ class NativeLlamaQLoRA(nn.Module):
                     hidden, slice_fn, labels, vocab_size,
                     vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
                     ignore_index=ignore_index, granularity=granularity, shift=True,
-                    softcap=self.final_softcap,
+                    softcap=self.final_softcap, vocab_limit=v_lim,
                 )
             else:
                 ce_loss = fused_linear_cross_entropy(
                     hidden, self.lm_head_weight_fn(), labels,
                     chunk=chunk, ignore_index=ignore_index, shift=True,
-                    softcap=self.final_softcap,
+                    softcap=self.final_softcap, vocab_limit=v_lim,
                 )
         if not use_kl:
             return ce_loss
@@ -4125,12 +4301,14 @@ class NativeLlamaQLoRA(nn.Module):
                 vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
                 ignore_index=ignore_index, granularity=granularity, shift=True,
                 softcap=self.final_softcap, temperature=kl_temperature,
+                vocab_limit=v_lim,
             )
         else:
             kl_loss = fused_linear_topk_kl(
                 hidden, self.lm_head_weight_fn(), labels, t_ids, t_lp,
                 chunk=chunk, ignore_index=ignore_index, shift=True,
                 softcap=self.final_softcap, temperature=kl_temperature,
+                vocab_limit=v_lim,
             )
         if ce_loss is None:
             return kl_loss
@@ -4139,11 +4317,11 @@ class NativeLlamaQLoRA(nn.Module):
     # --- EBFT feature taps ---------------------------------------------------
 
     def feature_block_indices(self, fracs=(0.25, 0.50, 0.75)) -> list[int]:
-        """0-based block indices for EBFT feature extraction at fractional
-        depths. Matches the reference implementation's HF-convention pick
-        ``hidden_states[clamp(floor(L*frac), 1, L)]`` where ``hidden_states[k]``
-        is the residual stream after block ``k-1`` -- hence the ``-1`` here."""
-        L = len(self.blocks)
+        """0-based block execution indices for EBFT feature extraction at
+        fractional depths. Uses ``len(self.layer_plan)`` for looped decoders
+        (Inkling2, R2-28) and ``len(self.blocks)`` otherwise."""
+        plan = getattr(self, "layer_plan", None)
+        L = len(plan) if plan is not None else len(self.blocks)
         idxs = sorted({max(1, min(L, math.floor(L * f))) - 1 for f in fracs})
         return idxs
 
@@ -4212,6 +4390,7 @@ class NativeLlamaQLoRA(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         mm: Optional[dict] = None,
         return_per_token: bool = False,
+        temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-sequence summed completion log-probabilities (DPO / KTO).
 
@@ -4230,6 +4409,10 @@ class NativeLlamaQLoRA(nn.Module):
         next to its completion-only odds) and per-token objectives (GRPO's
         ratios and KL).
 
+        ``temperature`` (> 0, default 1.0) scales logits as ``logits / temperature``
+        before softmax so on-policy RL gradients (EBFT / GRPO) match the rollout
+        sampling temperature (R2-11).
+
         Matches TRL's convention (sum over completion tokens, prompt masked).
         One sequence per batch ROW: sample packing is not supported here (a
         packed block would sum across its documents), so no ``seg_ids``.
@@ -4242,6 +4425,7 @@ class NativeLlamaQLoRA(nn.Module):
         hidden = self.forward(input_ids, attention_mask, position_ids, mm=mm)
         hidden = backbone.to_device(hidden, self._head_device)
         labels = labels.to(hidden.device)
+        v_lim = self.logical_vocab_size() or 0
         if self.head_vocab_chunk > 0 and self._head_slice is not None:
             slice_fn, vocab_size, granularity = self._head_slice
             nll = fused_linear_cross_entropy_vocab_chunked(
@@ -4249,12 +4433,14 @@ class NativeLlamaQLoRA(nn.Module):
                 vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
                 ignore_index=ignore_index, granularity=granularity, shift=True,
                 softcap=self.final_softcap, reduction="none",
+                temperature=temperature, vocab_limit=v_lim,
             )
         else:
             nll = fused_linear_cross_entropy(
                 hidden, self.lm_head_weight_fn(), labels,
                 chunk=chunk, ignore_index=ignore_index, shift=True,
                 softcap=self.final_softcap, reduction="none",
+                temperature=temperature, vocab_limit=v_lim,
             )
         b, t = labels.shape
         # Ignored positions carry an exact 0 in the per-token NLL, so the row
@@ -4474,6 +4660,71 @@ class NativeLlamaQLoRA(nn.Module):
     def num_trainable(self) -> int:
         return sum(p.numel() for p in self.trainable_parameters())
 
+    def named_trainable_parameters(self) -> list[tuple[str, nn.Parameter]]:
+        """Deterministic ``(canonical_name, param)`` list for every currently
+        trainable parameter, used as the optimizer parameter-name manifest on
+        checkpoint save/resume (R2-18/R3-26) and for optional FP32 master
+        weight persistence (R2-24/R3-24)."""
+        out: list[tuple[str, nn.Parameter]] = []
+        for w in self._wrappers:
+            if w.r > 0 and w.lora_a.requires_grad:
+                out.append((f"{w.key}.lora_a", w.lora_a))
+                out.append((f"{w.key}.lora_b", w.lora_b))
+        if self.embed_lora_a is not None and self.embed_lora_a.requires_grad:
+            out.append(("embed_tokens.lora_a", self.embed_lora_a))
+            out.append(("embed_tokens.lora_b", self.embed_lora_b))
+        if self.head_lora_a is not None and self.head_lora_a.requires_grad:
+            out.append(("lm_head.lora_a", self.head_lora_a))
+            out.append(("lm_head.lora_b", self.head_lora_b))
+        tr = getattr(self, "token_rows", None)
+        if tr is not None and tr.requires_grad:
+            out.append(("trainable_tokens.embed", tr))
+            if self.trainable_tokens_head == "separate" and getattr(self, "head_token_rows", None) is not None:
+                if self.head_token_rows.requires_grad:
+                    out.append(("trainable_tokens.head", self.head_token_rows))
+        for name, prm in self.ple_named_parameters():
+            if prm.requires_grad:
+                out.append((f"ple.{name}", prm))
+        ngr = getattr(self, "ngram_rows", None)
+        if ngr is not None and ngr.requires_grad:
+            out.append(("ngram_rows.delta", ngr))
+        if self.embed_weight is not None and self.embed_weight.requires_grad:
+            out.append(("modules_to_save.embed_tokens", self.embed_weight))
+        if self.head_weight is not None and self.head_weight.requires_grad:
+            out.append(("modules_to_save.lm_head", self.head_weight))
+        return out
+
+    def param_name_map(self) -> dict[int, str]:
+        """Map ``id(param) -> canonical_name`` for all currently trainable params."""
+        return {id(p): name for name, p in self.named_trainable_parameters()}
+
+    @torch.no_grad()
+    def zero_optimizer_padding_(self, opt) -> int:
+        """Scrub restored optimizer moment tensors on EXL3-padded LoRA slices
+        (R2-23) so stale padding moments from older checkpoints cannot push
+        non-zero weights into the padding region on the next step."""
+        scrubbed = 0
+        pairs = []
+        for w in self._wrappers:
+            if w.r > 0 and (w.in_real < w.lora_a.shape[0] or w.out_real < w.lora_b.shape[1]):
+                pairs.append((w.lora_a, w.lora_b, w.in_real, w.out_real))
+        if getattr(self, "head_lora_a", None) is not None and hasattr(self, "_head_lora_real"):
+            in_r, out_r = self._head_lora_real
+            if in_r < self.head_lora_a.shape[0] or out_r < self.head_lora_b.shape[1]:
+                pairs.append((self.head_lora_a, self.head_lora_b, in_r, out_r))
+        for a, b, in_r, out_r in pairs:
+            if in_r < a.shape[0] and a in opt.state:
+                for v in opt.state[a].values():
+                    if isinstance(v, torch.Tensor) and v.shape == a.shape:
+                        v[in_r:].zero_()
+                        scrubbed += 1
+            if out_r < b.shape[1] and b in opt.state:
+                for v in opt.state[b].values():
+                    if isinstance(v, torch.Tensor) and v.shape == b.shape:
+                        v[:, out_r:].zero_()
+                        scrubbed += 1
+        return scrubbed
+
     @torch.no_grad()
     def apply_to_native(self, scaling: float = 1.0) -> None:
         """
@@ -4523,6 +4774,14 @@ class NativeLlamaQLoRA(nn.Module):
         self._apply_token_rows_to_native(scaling)
         self._apply_head_lora_to_native(scaling)
         self._apply_ple_to_native(scaling)
+        if getattr(self, "head_lora_a", None) is not None and getattr(self, "lm_head", None) is not None:
+            ha = self.head_lora_a.detach()
+            hb = self.head_lora_b.detach() * (self._module_lora_scale * scaling)
+            backbone.set_runtime_lora(
+                self.lm_head, self,
+                ha.t().contiguous().to(torch.float16),
+                hb.to(torch.float16),
+            )
 
     _native_head_lora = False       # head LoRA currently in the head's runtime slot?
     _native_head_slot = None        # the A tensor this net last installed there
@@ -4639,6 +4898,8 @@ class NativeLlamaQLoRA(nn.Module):
             if w.r <= 0:
                 continue
             backbone.clear_runtime_lora(w.linear, self)
+        if getattr(self, "head_lora_a", None) is not None and getattr(self, "lm_head", None) is not None:
+            backbone.clear_runtime_lora(self.lm_head, self)
         if self._native_token_rows_backup is not None:
             w = self.embed.embedding.weight
             w.data[self.token_ids.to(w.device)] = self._native_token_rows_backup.to(w.dtype)
@@ -4726,8 +4987,60 @@ class NativeLlamaQLoRA(nn.Module):
                 w, name = ref
                 setattr(w, name, getattr(w, name).to(dev))
 
+    _MANAGED_ADAPTER_FILES = (
+        "adapter_model.safetensors",
+        "pissa_init.safetensors",
+        "modules_to_save.safetensors",
+        "lora_modules.safetensors",
+        "trainable_tokens.safetensors",
+        "ple_modules.safetensors",
+        "ngram_rows.safetensors",
+        "adapter_config.json",
+    )
+
+    _TOKENIZER_COPY_FILES = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "added_tokens.json",
+        "special_tokens_map.json",
+        "tokenizer.model",
+    )
+
+    @staticmethod
+    def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst: str) -> None:
+        from safetensors.torch import save_file
+        d = os.path.dirname(os.path.abspath(dst))
+        fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".safetensors", dir=d)
+        os.close(fd)
+        try:
+            save_file(tensors, tmp)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _atomic_write_json(obj: dict, dst: str) -> None:
+        d = os.path.dirname(os.path.abspath(dst))
+        fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=d)
+        try:
+            with os.fdopen(fd, "w", encoding="utf8") as f:
+                json.dump(obj, f, indent=2)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
     def save_adapter(self, directory: str,
-                     base_model_name_or_path: Optional[str] = None) -> None:
+                     base_model_name_or_path: Optional[str] = None,
+                     trainable_token_pieces: Optional[dict[int, str]] = None,
+                     tokenizer_dir: Optional[str] = None) -> None:
         """
         Write the trained adapters in PEFT format, keyed by the native module
         path so they load with both PEFT and exllamav3's ``LoRA.from_directory``
@@ -4736,9 +5049,13 @@ class NativeLlamaQLoRA(nn.Module):
         Internal tensors are ``a=[in, r]`` / ``b=[r, out]``; PEFT stores
         ``lora_A=[r, in]`` / ``lora_B=[out, r]``, so we transpose on save and
         emit the *unscaled* B (the loader reapplies alpha/r).
+
+        Writes every managed file atomically (temp + ``os.replace``) and removes
+        obsolete managed sidecars (e.g. stale ``pissa_init.safetensors`` when
+        reusing an output dir across PiSSA -> default runs; R2-20/R3-19).
         """
-        from safetensors.torch import save_file
         os.makedirs(directory, exist_ok=True)
+        written_files: set[str] = set()
 
         # PiSSA (init_lora="pissa") trains against a frozen-offset residual base;
         # its true delta is s·(AB - A0B0). Exported adapters must be correct for
@@ -4747,17 +5064,27 @@ class NativeLlamaQLoRA(nn.Module):
         # [A | A0] / [s·B ; -s·B0] with alpha'=2r (loader scale 1.0), and the
         # exact fp32 training state (A/B/A0/B0) goes to a pissa_init.safetensors
         # sidecar that load_adapter prefers on resume.
-        offsets = [w.init_a0 is not None for w in self._wrappers if w.r > 0]
+        # Fresh MTP head adapters attached to a PiSSA trunk have no SVD offsets
+        # of their own; represent them with zero-product offsets (A0=0, B0=0)
+        # so the combined adapter exports and resumes cleanly (R2-22/R3-53).
+        mtp_ids = {id(w) for w in getattr(self, "_mtp_wrappers", [])}
+        active_wrappers = [w for w in self._wrappers if w.r > 0]
+        offsets = [w.init_a0 is not None for w in active_wrappers]
         has_offset = any(offsets)
-        assert not has_offset or all(offsets), \
-            "mixed pissa/non-pissa wrappers can't share one adapter export"
+        if has_offset:
+            non_mtp_missing = [w.key for w in active_wrappers
+                               if w.init_a0 is None and id(w) not in mtp_ids]
+            assert not non_mtp_missing, (
+                f"mixed pissa/non-pissa trunk wrappers can't share one adapter "
+                f"export (missing offsets on {non_mtp_missing[:4]})")
 
         state: dict[str, torch.Tensor] = {}
         sidecar: dict[str, torch.Tensor] = {}
         target_leaves: set[str] = set()
         r = alpha = None
         expert_ranks: set[int] = set()   # routed-expert ranks (may differ: expert_r)
-        use_rslora = self.use_rslora
+        orig_use_rslora = bool(self.use_rslora)
+        use_rslora = orig_use_rslora
         for w in self._wrappers:
             if w.r <= 0:
                 continue
@@ -4774,13 +5101,17 @@ class NativeLlamaQLoRA(nn.Module):
                 # adapter would corrupt the exported delta).
                 a_cpu = w.lora_a.detach().float().cpu()
                 b_cpu = w.lora_b.detach().float().cpu()
-                a = torch.cat([a_cpu, w.init_a0_master], dim=1)             # [in, 2r]
+                a0_m = (w.init_a0_master if w.init_a0_master is not None
+                        else torch.zeros_like(a_cpu))
+                b0_m = (w.init_b0_master if w.init_b0_master is not None
+                        else torch.zeros_like(b_cpu))
+                a = torch.cat([a_cpu, a0_m], dim=1)                         # [in, 2r]
                 b = torch.cat([b_cpu * w.scale,
-                               w.init_b0_master * (-w.scale)], dim=0)       # [2r, out]
+                               b0_m * (-w.scale)], dim=0)                   # [2r, out]
                 sidecar[f"{w.key}.lora_a"] = a_cpu
                 sidecar[f"{w.key}.lora_b"] = b_cpu
-                sidecar[f"{w.key}.init_a0"] = w.init_a0_master
-                sidecar[f"{w.key}.init_b0"] = w.init_b0_master
+                sidecar[f"{w.key}.init_a0"] = a0_m
+                sidecar[f"{w.key}.init_b0"] = b0_m
             else:
                 a = w.lora_a.detach()
                 b = w.lora_b.detach()
@@ -4792,7 +5123,9 @@ class NativeLlamaQLoRA(nn.Module):
             # or only expert_* targets requested); the saved config still needs
             # a rank/alpha -- use the configured ones.
             r, alpha = self.r, self.lora_alpha
-        init_lora_r = r
+        init_lora_r = int(r)
+        orig_alpha = float(alpha)
+        train_expert_r = None
         # Routed experts trained at a different rank (expert_r): record a PEFT
         # rank_pattern so external consumers scale their B by alpha/expert_r,
         # not alpha/r. (LoRA.from_directory derives each module's rank from the
@@ -4805,6 +5138,7 @@ class NativeLlamaQLoRA(nn.Module):
                 f"mixed routed-expert ranks {sorted(expert_ranks)} can't be " \
                 f"described by one rank_pattern"
             er = next(iter(odd_expert_ranks))
+            train_expert_r = int(er)
             # Match routed-expert modules on any arch: Qwen keys them under
             # ...mlp.experts.<i>..., Gemma4 under ...layers.<n>.experts.<i>...
             # (no .mlp segment). The \d+ segment keeps Qwen's shared_expert
@@ -4819,9 +5153,13 @@ class NativeLlamaQLoRA(nn.Module):
             # The exported tensors are rank 2r with the scale folded in.
             r, alpha, use_rslora = 2 * r, float(2 * r), False
         if state:
-            save_file(state, os.path.join(directory, "adapter_model.safetensors"))
+            self._atomic_save_safetensors(
+                state, os.path.join(directory, "adapter_model.safetensors"))
+            written_files.add("adapter_model.safetensors")
         if sidecar:
-            save_file(sidecar, os.path.join(directory, "pissa_init.safetensors"))
+            self._atomic_save_safetensors(
+                sidecar, os.path.join(directory, "pissa_init.safetensors"))
+            written_files.add("pissa_init.safetensors")
 
         # Fully-trained embed/head (PEFT modules_to_save). Kept in a SEPARATE file
         # so the LoRA loader (which expects only lora_A/lora_B) is undisturbed;
@@ -4839,7 +5177,9 @@ class NativeLlamaQLoRA(nn.Module):
                 self.head_weight.detach().t().contiguous().to(torch.float16).cpu()  # [d,V]->[V,d]
             modules_to_save.append("lm_head")
         if ms_state:
-            save_file(ms_state, os.path.join(directory, "modules_to_save.safetensors"))
+            self._atomic_save_safetensors(
+                ms_state, os.path.join(directory, "modules_to_save.safetensors"))
+            written_files.add("modules_to_save.safetensors")
 
         # Embed/head LoRA (the low-rank alternative to modules_to_save). Also a
         # SEPARATE file: like modules_to_save, the runtime per-linear LoRA loader
@@ -4862,7 +5202,9 @@ class NativeLlamaQLoRA(nn.Module):
             ml_state["lm_head.lora_b"] = self.head_lora_b.detach().to(torch.float16).cpu()
             module_lora.append("lm_head")
         if ml_state:
-            save_file(ml_state, os.path.join(directory, "lora_modules.safetensors"))
+            self._atomic_save_safetensors(
+                ml_state, os.path.join(directory, "lora_modules.safetensors"))
+            written_files.add("lora_modules.safetensors")
 
         # Trained token rows (trainable_tokens): a third SEPARATE file -- the
         # ids and the fp32 rows (exact for resume; tiny: n x hidden), plus the
@@ -4875,7 +5217,9 @@ class NativeLlamaQLoRA(nn.Module):
             tt_state["embed_tokens.rows"] = tr.detach().to(torch.float32).cpu()
             if self.trainable_tokens_head == "separate":
                 tt_state["lm_head.rows"] = self.head_token_rows.detach().to(torch.float32).cpu()
-            save_file(tt_state, os.path.join(directory, "trainable_tokens.safetensors"))
+            self._atomic_save_safetensors(
+                tt_state, os.path.join(directory, "trainable_tokens.safetensors"))
+            written_files.add("trainable_tokens.safetensors")
 
         # Engram / PLE layer (Qwen3.8-Flash-Next), two more sidecars: the
         # fully-trained norm / conv tensors under their checkpoint names
@@ -4888,7 +5232,9 @@ class NativeLlamaQLoRA(nn.Module):
         for name, prm in self.ple_named_parameters():
             ple_state[name] = prm.detach().to(torch.float32).cpu()
         if ple_state:
-            save_file(ple_state, os.path.join(directory, "ple_modules.safetensors"))
+            self._atomic_save_safetensors(
+                ple_state, os.path.join(directory, "ple_modules.safetensors"))
+            written_files.add("ple_modules.safetensors")
         ng_state: dict[str, torch.Tensor] = {}
         ngr = getattr(self, "ngram_rows", None)
         if ngr is not None:
@@ -4896,11 +5242,27 @@ class NativeLlamaQLoRA(nn.Module):
             moved = d.norm(dim=-1) > 0
             ng_state["ngram.uids"] = self.ngram_uids[moved].contiguous()
             ng_state["ngram.delta"] = d[moved].contiguous()
-            save_file(ng_state, os.path.join(directory, "ngram_rows.safetensors"))
+            self._atomic_save_safetensors(
+                ng_state, os.path.join(directory, "ngram_rows.safetensors"))
+            written_files.add("ngram_rows.safetensors")
 
         if not (state or ms_state or ml_state or tt_state or ple_state or ng_state):
             raise ValueError("No trainable adapters to save.")
 
+        # R3-35: record expected {id: piece} map for trained token rows (and copy
+        # tokenizer files alongside the adapter when available so merge_lora_bf16
+        # automatically ships the repurposed tokenizer).
+        tt_pieces = trainable_token_pieces
+        if tt_pieces is None:
+            tt_pieces = getattr(self, "_trainable_token_pieces", None)
+        tt_pieces_cfg = ({str(int(k)): str(v) for k, v in tt_pieces.items()}
+                         if (tt_state and tt_pieces) else None)
+        tok_src = tokenizer_dir or getattr(self, "_tokenizer_dir", None)
+        if tt_state and tok_src and os.path.isdir(tok_src):
+            for fn in self._TOKENIZER_COPY_FILES:
+                src_f = os.path.join(tok_src, fn)
+                if os.path.isfile(src_f):
+                    shutil.copy2(src_f, os.path.join(directory, fn))
 
         config = {
             "peft_type": "LORA",
@@ -4930,6 +5292,7 @@ class NativeLlamaQLoRA(nn.Module):
             # own tensor (separate) or frozen (off).
             **({"trainable_tokens": self.token_ids.tolist(),
                 "trainable_tokens_head": self.trainable_tokens_head} if tt_state else {}),
+            **({"trainable_tokens_pieces": tt_pieces_cfg} if tt_pieces_cfg else {}),
             # Engram / PLE sidecars (provenance + what the loader should expect).
             **({"train_ple": sorted(ple_state)} if ple_state else {}),
             **({"ngram_rows": int(ng_state["ngram.uids"].numel()),
@@ -4938,11 +5301,15 @@ class NativeLlamaQLoRA(nn.Module):
                     next(iter(self._ple_modules.values()))).key} if ng_state else {}),
             "base_model_name_or_path": base_model_name_or_path,
 
-            # Provenance: how the adapter was initialized. For pissa the
-            # exported r/alpha above describe the CONVERTED rank-2r tensors;
-            # init_lora_r is the rank that actually trained.
+            # Training scale provenance (R2-17/R3-23): exact original r / alpha /
+            # use_rslora / expert_r used during training (preserved even under
+            # PiSSA where the exported PEFT r/alpha are converted to 2r/2r).
             "init_lora": getattr(self, "init_lora", "default"),
             "init_lora_r": init_lora_r,
+            "train_r": init_lora_r,
+            "train_alpha": orig_alpha,
+            "train_use_rslora": orig_use_rslora,
+            **({"train_expert_r": train_expert_r} if train_expert_r is not None else {}),
             # Provenance only (not consumed at load): the quant-aware training
             # mode the adapter was trained under (training.quant_aware).
             "quant_aware": getattr(self, "quant_aware", "none"),
@@ -4954,8 +5321,20 @@ class NativeLlamaQLoRA(nn.Module):
             **({"mtp_target_modules": list(self.mtp_target_modules)}
                if getattr(self, "mtp", None) is not None else {}),
         }
-        with open(os.path.join(directory, "adapter_config.json"), "w", encoding="utf8") as f:
-            json.dump(config, f, indent=2)
+        self._atomic_write_json(config, os.path.join(directory, "adapter_config.json"))
+        written_files.add("adapter_config.json")
+
+        # Clean up obsolete managed sidecars from prior runs in this dir so stale
+        # pissa_init.safetensors / sidecars can never silently revive (R2-20/R3-19).
+        for stale in self._MANAGED_ADAPTER_FILES:
+            if stale not in written_files:
+                sp = os.path.join(directory, stale)
+                if os.path.exists(sp):
+                    try:
+                        os.unlink(sp)
+                    except OSError:
+                        pass
+
         extra = f" + modules_to_save {modules_to_save}" if modules_to_save else ""
         extra += f" + module_lora {module_lora}" if module_lora else ""
         extra += (f" + {len(self.token_ids)} trained token rows"
@@ -4967,19 +5346,61 @@ class NativeLlamaQLoRA(nn.Module):
         print(f" -- saved native QLoRA adapter ({len(target_leaves)} target types"
               f"{extra}) to {directory}")
 
-    def load_adapter(self, directory: str) -> int:
+    def load_adapter(self, directory: str,
+                     allow_scale_mismatch: bool = False) -> int:
         """
         Load adapter weights previously written by :meth:`save_adapter` back into
         the trainable wrappers, to *continue* training from a checkpoint. Inverts
         the save transpose (PEFT ``lora_A=[r, in]`` / ``lora_B=[out, r]`` ->
         internal ``a=[in, r]`` / ``b=[r, out]``).
 
-        Only the adapter weights are restored, NOT optimizer state -- AdamW
-        resumes cold (a brief, harmless re-warmup for LoRA). The target modules /
-        rank must match the current model (a shape mismatch raises). Returns the
-        number of wrappers loaded.
+        Validates that the checkpoint's training ``r``, ``alpha``, ``use_rslora``,
+        and ``module_lora_scale`` match the current model (R2-17/R3-23) unless
+        ``allow_scale_mismatch=True``. Returns the number of wrappers loaded.
         """
         from safetensors.torch import load_file
+
+        # R2-17 / R3-23: verify training scale hyperparams match the checkpoint
+        # before loading weights, so resuming with a different --alpha / --use-rslora
+        # cannot silently rescale the existing adapter delta.
+        cfg_path = os.path.join(directory, "adapter_config.json")
+        saved_cfg = None
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, encoding="utf8") as f:
+                saved_cfg = json.load(f)
+        no_linear_ckpt = adapter_has_no_linear(directory)
+        if saved_cfg is not None and not allow_scale_mismatch:
+            has_live_linear = any(w.r > 0 for w in self._wrappers)
+            if has_live_linear and not no_linear_ckpt:
+                is_pissa_ckpt = (saved_cfg.get("init_lora") == "pissa"
+                                 or os.path.exists(os.path.join(directory, "pissa_init.safetensors")))
+                # Prefer explicit train_* fields; for legacy non-PiSSA checkpoints
+                # fall back to r / lora_alpha / use_rslora (which are the training values).
+                s_r = saved_cfg.get("train_r", saved_cfg.get("init_lora_r") if is_pissa_ckpt else saved_cfg.get("r"))
+                s_alpha = saved_cfg.get("train_alpha", None if is_pissa_ckpt else saved_cfg.get("lora_alpha"))
+                s_rs = saved_cfg.get("train_use_rslora", None if is_pissa_ckpt else saved_cfg.get("use_rslora"))
+                live_r = getattr(self, "r", None)
+                live_alpha = getattr(self, "lora_alpha", None)
+                live_rs = bool(getattr(self, "use_rslora", False))
+                diffs = []
+                if s_r is not None and live_r is not None and int(s_r) != int(live_r):
+                    diffs.append(f"r {s_r} -> {live_r}")
+                if s_alpha is not None and live_alpha is not None and abs(float(s_alpha) - float(live_alpha)) > 1e-9:
+                    diffs.append(f"alpha {s_alpha} -> {live_alpha}")
+                if s_rs is not None and bool(s_rs) != live_rs:
+                    diffs.append(f"use_rslora {bool(s_rs)} -> {live_rs}")
+                if diffs:
+                    raise ValueError(
+                        f"resume scale mismatch vs {directory} ({', '.join(diffs)}): "
+                        f"changing r/alpha/use_rslora on resume silently rescales the "
+                        f"existing adapter delta. Match the checkpoint's LoRA config.")
+            if ((self.embed_lora_a is not None or self.head_lora_a is not None)
+                    and "module_lora_scale" in saved_cfg):
+                s_ms = float(saved_cfg["module_lora_scale"])
+                if abs(s_ms - float(self._module_lora_scale)) > 1e-9:
+                    raise ValueError(
+                        f"resume module_lora_scale mismatch vs {directory}: "
+                        f"checkpoint {s_ms} vs current {self._module_lora_scale}")
 
         # A pissa checkpoint's adapter_model.safetensors holds the CONVERTED
         # rank-2r export (correct for external consumers, wrong shapes for
@@ -5004,7 +5425,7 @@ class NativeLlamaQLoRA(nn.Module):
         # and only the sidecars below are restored. A config that names
         # targets but lacks the tensors is a broken checkpoint and still
         # fails below.
-        if adapter_has_no_linear(directory):
+        if no_linear_ckpt:
             n_fresh = sum(1 for w in self._wrappers if w.r > 0)
             if n_fresh:
                 print(f" -- note: {directory} carries no per-linear adapters; {n_fresh} "
@@ -5017,6 +5438,13 @@ class NativeLlamaQLoRA(nn.Module):
                     if w.r <= 0:
                         continue
                     if id(w) in mtp_ids and f"{w.key}.lora_a" not in sc:
+                        # R2-22 / R3-53: fresh MTP wrapper on a PiSSA trunk gets
+                        # zero-product offsets so subsequent saves succeed cleanly.
+                        if w.init_a0 is None:
+                            w.set_init_offset(
+                                torch.zeros_like(w.lora_a, dtype=torch.float32, device="cpu"),
+                                torch.zeros_like(w.lora_b, dtype=torch.float32, device="cpu"),
+                            )
                         fresh_mtp += 1
                         continue
                     try:

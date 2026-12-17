@@ -33,6 +33,24 @@ def _unload_keep_pinned(module):
             module.modules.insert(i, m)
 
 
+def _autosplit_tap_counts(export_state_layers) -> dict[int, int]:
+    """
+    Collapse layer tap specs (int layer indices or (layer_idx, instance) pairs for looped models)
+    into per-layer export counts. Autosplit runs each module once (instance 0), so any tapped
+    instance keys on layer_idx and extra tapped passes on the same layer add matching copies.
+    """
+    counts: dict[int, int] = {}
+    if not export_state_layers:
+        return counts
+    seen = set()
+    for entry in export_state_layers:
+        pair = entry if isinstance(entry, tuple) else (entry, 0)
+        if pair not in seen:
+            seen.add(pair)
+            counts[pair[0]] = counts.get(pair[0], 0) + 1
+    return counts
+
+
 class Model_LSMixin(ABC):
 
     def __init__(self):
@@ -55,12 +73,17 @@ class Model_LSMixin(ABC):
             with gc_paused():
                 if defer:
                     module.config.stc.begin_deferred_load(arena = True)
-                if max_chunk_size is not None:
-                    module.load(device, max_chunk_size = max_chunk_size)
-                else:
-                    module.load(device)
-                if defer:
-                    module.config.stc.end_deferred_load()
+                try:
+                    if max_chunk_size is not None:
+                        module.load(device, max_chunk_size = max_chunk_size)
+                    else:
+                        module.load(device)
+                    if defer:
+                        module.config.stc.end_deferred_load()
+                except BaseException:
+                    if defer:
+                        module.config.stc.abort_deferred_load()
+                    raise
 
 
     def _load_single(
@@ -120,23 +143,98 @@ class Model_LSMixin(ABC):
         max_batch_size: int,
         cache_weakrefs: dict,
         autosplit_no_forward: bool,
-        export_state_layers: set[int] | None = None,
+        export_state_layers: set[int | tuple[int, int]] | None = None,
         attached_modules: dict[int, list] | None = None,
         attn_device: torch.device | str | int | None = None,
+        export_state_norm_keys: set[str] | None = None,
+    ):
+        touched_devices = []
+        params = self.default_load_params(max_chunk_size)
+        completed = False
+        try:
+            yield from self._load_autosplit_body(
+                progressbar = progressbar,
+                reserve_per_device = reserve_per_device,
+                use_per_device = use_per_device,
+                active_devices = active_devices,
+                max_chunk_size = max_chunk_size,
+                max_output_size = max_output_size,
+                max_output_factor = max_output_factor,
+                callback_sync = callback_sync,
+                generator = generator,
+                config = config,
+                modules = modules,
+                verbose = verbose,
+                max_batch_size = max_batch_size,
+                cache_weakrefs = cache_weakrefs,
+                autosplit_no_forward = autosplit_no_forward,
+                export_state_layers = export_state_layers,
+                attached_modules = attached_modules,
+                attn_device = attn_device,
+                export_state_norm_keys = export_state_norm_keys,
+                touched_devices = touched_devices,
+                params = params,
+            )
+            completed = True
+        finally:
+            if not completed:
+                config.stc.abort_deferred_load()
+            if touched_devices:
+                unset_memory_fraction(touched_devices)
+            recurrent_states = params.get("recurrent_states")
+            if recurrent_states is not None:
+                for rs in recurrent_states:
+                    rs.free()
+            stcs = {id(config.stc): config.stc}
+            if attached_modules:
+                for am_list in attached_modules.values():
+                    for am in am_list:
+                        stcs[id(am.config.stc)] = am.config.stc
+            for stc in stcs.values():
+                stc.close()
+
+
+    def _load_autosplit_body(
+        self,
+        progressbar: bool,
+        reserve_per_device: list[int] | None,
+        use_per_device: list[int] | None,
+        active_devices: list[int],
+        max_chunk_size: int,
+        max_output_size: int,
+        max_output_factor: int,
+        callback_sync: Callable[[int, int], None],
+        generator: bool,
+        config: Config,
+        modules: list,
+        verbose: bool,
+        max_batch_size: int,
+        cache_weakrefs: dict,
+        autosplit_no_forward: bool,
+        export_state_layers: set[int | tuple[int, int]] | None,
+        attached_modules: dict[int, list] | None,
+        attn_device: torch.device | str | int | None,
+        export_state_norm_keys: set[str] | None,
+        touched_devices: list[int],
+        params: dict,
     ):
         current_device_i = 0
         backup_shape, backup_dtype = self.default_load_shape_dtype(max_chunk_size)
         dummy_state = None
         prev_load_device = None
-        touched_devices = []
-        params = self.default_load_params(max_chunk_size)
         # The measuring forwards below exist to observe VRAM allocation; modules with CPU-side
         # compute (CPU-offloaded experts) can skip the host work when they see this flag
         params["autosplit_measure"] = True
-        # Layers a draft model taps: their exported states accumulate in params over the measuring
-        # forwards, so each stays allocated on its device as it does through a real forward
-        if export_state_layers:
-            params["export_state_layers"] = set(export_state_layers)
+        # Layers and final norms a draft model taps: their exported states accumulate in params over
+        # the measuring forwards, so each stays allocated on its device as it does through a real
+        # forward. Looped targets tap (layer_idx, instance) pairs; autosplit runs each module once at
+        # instance 0, so map every tapped instance onto layer_idx and retain extra copies if a layer
+        # is tapped on more than one pass
+        tap_counts = _autosplit_tap_counts(export_state_layers)
+        if tap_counts:
+            params["export_state_layers"] = set(tap_counts)
+        if export_state_norm_keys:
+            params["export_state_norm_keys"] = set(export_state_norm_keys)
         # Modules of a drafter that loads alongside (Model.load_gen), keyed by the module here they
         # follow onto its device. They take their share of the device's budget right after it, and
         # go with it when it moves on
@@ -158,8 +256,6 @@ class Model_LSMixin(ABC):
                 rl = [m for m in self if m.caps.get("recurrent_cache")]
                 if rl:
                     prepare_for_recurrence(None, params, self)
-
-        recurrent_states = params.get("recurrent_states")
 
         # Per device: the budget the memory fraction enforces, and the largest transient any
         # measuring forward has needed there. A module's forward only proves that ITS transient
@@ -341,6 +437,12 @@ class Model_LSMixin(ABC):
                                     print(f" !! autosplit: {module.key} left {resident >> 20} MiB resident during its "
                                           f"measuring forward (budgeted as transient too)" + (f": {tags}" if tags else ""))
 
+                                extra_taps = tap_counts.get(getattr(module, "layer_idx", None), 0) - 1
+                                if extra_taps > 0 and len(params.get("export_states") or []) > num_exports:
+                                    exported = params["export_states"][-1]
+                                    for _ in range(extra_taps):
+                                        params["export_states"].append(torch.empty_like(exported))
+
                                 max_transient[i] = max(max_transient.get(i, 0), transient)
                                 # Models with mixed layer type and dramatically different transient memory requirements
                                 # per layer break the assumption that if layer n fits and subsequently layer n+1 also
@@ -455,17 +557,11 @@ class Model_LSMixin(ABC):
             if generator: yield len(modules), len(modules)
 
             dummy_state = None
-            unset_memory_fraction(touched_devices)
             if verbose:
                 for i in touched_devices:
                     print(f" -- autosplit: cuda:{i} largest measured transient {max_transient.get(i, 0) >> 20} MiB, "
                           f"{torch.cuda.mem_get_info(i)[0] >> 20} MiB free after load")
 
-        if recurrent_states is not None:
-            for rs in recurrent_states:
-                rs.free()
-
-        config.stc.close()
         self.active_devices = active_devices
 
         # Python will not run anything in an async function without at least one yield statement
@@ -492,10 +588,19 @@ class Model_LSMixin(ABC):
                 params["layer_instance"] = instance
                 params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
                 x = module.prepare_for_device(x, params)
+                patched = "forward" in module.__dict__
+                if patched:
+                    pending = params.pop("resid_pending", None)
+                    if pending is not None:
+                        x += pending
+                    if "hc_pending" in params:
+                        hc_flush(params)
                 # Fold this block's MLP residual add into the next block's input norm (same section & device)
                 nxt = mods[i + 1][0] if i + 1 < b else None
                 params["resid_defer"] = (
-                    type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+                    not patched and type(module) is TransformerBlock and
+                    type(nxt) is TransformerBlock and nxt.device == module.device and
+                    "forward" not in nxt.__dict__
                 )
                 x = module.forward(x, params)
             params.pop("resid_defer", None)
@@ -510,10 +615,19 @@ class Model_LSMixin(ABC):
             if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
                 x = x[..., -num:, :].contiguous()
             x = module.prepare_for_device(x, params)
+            patched = "forward" in module.__dict__
+            if patched:
+                pending = params.pop("resid_pending", None)
+                if pending is not None:
+                    x += pending
+                if "hc_pending" in params:
+                    hc_flush(params)
             # A block may leave its final residual add to the next block's input norm (same device)
             nxt = mods[i + 1][0] if i + 1 < b else None
             params["resid_defer"] = (
-                type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+                not patched and type(module) is TransformerBlock and
+                type(nxt) is TransformerBlock and nxt.device == module.device and
+                "forward" not in nxt.__dict__
             )
             x = module.forward(x, params)
         return x

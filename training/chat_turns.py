@@ -74,7 +74,11 @@ def extract_turns(messages):
     turns = []
     for m in messages or []:
         role = (m.get("role") or "").lower()
-        content = (m.get("content") or "").strip()
+        raw = m.get("content")
+        if isinstance(raw, (list, tuple)):
+            content = turn_text(m).strip()
+        else:
+            content = (raw or "").strip()
         if content:
             turns.append({"role": role, "content": content})
     return turns

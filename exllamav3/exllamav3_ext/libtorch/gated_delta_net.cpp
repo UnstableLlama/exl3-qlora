@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <cstdlib>
 #include "gated_delta_net.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -6,10 +7,27 @@
 #include "../util.h"
 #include "../hgemm.cuh"
 #include "../quant/exl3_gemm.cuh"
+#include "../quant/bits_k.cuh"
+#if defined(USE_ROCM)
+    #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+#else
+    #include "../quant/exl3_gemv_fp32.cuh"
+#endif
 #include "../gdn.cuh"
 #include "../add.cuh"
 
 using namespace torch::indexing;
+
+static bool gdn_fuse_conv_enabled()
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char* e = std::getenv("EXL3_GDN_FUSE_CONV");
+        enabled = (e && *e == '0') ? 0 : 1;
+    }
+    return enabled != 0;
+}
 
 at::Tensor BC_GatedDeltaNet::run_bsz1_a
 (
@@ -205,6 +223,13 @@ void BC_GatedDeltaNetSplit::set_qkvz_bundle
     qkvz_size_n = meta.select(0, 2).contiguous().to(dev);
     qkvz_n_stride = meta.select(0, 3).contiguous().to(dev);
     qkvz_had_src = meta.select(0, 4).contiguous().to(dev);
+    {
+        auto t = meta.accessor<int, 2>();
+        std::vector<int> conv_off(slices);
+        for (int j = 0; j < slices; ++j)
+            conv_off[j] = (t[0][j] == 0) ? t[1][j] : -1;
+        qkvz_conv_off = at::tensor(conv_off, at::TensorOptions().dtype(at::kInt)).to(dev);
+    }
     int width = meta[2][0].item<int>();
     qkvz_carrier = at::empty({slices, MAX_R, width}, at::TensorOptions().dtype(at::kFloat).device(dev));
     qkvz_ptrs_trellis = std::move(ptrs_trellis);
@@ -230,8 +255,11 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     Graph* graph
 )
 {
-    int R = (int) (x.size(0) * x.size(1));
+    int bsz = (int) x.size(0);
+    int seqlen = (int) x.size(1);
+    int R = bsz * seqlen;
     bool use_qkvz = qkvz_ptrs_trellis.has_value() && !kda && R <= 32;
+    bool conv_fused = false;
 
     // qkv/z projections: bypass BC_LinearEXL3::run_gr, which hard-refuses graph capture above 1
     // row -- call exl3_gemm_gr directly with this slot's own xh scratch instead, exactly like
@@ -240,13 +268,109 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     {
         // Both projections as one sliced mgemm into the qkv / z statics (no biases by construction)
         TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
-        at::Tensor x3 = x.view({1, R, x.size(2)});
-        at::Tensor carrier = qkvz_carrier.narrow(1, 0, R);
-        exl3_mgemm_gr(x3, qkvz_ptrs_trellis.value(), carrier, qkvz_ptrs_suh.value(), s.qkvz_xh, qkvz_ptrs_svh.value(),
-                      c10::nullopt, c10::nullopt, qkvz_K, -1, qkvz_mcg, qkvz_mul1, -1, -1, 0, graph,
-                      1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, 2);
-        // Runtime LoRA deltas on the bundle's two outputs (no-ops without an adapter)
-        qkv_proj->lora_gr(x, s.qkv, graph);
+        // A runtime LoRA on qkv adds its delta to s.qkv before the conv1d reads it, which the
+        // fused mgemm + conv1d epilogue cannot do: with one attached, take the separate launches
+        if (!qkv_proj->has_lora() &&
+            gdn_fuse_conv_enabled() && (bsz == 1 || seqlen == 1) && R >= 1 && R <= 4 &&
+            x.scalar_type() == at::kHalf &&
+            conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() &&
+            conv_state.size(1) == s.qkv.size(2) &&
+            conv1d_weight.scalar_type() == at::kBFloat16 && conv1d_weight.is_contiguous() &&
+            (!conv1d_bias || (conv1d_bias->scalar_type() == at::kBFloat16 && conv1d_bias->is_contiguous())) &&
+            s.conv_out.scalar_type() == at::kBFloat16 && s.conv_out.is_contiguous() &&
+            slots.scalar_type() == at::kInt && slots.is_contiguous())
+        {
+            const BitsK bk = bits_from_K(qkvz_K);
+            const int cb = qkvz_mul1 ? 2 : (qkvz_mcg ? 1 : 0);
+            cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+#if defined(USE_ROCM)
+            if (!bk.half || exl3_rocm_half_gemv_enabled())
+            {
+                conv_fused = exl3_mgemv_multirow_conv1d_try_launch
+                (
+                    (const half*) x.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_trellis.value().data_ptr(),
+                    (void*) qkvz_carrier.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_suh.value().data_ptr(),
+                    (half*) s.qkvz_xh.data_ptr(),
+                    (const uintptr_t*) qkvz_ptrs_svh.value().data_ptr(),
+                    (const int*) qkvz_size_n.data_ptr(),
+                    (void**) s.qkvz_c_ptrs.data_ptr(),
+                    (const int*) qkvz_n_stride.data_ptr(),
+                    (const int*) qkvz_had_src.data_ptr(),
+                    2,
+                    (const int*) qkvz_conv_off.data_ptr(),
+                    (void*) conv_state.data_ptr(),
+                    (const int*) slots.data_ptr(),
+                    (const void*) conv1d_weight.data_ptr(),
+                    conv1d_bias ? (const void*) conv1d_bias->data_ptr() : nullptr,
+                    (void*) s.conv_out.data_ptr(),
+                    (int) s.qkv.size(2),
+                    (int) conv_state.size(2),
+                    (int) conv1d_weight.size(1),
+                    bsz,
+                    history,
+                    R,
+                    (int) x.size(2),
+                    (int) qkvz_carrier.size(2),
+                    1,
+                    (int) qkvz_carrier.size(0),
+                    bk.half ? EXL3_HALF_BITS(bk.bits) : bk.bits,
+                    cb,
+                    x.get_device(),
+                    stream,
+                    graph
+                );
+            }
+#else
+            conv_fused = exl3_mgemm_fp32_conv1d_try_launch
+            (
+                (const half*) x.data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_trellis.value().data_ptr(),
+                (void*) qkvz_carrier.data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_suh.value().data_ptr(),
+                (const uintptr_t*) qkvz_ptrs_svh.value().data_ptr(),
+                (const int*) qkvz_size_n.data_ptr(),
+                (void**) s.qkvz_c_ptrs.data_ptr(),
+                (const int*) qkvz_n_stride.data_ptr(),
+                (const int*) qkvz_had_src.data_ptr(),
+                (const int*) qkvz_conv_off.data_ptr(),
+                (void*) conv_state.data_ptr(),
+                (const int*) slots.data_ptr(),
+                (const void*) conv1d_weight.data_ptr(),
+                conv1d_bias ? (const void*) conv1d_bias->data_ptr() : nullptr,
+                (void*) s.conv_out.data_ptr(),
+                (int) s.qkv.size(2),
+                (int) conv_state.size(2),
+                (int) conv1d_weight.size(1),
+                bsz,
+                history,
+                R,
+                (int) x.size(2),
+                (int) qkvz_carrier.size(2),
+                1,
+                (int) qkvz_carrier.size(0),
+                bk.bits,
+                bk.half,
+                cb,
+                x.get_device(),
+                stream,
+                graph
+            );
+#endif
+            if (conv_fused)
+                AT_CUDA_CHECK(cudaPeekAtLastError());
+        }
+        if (!conv_fused)
+        {
+            at::Tensor x3 = x.view({1, R, x.size(2)});
+            at::Tensor carrier = qkvz_carrier.narrow(1, 0, R);
+            exl3_mgemm_gr(x3, qkvz_ptrs_trellis.value(), carrier, qkvz_ptrs_suh.value(), s.qkvz_xh, qkvz_ptrs_svh.value(),
+                          c10::nullopt, c10::nullopt, qkvz_K, -1, qkvz_mcg, qkvz_mul1, -1, -1, 0, graph,
+                          1, qkvz_size_n, s.qkvz_c_ptrs, qkvz_n_stride, qkvz_had_src, 2);
+            qkv_proj->lora_gr(x, s.qkv, graph);
+        }
+        // z is not a conv input, so its delta follows either form (no-op without an adapter)
         z_proj->lora_gr(x, s.z_flat, graph);
     }
     else
@@ -257,6 +381,7 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         if (!kda)
             qkv_proj->lora_gr(x, s.qkv, graph);
     }
+    if (graph) s.graph_conv_fused = conv_fused;
 
     if (kda)
     {
@@ -275,6 +400,19 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             lower_bound, beta_scale,
             graph
         );
+
+        cuda_causal_conv1d_update_gr
+        (
+            s.mixed_qkv,
+            conv_state,
+            slots,
+            conv1d_weight,
+            conv1d_bias,
+            s.conv_out,
+            true,
+            history,
+            graph
+        );
     }
     else
     {
@@ -286,39 +424,52 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             z_proj->lora_gr(x, s.z_flat, graph);
         }
 
-        gdn_ba_gemv_gr(x, ba_weight_t, ba_bias, s.ba, graph);
-        // b / a runtime LoRA deltas onto their halves of the merged output (column slices of
-        // the ba static; lora_b takes the row stride)
-        if (b_proj || a_proj)
+        if ((b_proj && b_proj->has_lora()) || (a_proj && a_proj->has_lora()))
         {
+            // A runtime LoRA on b / a adds to the raw projection output, ahead of the gate: the
+            // separate GEMV into the ba static, the deltas onto its two halves (column slices;
+            // lora_b takes the row stride), then the gate op. Its mixed_qkv output is unused:
+            // the conv1d reads s.qkv directly below, as in the fused form
+            gdn_ba_gemv_gr(x, ba_weight_t, ba_bias, s.ba, graph);
             at::Tensor ba_b = s.ba.narrow(-1, 0, num_v_heads);
             at::Tensor ba_a = s.ba.narrow(-1, num_v_heads, num_v_heads);
             if (b_proj) b_proj->lora_gr(x, ba_b, graph);
             if (a_proj) a_proj->lora_gr(x, ba_a, graph);
+            gated_delta_net_fused_op_3_gr
+            (
+                s.qkv, s.ba,
+                dt_bias, a_log,
+                s.mixed_qkv, s.beta, s.g,
+                beta_scale,
+                graph
+            );
+        }
+        else
+        {
+            // Fused b/a GEMV + gate op produces s.beta and s.g directly, and conv1d either ran inside
+            // the qkvz mgemm epilogue above (conv_fused) or reads s.qkv directly (token-major fp32)
+            gdn_ba_gate_gemv_gr(x, ba_weight_t, ba_bias, dt_bias, a_log, s.beta, s.g, beta_scale, graph);
         }
 
-        gated_delta_net_fused_op_3_gr
-        (
-            s.qkv, s.ba,
-            dt_bias, a_log,
-            s.mixed_qkv, s.beta, s.g,
-            beta_scale,
-            graph
-        );
+        if (!conv_fused)
+        {
+            cuda_causal_conv1d_update_gr
+            (
+                s.qkv,
+                conv_state,
+                slots,
+                conv1d_weight,
+                conv1d_bias,
+                s.conv_out,
+                true,
+                history,
+                graph,
+                false,
+                c10::nullopt,
+                true    // token_major: read s.qkv [bsz, seqlen, F] fp32 directly
+            );
+        }
     }
-
-    cuda_causal_conv1d_update_gr
-    (
-        s.mixed_qkv,
-        conv_state,
-        slots,
-        conv1d_weight,
-        conv1d_bias,
-        s.conv_out,
-        true,
-        history,
-        graph
-    );
 
     cuda_recurrent_gated_delta_rule_gr
     (
@@ -402,9 +553,6 @@ void BC_GatedDeltaNetSplit::run_bszN
     // Runtime LoRA sites follow their projections in run_bszN_gr and are patched in the same
     // order (static outputs with their own addresses); no entries without an adapter
     void* xptr = (void*) x.data_ptr();
-    // a_proj's half of the (R, 2 * num_v_heads) ba buffer as a raw offset (what
-    // s.ba.narrow(-1, num_v_heads, num_v_heads) addresses): no per-step tensor views on the replay path
-    void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
     std::vector<PPTR> args;
     args.reserve(24);
     if (kda)
@@ -416,25 +564,48 @@ void BC_GatedDeltaNetSplit::run_bszN
     }
     else if (qkvz_ptrs_trellis.has_value() && (int) (x.size(0) * x.size(1)) <= 32)
     {
-        args.emplace_back(GP_mgemm_A, xptr);                          // sliced qkv+z bundle input
-        qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
-        z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
+        args.emplace_back(GP_mgemm_A, xptr);                          // sliced qkv+z(+conv1d) bundle input
+        if (s.graph_conv_fused)
+        {
+            // conv1d ran in the mgemm epilogue (never with a qkv adapter): its params follow here
+            args.emplace_back(GP_conv1d_state, (void*) conv_state.data_ptr());
+            args.emplace_back(GP_conv1d_slots, (void*) slots.data_ptr());
+        }
+        else if (qkv_proj->has_lora())
+            qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
+        if (z_proj->has_lora())
+            z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
         args.emplace_back(GP_gdn_ba_x, xptr);
-        if (b_proj) b_proj->lora_args(args, xptr, s.ba.data_ptr());
-        if (a_proj) a_proj->lora_args(args, xptr, ba_a_ptr);
+        if (b_proj && b_proj->has_lora())
+            b_proj->lora_args(args, xptr, s.ba.data_ptr());
+        if (a_proj && a_proj->has_lora())
+        {
+            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
+            a_proj->lora_args(args, xptr, ba_a_ptr);
+        }
     }
     else
     {
         args.emplace_back(GP_gemm_A, xptr);                           // qkv_proj input
-        qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
+        if (qkv_proj->has_lora())
+            qkv_proj->lora_args(args, xptr, s.qkv.data_ptr());
         args.emplace_back(GP_gemm_A, xptr);                           // z_proj input
-        z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
+        if (z_proj->has_lora())
+            z_proj->lora_args(args, xptr, s.z_flat.data_ptr());
         args.emplace_back(GP_gdn_ba_x, xptr);
-        if (b_proj) b_proj->lora_args(args, xptr, s.ba.data_ptr());
-        if (a_proj) a_proj->lora_args(args, xptr, ba_a_ptr);
+        if (b_proj && b_proj->has_lora())
+            b_proj->lora_args(args, xptr, s.ba.data_ptr());
+        if (a_proj && a_proj->has_lora())
+        {
+            void* ba_a_ptr = (void*) ((char*) s.ba.data_ptr() + (size_t) num_v_heads * s.ba.stride(-1) * s.ba.element_size());
+            a_proj->lora_args(args, xptr, ba_a_ptr);
+        }
     }
-    args.emplace_back(GP_conv1d_state, (void*) conv_state.data_ptr());
-    args.emplace_back(GP_conv1d_slots, (void*) slots.data_ptr());
+    if (!s.graph_conv_fused)
+    {
+        args.emplace_back(GP_conv1d_state, (void*) conv_state.data_ptr());
+        args.emplace_back(GP_conv1d_slots, (void*) slots.data_ptr());
+    }
     args.emplace_back(GP_gdn_rule_state, (void*) recurrent_state.data_ptr());
     args.emplace_back(GP_gdn_rule_slots, (void*) slots_scan.data_ptr());
     // The speculative-pass scan reads its first token's state from slots_in (recorded after the

@@ -579,12 +579,27 @@ class Attention(Module):
                 self.multi_qkv.K, self.multi_qkv.width, self.multi_qkv.mul1, device,
             ):
                 self.multi_qkv = None
-            # The graph path's bundle takes the relative-state projection along, as one more, narrower slice
+            # The graph path's bundle takes the relative-state projection (target 4) or QSA indexer
+            # qk projection (target 5) along as narrower slices sharing the same input x
             self.multi_qkv_bc = self.multi_qkv
             rel = getattr(self.rel_bias, "proj", None)
+            qsa_proj = getattr(self.qsa_indexer, "index_qk_proj", None)
             if self.multi_qkv is not None and rel is not None and rel.quant_type == "exl3":
                 try:
                     self.multi_qkv_bc = SlicedMultiLinear(self.device, linears, extra = [rel])
+                except (ValueError, AssertionError):
+                    pass
+            elif (
+                os.environ.get("EXL3_QSA_QKV_BUNDLE", "1") != "0" and
+                self.multi_qkv is not None and
+                qsa_proj is not None and qsa_proj.quant_type == "exl3" and
+                qsa_proj.inner.bias is None and qsa_proj.in_features == self.q_proj.in_features
+            ):
+                try:
+                    mq_qsa = SlicedMultiLinear(self.device, linears, extra = [qsa_proj])
+                    extra_tid = len(linears)
+                    mq_qsa.meta[0] = torch.where(mq_qsa.meta[0] == extra_tid, 5, mq_qsa.meta[0])
+                    self.multi_qkv_bc = mq_qsa
                 except (ValueError, AssertionError):
                     pass
         if self.multi_qkv is not None:
@@ -715,8 +730,12 @@ class Attention(Module):
         self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
         self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
         self._lora_bc = (
-            lora_graphed(self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj) and
-            not has_runtime_lora(getattr(self, "kv_proj", None))
+            lora_graphed(
+                self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
+                getattr(self.qsa_indexer, "index_qk_proj", None),
+                getattr(self.rel_bias, "proj", None),
+            ) and
+            not has_runtime_lora(getattr(self, "kv_proj", None), self.sink_proj)
         )
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
@@ -1184,11 +1203,7 @@ class Attention(Module):
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_attn(self, layer) or False)
         if bca:
-            for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
-                bca._configure(b, q, True, 0)
-            if bca.qsa:
-                for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
-                    bca._configure(b, q, True, 1)
+            bca.autosplit_prepare()
 
 
     def autosplit_extra_measure(self, params):
@@ -1449,6 +1464,42 @@ class Attention(Module):
         if qsa_sparse:
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
+        elif (
+            qsa_layer is not None and getattr(qsa_layer, "sysmem", False) and
+            seqlen > 1 and not hasattr(qsa_layer, "qk")
+        ):
+            # Dense FP16 QSA prefill (total_len <= sparse_threshold, <= 9 pages): write to pinned
+            # cache once, then attend from VRAM so multi-block prefill doesn't re-read uncached PCIe
+            qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
+            max_past = int(qsa_seqlens_cpu.max().item())
+            if max_past == 0:
+                o = attn_dispatch(
+                    q = q, k = k, v = v, cache = None, causal = causal,
+                    sm_scale = self.sm_scale, window_size = self.sliding_window,
+                    window_right = self.window_right, softcap = self.logit_softcapping,
+                    non_causal_spans = non_causal_spans, sinks = sinks, rel_bias = rel_bias,
+                    dispatch_cache = self.dispatch_cache,
+                )
+            else:
+                from ..cache.fp16 import CacheLayer_fp16
+                max_pages = (max_past + seqlen + PAGE_SIZE - 1) // PAGE_SIZE
+                bt_act = block_table[:, :max_pages]
+                uniq_p, inv = torch.unique(bt_act.reshape(-1), return_inverse = True)
+                stage_layer = object.__new__(CacheLayer_fp16)
+                stage_layer.k = qsa_layer.k.index_select(0, uniq_p.long())
+                stage_layer.v = qsa_layer.v.index_select(0, uniq_p.long())
+                stage_layer.device = q.device
+                stage_layer.shape = tuple(stage_layer.k.shape)
+                o = attn_dispatch(
+                    q = q, k = k, v = v, cache = stage_layer,
+                    block_table = inv.to(torch.int32).view_as(bt_act),
+                    cache_seqlens = cache_seqlens, causal = causal,
+                    sm_scale = self.sm_scale, window_size = self.sliding_window,
+                    window_right = self.window_right, softcap = self.logit_softcapping,
+                    non_causal_spans = non_causal_spans, sinks = sinks, rel_bias = rel_bias,
+                    dispatch_cache = self.dispatch_cache,
+                    max_kv_len = max_kv_len, staging_pages = staging_pages,
+                )
         else:
             o = attn_dispatch(
                 q = q,

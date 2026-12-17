@@ -75,10 +75,12 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qlora_train_native import (  # noqa: E402
     ThroughputMeter, StepTimer, append_run_log,
-    checkpoint_dir, prune_checkpoints,
+    checkpoint_dir, final_dir, prune_checkpoints,
     save_trainer_state, load_trainer_state, restore_optimizer_state,
+    restore_scheduler_state, restore_training_extras, _opt_param_names, _defer_sigint,
     snapshot_datasets, resolve_resumed_datasets,
     build_optimizer, make_lr_scheduler, resolve_steps_and_warmup,
+    make_batch_iterator,
     parse_lr_group_specs,
     compute_even_split_budgets,
     _FAIL_CTX, _log_failure, _REPORT, _finish_report,
@@ -89,9 +91,11 @@ from qlora_train_pref import (  # noqa: E402
 )
 from run_report import RunLogger  # noqa: E402
 
+import math  # noqa: E402
 from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer  # noqa: E402
 from exllamav3.generator.sampler import ComboSampler  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
 from exllamav3.training.realtime import RealtimeQLoRA  # noqa: E402
 from exllamav3.training.grpo import (  # noqa: E402
     GRPO_LOSS_TYPES, SCALE_REWARDS, IS_LEVELS,
@@ -176,10 +180,10 @@ def sample_completions_native(gen, prompt_rows, max_new_tokens, args, stop_ids,
                            top_p=args.top_p)
     job_idx = {}
     for i, ids in enumerate(prompt_rows):
-        # Job counts the prefill-position sample toward its budget (N yields
-        # N-1 sampled tokens), so ask for max_new_tokens + 1.
+        # Job emits at most max_new_tokens sampled tokens (exact budget; drop
+        # the stale +1 which caused EOS at N+1 to shift the prefix, R2-10/R3-15).
         job = Job(input_ids=torch.tensor([list(ids)], dtype=torch.long),
-                  max_new_tokens=max_new_tokens + 1, sampler=sampler,
+                  max_new_tokens=max_new_tokens, sampler=sampler,
                   seed=seed + i, stop_conditions=list(stop_ids))
         job_idx[job] = i
         gen.enqueue(job)
@@ -201,11 +205,22 @@ def sample_completions_native(gen, prompt_rows, max_new_tokens, args, stop_ids,
     result = []
     stop_set = set(stop_ids)
     for i, toks in enumerate(out):
-        toks = toks[:max_new_tokens]
         ended = reason[i] == "stop_token"
-        if ended and (not toks or toks[-1] not in stop_set):
-            t = stop_tok[i] if stop_tok[i] is not None else next(iter(stop_set))
-            toks = (toks + [int(t)])[-max_new_tokens:]
+        if len(toks) > max_new_tokens:
+            # Overflowed budget before stopping: keep prefix verbatim and mark
+            # truncated unless the budget's last token itself is a stop token.
+            toks = toks[:max_new_tokens]
+            ended = bool(toks) and toks[-1] in stop_set
+        elif ended and (not toks or toks[-1] not in stop_set):
+            if len(toks) < max_new_tokens:
+                # Generator omitted the triggering stop token from token_ids;
+                # append it within budget without ever shifting the prefix.
+                t = stop_tok[i] if stop_tok[i] is not None else next(iter(stop_set))
+                toks = toks + [int(t)]
+            else:
+                # Stop occurred after max_new_tokens non-stop tokens: treat as
+                # truncated within budget rather than dropping token 0.
+                ended = False
         result.append((toks, not ended))
     return result
 
@@ -267,18 +282,22 @@ def generate_and_score(net, batch, args, gen, reward_funcs, reward_weights,
 def _token_logps(net, rows, pad_id, args, truncated=None, reference=False):
     """Per-token completion logps for a list of rows (policy, or the frozen
     base with adapters disabled). Truncated rows are fully masked when
-    --mask-truncated-completions."""
+    --mask-truncated-completions. Scores at ``args.temperature`` so on-policy
+    gradients match the rollout sampling distribution (R2-11)."""
     input_ids, labels, attn = rows_to_batch(rows, pad_id)
     if truncated is not None and args.mask_truncated_completions:
         for i, t in enumerate(truncated):
             if t:
                 labels[i] = -100
+    temp = float(getattr(args, "temperature", 1.0))
     if reference:
         with torch.no_grad(), net.adapters_disabled():
             return net.compute_logps(input_ids, labels, attention_mask=attn,
-                                     chunk=args.ce_chunk, return_per_token=True)
+                                     chunk=args.ce_chunk, return_per_token=True,
+                                     temperature=temp)
     return net.compute_logps(input_ids, labels, attention_mask=attn,
-                             chunk=args.ce_chunk, return_per_token=True)
+                             chunk=args.ce_chunk, return_per_token=True,
+                             temperature=temp)
 
 
 def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
@@ -290,7 +309,6 @@ def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
     rows, adv, trunc = sample["rows"], sample["adv"], sample["truncated"]
     R = len(rows)
     micro = [range(i, min(i + args.batch, R)) for i in range(0, R, args.batch)]
-    n_micro = len(micro)
     total_tokens = sum(len(c) for (_, c), t in zip(rows, trunc)
                        if not (t and args.mask_truncated_completions))
     total = 0.0
@@ -311,11 +329,19 @@ def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
             importance_sampling_level=args.importance_sampling_level,
             max_completion_length=args.max_completion_length,
             total_tokens=total_tokens)
-        if args.loss_type != "dapo":
-            loss = loss / n_micro          # TRL: loss / gradient_accumulation_steps
+        # Weight micro-batches by exact row/token share rather than 1/n_micro
+        # so a short final micro-batch (R % batch != 0) is never overweighted (R2-12).
+        if args.loss_type in ("grpo", "dr_grpo"):
+            loss = loss * (len(idx) / max(R, 1))
+        elif args.loss_type == "bnpo":
+            loss = loss * (float(maskf.sum()) / max(total_tokens, 1))
+        loss_val = loss.item()
+        if not math.isfinite(loss_val):
+            total = loss_val
+            break
         if backward:
             loss.backward()
-        total += loss.item()
+        total += loss_val
         w = float(maskf.sum()) / max(total_tokens, 1)
         for k in agg:
             agg[k] += m[k] * w
@@ -331,10 +357,15 @@ def policy_pass(net, sample, args, pad_id, old_cache=None, ref_cache=None,
 def main():
     try:
         _run_main()
-    except SystemExit:
+    except KeyboardInterrupt as e:
+        _log_failure("interrupted", e)
+        raise SystemExit(130)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            _log_failure("failed", e)
         raise
     except BaseException as e:
-        _log_failure(e)
+        _log_failure("failed", e)
         raise
 
 
@@ -513,6 +544,14 @@ def _run_main():
     ap.add_argument("--no-report", action="store_true")
     ap.add_argument("--run-name", default="")
     args = ap.parse_args()
+    if args.temperature <= 0.0:
+        raise SystemExit("--temperature must be > 0 for GRPO rollouts.")
+    if args.top_k > 0 or args.top_p < 1.0:
+        raise SystemExit(
+            "GRPO on-policy scoring (compute_logps) uses full-vocab temperature "
+            "softmax and does not support truncated rollout filtering "
+            "(--top-k > 0 or --top-p < 1.0); use --top-k 0 --top-p 1.0 (R2-11)."
+        )
 
     from chat_jinja import set_strip_sys_prompt_extras, parse_template_vars
     set_strip_sys_prompt_extras(args.strip_sys_prompt_extras)
@@ -671,9 +710,12 @@ def _run_main():
 
     val_examples = []
     if args.eval_split:
+        eval_kw = dict(data_kw)
+        if args.eval_dataset and args.eval_dataset != args.dataset:
+            eval_kw["config_name"] = None
         val_examples, _ = build_prompt_examples(
             model, tokenizer, args.eval_dataset or args.dataset, args.eval_split,
-            max_samples=args.eval_max_samples, **data_kw)
+            max_samples=args.eval_max_samples, **eval_kw)
         print(f" -- held-out eval: {len(val_examples)} prompts from '{args.eval_split}'")
     elif args.val_frac > 0:
         n_val = max(1, int(len(examples) * args.val_frac))
@@ -764,35 +806,46 @@ def _run_main():
         g["betas"] = betas
     sched = make_lr_scheduler(opt, args.scheduler, args.steps * args.num_iterations,
                               warmup_steps * args.num_iterations)
+    run_fp = {
+        "n_train": len(examples), "prompts_per_step": args.prompts_per_step,
+        "num_generations": args.num_generations, "num_iterations": args.num_iterations,
+        "shuffle_seed": args.shuffle_seed,
+    }
+    yaml_base_lrs = list(sched.base_lrs)
     resume_step, resume_state = 0, None
-    if args.resume and not args.reset_optimizer:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is not None:
-            restore_optimizer_state(opt, resume_state["optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True)
+        elif raw_rs is not None:
+            resume_state = raw_rs
+            restore_optimizer_state(
+                opt, resume_state["optimizer"],
+                saved_param_names=resume_state.get("param_names"),
+                current_param_names=_opt_param_names(opt, net),
+            )
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"), yaml_base_lrs)
+            restore_training_extras(resume_state, net=net, opt=opt, extra_rng=rng,
+                                    fingerprint=run_fp)
             resume_step = int(resume_state["step"])
             print(f" -- resumed trainer state: continuing at step "
                   f"{resume_step + 1}/{args.steps}")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(args.shuffle_seed).shuffle(order)
-            for i in range(0, len(order) - args.prompts_per_step + 1,
-                           args.prompts_per_step):
-                yield [examples[j] for j in order[i:i + args.prompts_per_step]]
+    bgen = make_batch_iterator(
+        examples, args.prompts_per_step, seed=args.shuffle_seed)
 
     def adapter_b_norm():
         with torch.no_grad():
             return sum(w.lora_b.float().pow(2).sum().item()
                        for w in net._wrappers if w.r > 0) ** 0.5
 
-    def save(tag):
-        net.save_adapter(args.out, base_model_name_or_path=args.model)
-        save_trainer_state(args.out, step=step, opt=opt, sched=sched,
-                           best_val=best_val, best_val_step=best_val_step, ema=ema)
-        print(f"{tag} Adapter written to {args.out}")
+    def save(tag, directory=None):
+        directory = directory or args.out
+        net.save_adapter(directory, base_model_name_or_path=args.model)
+        save_trainer_state(directory, step=step, opt=opt, sched=sched,
+                           best_val=best_val, best_val_step=best_val_step,
+                           ema=ema, net=net, extra_rng=rng, fingerprint=run_fp)
+        print(f"{tag} Adapter written to {directory}")
 
     def evaluate():
         """Mean reward over the held-out prompts (--eval-generations
@@ -833,7 +886,6 @@ def _run_main():
         parts += [f"{k[7:]} {val:+.3f}" for k, val in em.items() if k.startswith("reward_")]
         return " | ".join(parts)
 
-    bgen = batches()
     if resume_step:
         for _ in range(resume_step):
             next(bgen)
@@ -954,22 +1006,40 @@ def _run_main():
             timer.mark("data")
 
             # (3): mu optimizer steps over the batch.
-            step_loss, mm = 0.0, {}
+            step_loss, mm, finite_its = 0.0, {}, 0
+            gnorm = float("nan")
             for it in range(args.num_iterations):
                 loss_val, m = policy_pass(net, sample, args, pad_id,
                                           old_cache=old_cache, ref_cache=ref_cache)
                 timer.mark("fwd")
-                gnorm = torch.nn.utils.clip_grad_norm_(
-                    net.trainable_parameters(), args.max_grad_norm or float("inf")).item()
-                opt.step()
-                sched.step()
-                opt.zero_grad(set_to_none=True)
+                is_finite, it_gnorm = clip_grad_norm_if_finite(
+                    net.trainable_parameters(), args.max_grad_norm,
+                    loss_finite=math.isfinite(loss_val),
+                )
+                if not is_finite:
+                    opt.zero_grad(set_to_none=True)
+                    timer.mark("opt")
+                    print(f"  step {step:>5}/{args.steps} (it {it + 1}/{args.num_iterations}) | "
+                          f"WARNING: non-finite loss/grad detected -- skipping optimizer step")
+                    continue
+                gnorm = it_gnorm
+                with _defer_sigint():
+                    opt.step()
+                    sched.step()
+                    opt.zero_grad(set_to_none=True)
+                    if it == args.num_iterations - 1:
+                        done_step = step
                 timer.mark("opt")
-                step_loss += loss_val / args.num_iterations
+                step_loss += loss_val
+                finite_its += 1
                 # Report the LAST pass: on pass 0 the ratio is exactly 1 (old == policy),
                 # so kl/clip_frac from it can never show what mu > 1 actually does
                 mm = m
             timer.end_step()
+            if not finite_its:
+                continue
+            done_step = step
+            step_loss /= finite_its
 
             info = sample["info"]
             sup = mm.get("sup", 0)
@@ -1026,19 +1096,28 @@ def _run_main():
                             save(f"[best step {step}, reward {vl:+.4f}]")
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 cdir = checkpoint_dir(args.out, step)
                 net.save_adapter(cdir, base_model_name_or_path=args.model)
                 save_trainer_state(cdir, step=step, opt=opt, sched=sched,
-                                   best_val=best_val, best_val_step=best_val_step, ema=ema)
+                                   best_val=best_val, best_val_step=best_val_step,
+                                   ema=ema, net=net, extra_rng=rng, fingerprint=run_fp)
                 print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                 prune_checkpoints(args.out, args.keep_checkpoints)
-            done_step = step
     except KeyboardInterrupt:
         step = done_step
         if args.save_best and val_examples:
-            print(f"\nInterrupted at step {step}; keeping best-reward adapter.")
+            if step > 0 and not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                print(f"\nInterrupted at step {step} before any best eval; saving adapter to {args.out}.")
+                save("[interrupted]")
+            else:
+                print(f"\nInterrupted at step {step}; keeping best-reward adapter in {args.out}.")
+                if step > 0:
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             print(f"\nInterrupted at step {step}; saving adapter before exit.")
             if step > 0:
@@ -1063,7 +1142,16 @@ def _run_main():
             print(f"    [eval] final: {fmt_eval(val, em)}")
     else:
         val = None
-    if not (args.save_best and val_examples):
+    # R2-15 / R3-18: final off-cadence eval participates in --save-best selection (higher reward wins).
+    if val is not None and val > best_val:
+        best_val, best_val_step = val, step
+        if args.save_best:
+            save(f"[best final step {step}, reward {val:+.4f}]")
+    if args.save_best and val_examples:
+        if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+            save("Done. [fallback to --out]")
+        save("Done. [final weights]", directory=final_dir(args.out))
+    else:
         save("Done.")
     if torch.cuda.is_available():
         peak_str = " / ".join(f"cuda:{d} {torch.cuda.max_memory_allocated(d) / 1e9:.2f}GB"

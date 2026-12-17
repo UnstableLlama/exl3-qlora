@@ -431,6 +431,26 @@ def test_extract_rich_turns():
     print("extract_rich_turns: OK")
 
 
+def test_strip_sys_prompt_extras_preamble_scoped(tmp_path):
+    """R3-08: strip_sys_prompt_extras must only scrub the template preamble,
+    leaving user/assistant turns containing Current date: or triple newlines intact."""
+    tpl = (
+        "<|sys|>\nKnowledge cutoff: 2025-03\nCurrent date: 2026-12-11\n\n\n<|/sys|>"
+        "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}<|end|>{%- endfor %}"
+    )
+    f = tmp_path / "tpl.jinja"
+    f.write_text(tpl, encoding="utf-8")
+    seg_build, _, _ = cj.jinja_renderers(str(tmp_path), template_file=str(f), strip_extras=True)
+    user_body = "Current date: 1999-01-01\n\n\nKeep me!"
+    asst_body = "Knowledge cutoff: none\n\n\nStill here."
+    segs = seg_build([u(user_body), a(asst_body)])
+    joined = "".join(t for t, _ in segs)
+    assert "2026-12-11" not in joined and "2025-03" not in joined
+    assert user_body in joined, f"user turn corrupted: {joined!r}"
+    assert asst_body in joined, f"assistant turn corrupted: {joined!r}"
+    print("strip_sys_prompt_extras preamble scoping: OK")
+
+
 def test_row_template_extras():
     row = {
         "messages": [u("q")],

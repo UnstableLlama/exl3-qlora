@@ -268,3 +268,14 @@ def test_fused_argmax_matches_torch_path(tmp_path, device, bias, int8):
     x = torch.randn((2, 3, k), generator = g).half().to(device) * 0.1
     ids_f, conf_f, emb_f = sh.argmax(x, embedding = True)
     assert ids_f.shape == (2, 3) and conf_f.shape == (2, 3) and emb_f.shape == (2, 3, k)
+
+
+def test_sparse_head_string_device(tmp_path, device):
+    """SparseHead must accept a Linear loaded with a string device (e.g. model.load('cuda:0'))."""
+    k, n, K = 256, 2048, 4
+    module, _ = build(tmp_path, str(device), k, n, K, "mul1", False, 11)
+    assert isinstance(module.device, str)
+    sh = module.make_sparse_head(128, n, min_evidence = 1.0)
+    assert isinstance(sh.device, torch.device)
+    assert sh.device == torch.device(device)
+    assert sh._fused_available == (sh.device.type == "cuda")

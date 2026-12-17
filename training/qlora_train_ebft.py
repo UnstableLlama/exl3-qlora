@@ -71,11 +71,13 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qlora_train_native import (  # noqa: E402
     ThroughputMeter, StepTimer, append_run_log,
-    checkpoint_dir, prune_checkpoints,
+    checkpoint_dir, final_dir, prune_checkpoints,
     save_trainer_state, load_trainer_state, restore_optimizer_state,
+    restore_scheduler_state, restore_training_extras, _opt_param_names, _defer_sigint,
     snapshot_datasets, resolve_resumed_datasets,
     build_sft_examples, build_lm_examples,
     build_optimizer, make_lr_scheduler, resolve_steps_and_warmup,
+    make_batch_iterator, make_batch_index_iterator,
     parse_lr_group_specs,
     compute_even_split_budgets,
     format_prompt_and_eot, sample,
@@ -84,9 +86,12 @@ from qlora_train_native import (  # noqa: E402
 from run_report import (RunLogger, decode_example_docs,  # noqa: E402
                         start_live_monitor)
 
+import math  # noqa: E402
 from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer  # noqa: E402
 from exllamav3.generator.sampler import ComboSampler  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.realtime import RealtimeQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
 from exllamav3.training.ebft import ebft_rewards, sample_rollouts  # noqa: E402
 
 
@@ -102,26 +107,44 @@ def sup_start(labels):
     return None
 
 
+def valid_anchor_starts(labels, gen_len, min_context):
+    """Return every anchor start ``a >= max(min_context, 1)`` such that the
+    entire ground-truth window ``[a, a + gen_len)`` is supervised
+    (``labels[i] != -100`` for every ``i in range(a, a + gen_len)``).
+
+    Multi-turn safe (R3-05): never places a ground-truth window across masked
+    user turns or trailing masked positions."""
+    n = len(labels)
+    if gen_len <= 0 or n < gen_len:
+        return []
+    lo = max(int(min_context), 1)
+    if lo > n - gen_len:
+        return []
+    # Prefix sum of masked positions: [a, a + gen_len) has no -100 iff
+    # pref[a + gen_len] == pref[a].
+    pref = [0] * (n + 1)
+    acc = 0
+    for i, lbl in enumerate(labels):
+        if lbl == -100:
+            acc += 1
+        pref[i + 1] = acc
+    return [a for a in range(lo, n - gen_len + 1)
+            if pref[a + gen_len] == pref[a]]
+
+
 def pick_anchors(example, gen_len, n_anchors, min_context, rng):
     """Anchor positions for one example: generation starts AT the anchor, the
-    ground-truth window is input_ids[a : a+G]. Valid anchors keep the window
-    inside the supervised span (qa: response-only; pretrain: everything) and
-    at least ``min_context`` context tokens. Sampled with replacement when the
-    valid span is shorter than requested (duplicate groups are harmless --
-    their rollouts differ), never yields fewer than 1 anchor unless the
-    example has no room at all."""
-    ids, labels = example["input_ids"], example["labels"]
-    s = sup_start(labels)
-    if s is None:
+    ground-truth window is input_ids[a : a+G]. Valid anchors require every
+    label in ``[a, a+G)`` to be ``!= -100`` and at least ``min_context``
+    context tokens. Sampled with replacement when fewer than ``n_anchors``
+    valid starts exist; never yields fewer than 1 anchor unless the example
+    has no valid window at all."""
+    valid = valid_anchor_starts(example["labels"], gen_len, min_context)
+    if not valid:
         return []
-    lo = max(s, min_context, 1)
-    hi = len(ids) - gen_len          # anchor a uses window [a, a+G)
-    if hi < lo:
-        return []
-    span = hi - lo + 1
-    if span >= n_anchors:
-        return sorted(rng.sample(range(lo, hi + 1), n_anchors))
-    return sorted(rng.choices(range(lo, hi + 1), k=n_anchors))
+    if len(valid) >= n_anchors:
+        return sorted(rng.sample(valid, n_anchors))
+    return sorted(rng.choices(valid, k=n_anchors))
 
 
 def pad_rows(rows, pad_id):
@@ -179,11 +202,10 @@ def sample_rollouts_native(gen, ctx_rows, gen_len, args, pad_id, seed):
                  for c in ctx_rows]
     job_idx = {}
     for i, ctx in enumerate(ctx_lists):
-        # Job counts the sample taken at the prefill position toward its
-        # budget (job.py: max_new_tokens - 1), so N yields N-1 sampled tokens;
-        # ask for gen_len + 1. The exact-count assert below guards this.
+        # Job emits exact max_new_tokens sampled tokens (job.py: new_tokens >=
+        # max_new_tokens). Request gen_len directly (R2-10 / R3-14).
         job = Job(input_ids=torch.tensor([ctx], dtype=torch.long),
-                  max_new_tokens=gen_len + 1, sampler=sampler, seed=seed + i)
+                  max_new_tokens=gen_len, sampler=sampler, seed=seed + i)
         job_idx[job] = i
         gen.enqueue(job)
     out = [[] for _ in ctx_lists]
@@ -205,23 +227,27 @@ def sample_rollouts_native(gen, ctx_rows, gen_len, args, pad_id, seed):
 
 
 def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
-               gen=None):
+               gen=None, prepicked=None, rl_weight=1.0, ce_weight=1.0):
     """Loss + metrics for one micro-batch of examples.
 
     Returns (loss, metrics) like the other trainers' batch fns; loss is
-    rl_coef * REINFORCE + ce_coef * CE (CE always computed -- it shares no
-    forward with the RL arm here, but it is the cheap part). Metrics carry the
-    reward/calibration diagnostics. ``want_rollouts`` additionally returns
-    decoded-friendly rollout tokens for --inspect-style debugging."""
+    ``rl_coef * rl_weight * REINFORCE + ce_coef * ce_weight * CE`` so grad-accum
+    callers can weight the RL term by rollout-group share and the CE term by
+    shifted supervised-token share separately (R2-13). ``prepicked`` lets the
+    caller pre-select anchors ``(groups, per_ex_anchors)`` across an entire
+    accumulation window before calling ``ebft_batch``."""
     G, n, A = args.gen_len, args.n_samples, args.anchors
 
     # 1. Anchors. Drop examples with no room (short completions).
-    groups = []                      # (ex_idx, anchor)
-    per_ex_anchors = []
-    for bi, ex in enumerate(batch):
-        anchors = pick_anchors(ex, G, A, args.min_context, rng)
-        per_ex_anchors.append(anchors)
-        groups += [(bi, a) for a in anchors]
+    if prepicked is not None:
+        groups, per_ex_anchors = prepicked
+    else:
+        groups = []                      # (ex_idx, anchor)
+        per_ex_anchors = []
+        for bi, ex in enumerate(batch):
+            anchors = pick_anchors(ex, G, A, args.min_context, rng)
+            per_ex_anchors.append(anchors)
+            groups += [(bi, a) for a in anchors]
     if not groups:
         return None, {}
 
@@ -231,9 +257,9 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
         ctx_rows += [batch[bi]["input_ids"][:a]] * n
     ctx_ids, ctx_lens = pad_rows(ctx_rows, pad_id)
     if gen is not None:
-        # Native KV-cached sampler: install the current adapter in the runtime
-        # LoRA slots for the duration of the sampling call. try/finally so a
-        # sampler error can't leave stale weights in the inference path.
+        # Native KV-cached sampler: clear any cached pages from an earlier
+        # adapter before installing the current adapter (R2-14 / R3-39).
+        RealtimeQLoRA.invalidate_generator_cache(gen)
         net.apply_to_native()
         try:
             rows, row_lens = sample_rollouts_native(
@@ -287,15 +313,16 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
     net.train()
 
     # 4. REINFORCE surrogate on the policy (grad path): per-token-MEAN logps
-    # of the sampled window, weighted by the (detached) advantage. Matches the
-    # reference EBFTPolicyLoss (masked_mean over generated tokens, then batch
-    # mean; PPO ratio == 1 single-update surrogate).
+    # of the sampled window at the rollout temperature (R2-11), weighted by the
+    # (detached) advantage. Matches the reference EBFTPolicyLoss (masked_mean
+    # over generated tokens, then batch mean; PPO ratio == 1 single-update).
     R = rows.shape[0]
     labels = torch.full_like(rows, -100)
     for i in range(R):
         labels[i, ctx_lens[i]:ctx_lens[i] + G] = rows[i, ctx_lens[i]:ctx_lens[i] + G]
     logps, counts = net.compute_logps(rows, labels, attention_mask=roll_attn,
-                                      chunk=args.ce_chunk)
+                                      chunk=args.ce_chunk,
+                                      temperature=args.temperature)
     logp_mean = logps / counts.clamp_min(1)
     rl_loss = -(adv.to(logp_mean.device) * logp_mean).mean()
 
@@ -304,10 +331,11 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
     for bi, ex in enumerate(batch):
         lab = torch.as_tensor(ex["labels"], dtype=torch.long)
         seq_labels[bi, :len(lab)] = lab
+    ce_sup = int((seq_labels[:, 1:] != -100).sum())
     ce_loss = net.compute_loss(seq_ids, seq_labels, attention_mask=seq_attn,
                                chunk=args.ce_chunk)
 
-    loss = args.rl_coef * rl_loss + args.ce_coef * ce_loss
+    loss = args.rl_coef * rl_weight * rl_loss + args.ce_coef * ce_weight * ce_loss
     metrics = {
         "rl": rl_loss.item(), "ce": ce_loss.item(),
         "reward": rw["reward"].mean().item(),
@@ -318,6 +346,7 @@ def ebft_batch(net, batch, pad_id, args, rng, blocks, want_rollouts=False,
         "dup": dup_frac,
         "adv_std": rw["advantage"].std().item(),
         "sup": int(counts.sum()),
+        "ce_sup": ce_sup,
         "tot": int(roll_attn.sum()) + int(seq_attn.sum()),
         "n": len(groups),
     }
@@ -416,6 +445,7 @@ def model_self_test(net, batch, pad_id, args, blocks, gen=None):
     # (fused fp16 kernels vs dequant matmul). Reported, and loosely asserted:
     # either the argmax tokens agree or the top-20 logprob gap is small.
     ctx = torch.as_tensor(ex["input_ids"][:48], dtype=torch.long).tolist()
+    RealtimeQLoRA.invalidate_generator_cache(gen)
     net.apply_to_native()
     try:
         job = Job(input_ids=torch.tensor([ctx], dtype=torch.long),
@@ -697,6 +727,16 @@ def _run_main():
     ap.add_argument("--live-report-port", type=int, default=0,
                     help="Port for --live-report (default 0 = pick a free one).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
+    if args.temperature <= 0.0:
+        raise SystemExit("--temperature must be > 0 for EBFT rollouts.")
+    if args.top_k > 0 or args.top_p < 1.0:
+        raise SystemExit(
+            "EBFT on-policy scoring (compute_logps) uses full-vocab temperature "
+            "softmax and does not support truncated rollout filtering "
+            "(--top-k > 0 or --top-p < 1.0); use --top-k 0 --top-p 1.0 (R2-11)."
+        )
 
     # Process-wide, before any renderer is built (see chat_jinja).
     from chat_jinja import set_strip_sys_prompt_extras
@@ -856,10 +896,11 @@ def _run_main():
     # present, else builds one over the small cache allocated before load().
     sample_gen = None
     build_prompt = None
+    sample_eot = None
     from chat_jinja import parse_template_vars
     template_vars = parse_template_vars(args.template_vars)
     if args.sample_every:
-        build_prompt, _ = format_prompt_and_eot(
+        build_prompt, sample_eot = format_prompt_and_eot(
             model, tokenizer, args.prompt_format,
             chat_template_file=args.chat_template_file,
             template_vars=template_vars)
@@ -880,7 +921,7 @@ def _run_main():
         try:
             with torch.inference_mode():
                 txt = sample(model, sampler_cache, tokenizer, sample_gen,
-                             build_prompt, args.sample_prompt)
+                             build_prompt, args.sample_prompt, eot=sample_eot)
         finally:
             net.remove_from_native()
             net.train()
@@ -904,7 +945,8 @@ def _run_main():
         examples = build_lm_examples(
             tokenizer, args.dataset, args.dataset_split, args.seq_len,
             text_key=args.text_key, max_samples=args.max_samples,
-            config_name=args.dataset_config)
+            config_name=args.dataset_config,
+            shuffle=args.shuffle, shuffle_seed=args.shuffle_seed)
     # Drop rows that can't host a single anchor.
     usable = [ex for ex in examples
               if pick_anchors(ex, args.gen_len, 1, args.min_context, random.Random(0))]
@@ -918,6 +960,8 @@ def _run_main():
 
     val_examples = []
     if args.eval_split:
+        eval_cfg = (None if (args.eval_dataset and args.eval_dataset != args.dataset)
+                    else args.dataset_config)
         if args.mode == "qa":
             val_examples = build_sft_examples(
                 model, tokenizer, args.eval_dataset or args.dataset,
@@ -928,7 +972,7 @@ def _run_main():
                 min_response_words=args.min_response_words,
                 messages_key=args.messages_key,
                 prompt_format=args.prompt_format,
-                config_name=args.dataset_config,
+                config_name=eval_cfg,
                 chat_template_file=args.chat_template_file,
                 template_vars=template_vars)
         else:
@@ -936,7 +980,7 @@ def _run_main():
                 tokenizer, args.eval_dataset or args.dataset, args.eval_split,
                 args.seq_len, text_key=args.text_key,
                 max_samples=args.eval_max_samples,
-                config_name=args.dataset_config)
+                config_name=eval_cfg)
         print(f" -- held-out eval: {len(val_examples)} examples from "
               f"'{args.eval_split}'")
     elif args.val_frac > 0:
@@ -985,37 +1029,31 @@ def _run_main():
     for g in opt.param_groups:
         g["betas"] = betas
     sched = make_lr_scheduler(opt, args.scheduler, args.steps, warmup_steps)
+    run_fp = {
+        "n_train": len(examples), "batch": args.batch, "grad_accum": args.grad_accum,
+        "world_size": 1, "shuffle_seed": args.shuffle_seed, "seq_len": args.seq_len,
+    }
     resume_step, resume_state = 0, None
     yaml_base_lrs = list(sched.base_lrs)  # per-group base LRs from the CONFIG
-    if args.resume and not args.reset_optimizer:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is not None:
-            restore_optimizer_state(opt, resume_state["optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
-            # Config lr wins on resume (see the SFT trainer): re-base the
-            # restored schedule at the config value; moments/position kept.
-            if list(sched.base_lrs) != yaml_base_lrs:
-                old_lr = sched.base_lrs[0]
-                sched.base_lrs = list(yaml_base_lrs)
-                for g, base, fn in zip(opt.param_groups, sched.base_lrs,
-                                       sched.lr_lambdas):
-                    g["initial_lr"] = base
-                    g["lr"] = base * fn(sched.last_epoch)
-                sched._last_lr = [g["lr"] for g in opt.param_groups]
-                print(f" -- resume LR override: base lr {old_lr:.2e} "
-                      f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
-                      f"optimizer moments and schedule position kept")
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True)
+        elif raw_rs is not None:
+            resume_state = raw_rs
+            restore_optimizer_state(
+                opt, resume_state["optimizer"],
+                saved_param_names=resume_state.get("param_names"),
+                current_param_names=_opt_param_names(opt, net),
+            )
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"), yaml_base_lrs)
+            restore_training_extras(resume_state, net=net, opt=opt, extra_rng=rng,
+                                    fingerprint=run_fp)
             resume_step = int(resume_state["step"])
             print(f" -- resumed trainer state: continuing at step "
                   f"{resume_step + 1}/{args.steps}")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(args.shuffle_seed).shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [examples[j] for j in order[i:i + args.batch]]
+    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed)
 
     b0_refs = []
     with torch.no_grad():
@@ -1039,11 +1077,13 @@ def _run_main():
                     tot += (w.lora_b.detach().float().cpu() - b0).pow(2).sum().item()
             return tot ** 0.5
 
-    def save(tag):
-        net.save_adapter(args.out, base_model_name_or_path=args.model)
-        save_trainer_state(args.out, step=step, opt=opt, sched=sched,
-                           best_val=best_val, best_val_step=best_val_step, ema=ema)
-        print(f"{tag} Adapter written to {args.out}")
+    def save(tag, directory=None):
+        directory = directory or args.out
+        net.save_adapter(directory, base_model_name_or_path=args.model)
+        save_trainer_state(directory, step=step, opt=opt, sched=sched,
+                           best_val=best_val, best_val_step=best_val_step,
+                           ema=ema, net=net, extra_rng=rng, fingerprint=run_fp)
+        print(f"{tag} Adapter written to {directory}")
 
     # CFM eval subset (--eval-cfm-samples): the rollout pass is the expensive
     # part of eval; a fixed-seed subset keeps the CFM trend comparable across
@@ -1122,7 +1162,6 @@ def _run_main():
             parts.append(f"{em['eval_s']:.0f}s")
         return " | ".join(parts)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward the data stream to where the original process stopped
         # (see the SFT trainer; doc/bug_resume_data_order.md). Deterministic
@@ -1174,14 +1213,14 @@ def _run_main():
         print(" -- --live-report needs the local report; ignoring "
               "(--no-report set or no --out)")
     elif args.live_report:
-        live_orders = {"order": list(range(len(examples))), "perms": []}
-        live_mpe = max(1, len(examples) // args.batch)  # micro-batches per pass
+        live_idx_gen = make_batch_index_iterator(
+            len(examples), args.batch, seed=args.shuffle_seed)
+        live_cache: list[list[int]] = []
 
-        def live_perm(e):
-            while len(live_orders["perms"]) <= e:
-                random.Random(args.shuffle_seed).shuffle(live_orders["order"])
-                live_orders["perms"].append(live_orders["order"][:])
-            return live_orders["perms"][e]
+        def live_mb(m):
+            while len(live_cache) <= m:
+                live_cache.append(next(live_idx_gen))
+            return live_cache[m]
 
         def live_batch_fn(s):
             if not (0 < s <= args.steps):
@@ -1189,10 +1228,10 @@ def _run_main():
             mbs = []
             for g in range(args.grad_accum):
                 m = (s - 1) * args.grad_accum + g
-                e, w = divmod(m, live_mpe)
+                e = (m * args.batch) // max(len(examples), 1)
                 seqs = [{"index": j,
                          "docs": decode_example_docs(tokenizer, examples[j])}
-                        for j in live_perm(e)[w * args.batch:(w + 1) * args.batch]]
+                        for j in live_mb(m)]
                 mbs.append({"micro": g, "epoch": e, "sequences": seqs})
             return {"step": s, "micro_batches": mbs}
 
@@ -1278,35 +1317,70 @@ def _run_main():
             step_m = {}
             timer.begin_step()
             window = [next(bgen) for _ in range(args.grad_accum)]
-            timer.mark("data")
-            n_micro = 0
+            # Pre-select anchors and count shifted CE tokens across the entire
+            # accumulation window so RL uses the exact rollout-group denominator
+            # and CE uses the exact shifted supervised-token denominator (R2-13).
+            win_plan = []
             for batch in window:
+                groups, per_ex_anchors = [], []
+                for bi, ex in enumerate(batch):
+                    anchors = pick_anchors(ex, args.gen_len, args.anchors,
+                                           args.min_context, rng)
+                    per_ex_anchors.append(anchors)
+                    groups += [(bi, a) for a in anchors]
+                if not groups:
+                    continue
+                ce_sup = sum(sum(1 for l in ex["labels"][1:] if l != -100)
+                             for ex in batch)
+                win_plan.append((batch, (groups, per_ex_anchors), len(groups), ce_sup))
+            timer.mark("data")
+            if not win_plan:
+                print(f"  step {step}: no usable anchors in window, skipped")
+                continue
+            total_groups = max(sum(g for _, _, g, _ in win_plan), 1)
+            total_ce_sup = max(sum(c for _, _, _, c in win_plan), 1)
+            step_finite = True
+            for batch, prepicked, n_grp, ce_sup in win_plan:
+                rl_w = n_grp / total_groups
+                ce_w = ce_sup / total_ce_sup
                 loss, m = ebft_batch(net, batch, pad_id, args, rng, blocks,
-                                     gen=gen)
+                                     gen=gen, prepicked=prepicked,
+                                     rl_weight=rl_w, ce_weight=ce_w)
                 if loss is None:
                     continue
-                n_micro += 1
                 loss_val = loss.item()
                 timer.mark("fwd")
-                (loss / len(window)).backward()
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
+                loss.backward()
                 timer.mark("bwd")
-                accum_loss += loss_val / len(window)
+                accum_loss += loss_val
                 step_sup += m["sup"]
                 step_tot += m["tot"]
-                for k in ("rl", "ce", "reward", "align", "div", "cfm",
+                for k in ("rl", "reward", "align", "div", "cfm",
                           "fmw", "dup", "adv_std"):
                     s, c = step_m.get(k, (0.0, 0))
                     step_m[k] = (s + m[k] * m["n"], c + m["n"])
-            if not n_micro:
-                print(f"  step {step}: no usable anchors in window, skipped")
-                continue
+                s, c = step_m.get("ce", (0.0, 0))
+                step_m["ce"] = (s + m["ce"] * m["ce_sup"], c + m["ce_sup"])
 
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                net.trainable_parameters(), args.max_grad_norm or float("inf")
-            ).item()
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
+            is_finite, gnorm = clip_grad_norm_if_finite(
+                net.trainable_parameters(), args.max_grad_norm,
+                loss_finite=step_finite,
+            )
+            if not is_finite:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                      f"loss/grad detected -- skipping optimizer step")
+                continue
+            with _defer_sigint():
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                done_step = step
             timer.mark("opt")
             timer.end_step()
 
@@ -1373,25 +1447,31 @@ def _run_main():
                 live_sample(f"[step {step}]")
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
 
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 cdir = checkpoint_dir(args.out, step)
                 net.save_adapter(cdir, base_model_name_or_path=args.model)
                 save_trainer_state(cdir, step=step, opt=opt, sched=sched,
                                    best_val=best_val, best_val_step=best_val_step,
-                                   ema=ema)
+                                   ema=ema, net=net, extra_rng=rng, fingerprint=run_fp)
                 print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                 prune_checkpoints(args.out, args.keep_checkpoints)
-
-            # Reached only if the whole iteration ran: this step is now durable.
-            done_step = step
     except KeyboardInterrupt:
         # Roll back to the last completed step so the saved counter, the
         # scheduler and the data stream all agree.
         step = done_step
         if args.save_best and val_examples:
-            print(f"\nInterrupted at step {step}; keeping best-val adapter.")
+            if step > 0 and not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                print(f"\nInterrupted at step {step} before any best eval; saving adapter to {args.out}.")
+                save("[interrupted]")
+            else:
+                print(f"\nInterrupted at step {step}; keeping best-val adapter in {args.out}.")
+                if step > 0:
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             print(f"\nInterrupted at step {step}; saving adapter before exit.")
             if step > 0:
@@ -1416,7 +1496,17 @@ def _run_main():
             print(f"    [eval] final: {fmt_eval(val_loss, em)}")
     else:
         val_loss = None
-    if not (args.save_best and val_examples):
+    # R2-15 / R3-18: final off-cadence eval participates in --save-best selection.
+    if val_loss is not None and val_loss < best_val:
+        best_val = val_loss
+        best_val_step = step
+        if args.save_best:
+            save(f"[best final step {step}, val {val_loss:.4f}]")
+    if args.save_best and val_examples:
+        if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+            save("Done. [fallback to --out]")
+        save("Done. [final weights]", directory=final_dir(args.out))
+    else:
         save("Done.")
     if torch.cuda.is_available():
         peak_str = " / ".join(

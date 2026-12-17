@@ -145,17 +145,25 @@ def test_bc_attn_graph_dispatch_guarded(fname):
     _forward_refresh_then(
         cls, r"_bc_slot_ok\(bsz, seqlen\) and self\._lora_bc\b")
     if fname == "attn.py":
-        # BC_Attention has no stage for a fused kv projection
+        # BC_Attention has no stage for fused kv_proj or projected sinks, and graphs qsa/rel_bias
         assert re.search(
             r"self\._lora_bc = \(\s*"
-            r"lora_graphed\(self\.q_proj, self\.k_proj, self\.v_proj, self\.o_proj, self\.g_proj\) and\s*"
-            r"not has_runtime_lora\(getattr\(self, \"kv_proj\", None\)\)\s*\)",
-            refresh), f"{fname}: _lora_refresh lost the graph hand-off / kv_proj guard"
+            r"lora_graphed\(\s*"
+            r"self\.q_proj, self\.k_proj, self\.v_proj, self\.o_proj, self\.g_proj,\s*"
+            r"getattr\(self\.qsa_indexer, \"index_qk_proj\", None\),\s*"
+            r"getattr\(self\.rel_bias, \"proj\", None\),\s*"
+            r"\) and\s*"
+            r"not has_runtime_lora\(getattr\(self, \"kv_proj\", None\), self\.sink_proj\)\s*\)",
+            refresh), f"{fname}: _lora_refresh lost the graph hand-off / kv_proj / sink_proj guard"
     else:
         assert re.search(
-            r"self\._lora_bc = "
-            r"lora_graphed\(self\.q_proj, self\.k_proj, self\.v_proj, self\.o_proj, self\.g_proj\)\s*$",
-            refresh, re.M), f"{fname}: _lora_refresh lost the graph hand-off guard"
+            r"self\._lora_bc = \(\s*"
+            r"lora_graphed\(\s*"
+            r"self\.q_proj, self\.k_proj, self\.v_proj, self\.o_proj, self\.g_proj,\s*"
+            r"getattr\(self\.rel_bias, \"proj\", None\),\s*"
+            r"\) and\s*"
+            r"not has_runtime_lora\(self\.sink_proj\)\s*\)",
+            refresh), f"{fname}: _lora_refresh lost the graph hand-off / sink_proj guard"
 
 
 @pytest.mark.parametrize("fname", ["attn.py", "sliding_attn.py"])
@@ -323,7 +331,7 @@ def test_moe_expert_dispatch_guarded():
     # (which emits the LoRA nodes) instead
     bsmlp = _src("exllamav3", "exllamav3_ext", "libtorch", "blocksparse_mlp.cpp")
     assert re.search(
-        r"if \(sh_coop && !shared_experts_lora\(\) && ",
+        r"run_sh_coop = sh_coop && !shared_experts_lora\(\) && ",
         bsmlp), "BC_BlockSparseMLP::run_bszN: shared-expert fused launch lost its runtime-LoRA check"
     assert re.search(
         r"else if \(shared_experts\)\s*\{[^}]*?shared_experts->run_bszN\(",
@@ -479,6 +487,29 @@ def test_mgemm_lora_delta_parity_gpu():
                         *gmlp.gates, *gmlp.ups, *gmlp.downs))
 
     lora.unload()
+
+
+def test_shared_kv_dsv4_ple_sparse_head_guarded():
+    # Newer fused/graph modules (SharedKVAttention, DSV4Attention/DSV4Compressor,
+    # PLELayer, SparseHead) must also decline their fused/graph paths while a
+    # runtime LoRA is attached to any projection they read directly.
+    skv = _class_src(_src("exllamav3", "modules", "shared_kv_attn.py"), "SharedKVAttention")
+    assert "self._lora_any = has_runtime_lora(self.q_proj, self.o_proj)" in _lora_refresh_src(skv)
+    _forward_refresh_then(skv, r"bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen and not self\._lora_any\b")
+
+    dsv4_src = _src("exllamav3", "modules", "dsv4.py")
+    dsv4 = _class_src(dsv4_src, "DSV4Attention")
+    assert "self._lora_any = has_runtime_lora(*projs)" in _lora_refresh_src(dsv4)
+    assert "and not self._lora_any" in dsv4
+    comp = _class_src(dsv4_src, "DSV4Compressor")
+    assert "self._lora_any = has_runtime_lora(self.wkv, self.wgate)" in comp
+    assert "and not self._lora_any" in comp
+
+    ple = _class_src(_src("exllamav3", "modules", "ple.py"), "PLELayer")
+    assert "self._lora_any = has_runtime_lora(self.key_proj, self.value_proj, self.kv_proj)" in ple
+
+    sh = _class_src(_src("exllamav3", "modules", "sparse_head.py"), "SparseHead")
+    assert "self.linear.lora_a_tensors" in sh
 
 
 def test_has_runtime_lora_semantics():

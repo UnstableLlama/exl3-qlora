@@ -120,7 +120,8 @@ class _ExpertLoRABank:
                 a, b = l.lora_a_tensors[key], l.lora_b_tensors[key]
                 if (
                     a.shape != a0.shape or b.shape != b0.shape or a.dtype != torch.half or b.dtype != torch.half or
-                    a.device != a0.device or b.device != a0.device or a.shape[0] != b.shape[0]
+                    a.device != a0.device or b.device != a0.device or a.shape[0] != b.shape[0] or
+                    a.shape[1] != l.in_features or b.shape[1] < l.out_features_unpadded
                 ):
                     return None
             sa = torch.stack([l.lora_a_tensors[key] for l in linears])
@@ -128,7 +129,6 @@ class _ExpertLoRABank:
             for i, l in enumerate(linears):
                 l.lora_a_tensors[key] = sa[i]
                 l.lora_b_tensors[key] = sb[i]
-                l.lora_sync()
             stacks[name] = (sa, sb)
         return _ExpertLoRABank(stacks)
 
@@ -1160,6 +1160,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.cpu_unload()
         self.bc = None
         self.bc_routable = None
+        self._lora_bank = None
         self.fused_mode_buffers = None
         self.batch_recon = None
         if self.multi_gate is not None:
@@ -1210,7 +1211,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         bank = self._lora_bank
         n = es.shape[0]
         mask = None
-        if n > LORA_BANK_GATHER_ASN:
+        if n > LORA_BANK_GATHER_ASN and self.num_experts <= 128:
             mask = torch.zeros((n, self.num_experts, 1), dtype = torch.half, device = y.device)
             mask.view(n, self.num_experts).scatter_(1, es.unsqueeze(1), 1.0)
         xs = y.index_select(0, token_sorted)
@@ -1919,7 +1920,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # graph declined (see the branch above); one it accepted is applied inside that graph
         else:
             assert bszn_eligible and not experts_lora and not sh_fused_lora
-            self.bc.run_bszN(y, selected_experts, routing_weights)
+            # On ROCm with a pending CPU-split handoff, keep the shared expert on main_stream
+            # (unless EXL3_MOE_SHARED_STREAM=1 forces aux stream): cross-stream hipEvent syncs
+            # contend with hipStreamWaitValue64 and slow CPU-split decode (issue #706), while
+            # pure-GPU decode keeps the aux-stream overlap.
+            if torch.version.hip and cpu_pending is not None:
+                self.bc.run_bszN(y, selected_experts, routing_weights, False)
+            else:
+                self.bc.run_bszN(y, selected_experts, routing_weights)
             final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
             bc_sh_exp = self.bc_sh_exp
 

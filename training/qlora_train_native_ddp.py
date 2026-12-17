@@ -46,10 +46,12 @@ import torch.distributed as dist
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qlora_train_native import (  # noqa: E402
     build_sft_examples, build_lm_examples, pack_examples, collate, make_lr_scheduler,
+    make_batch_iterator, make_batch_index_iterator, balance_for_ddp,
     parse_lr_group_specs,
     resolve_steps_and_warmup, ThroughputMeter, StepTimer, append_run_log,
-    checkpoint_dir, prune_checkpoints,
+    checkpoint_dir, final_dir, prune_checkpoints,
     save_trainer_state, load_trainer_state, restore_optimizer_state,
+    restore_scheduler_state, restore_training_extras, _opt_param_names, _defer_sigint,
     snapshot_datasets, resolve_resumed_datasets,
     format_prompt_and_eot, sample,
     _FAIL_CTX, _log_failure, _REPORT, _finish_report,
@@ -57,8 +59,12 @@ from qlora_train_native import (  # noqa: E402
 from run_report import (RunLogger, decode_example_docs,  # noqa: E402
                         start_live_monitor)
 
+import math  # noqa: E402
 from exllamav3 import Config, Model, Tokenizer  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import (  # noqa: E402
+    clip_grad_norm_if_finite, grads_are_finite,
+)
 
 
 def ddp_setup():
@@ -76,6 +82,38 @@ def ddp_setup():
 
 def is_main(rank):
     return rank == 0
+
+
+def ddp_allreduce_grads(params, world_size: int, device) -> None:
+    """Average trainable grads across DDP ranks using a global per-param usage
+    bitmap (R2-07/R2-08): only all-reduce params that received a grad on AT
+    LEAST ONE rank. Untouched MoE experts remain ``grad=None`` on every rank
+    (avoiding spurious AdamW weight decay / momentum updates), while experts
+    routed on a subset of ranks zero-fill on idle ranks so collectives stay
+    in strict lockstep."""
+    params = list(params)
+    if not params:
+        return
+    used = torch.tensor([1 if p.grad is not None else 0 for p in params],
+                        dtype=torch.int32, device=device)
+    dist.all_reduce(used, op=dist.ReduceOp.MAX)
+    for p, u in zip(params, used.tolist()):
+        if not u:
+            continue
+        if p.grad is None:
+            p.grad = torch.zeros_like(p)
+        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+        p.grad /= world_size
+
+
+def ddp_broadcast_flag(flag: bool, rank: int, device) -> bool:
+    """Broadcast rank 0's boolean decision to all ranks before entering a
+    collective/barrier (R2-09) so minor floating-point eval drift or
+    filesystem visibility skew can never deadlock ``dist.barrier()``."""
+    t = torch.tensor([1 if (is_main(rank) and flag) else 0],
+                     dtype=torch.int32, device=device)
+    dist.broadcast(t, src=0)
+    return bool(t.item())
 
 
 def main():
@@ -389,6 +427,8 @@ def _run_main():
                          "dequants per step, costs VRAM; a net loss under the "
                          "default fast path -- see the single-GPU arm).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
 
     # Process-wide, before any renderer is built (see chat_jinja).
     from chat_jinja import set_strip_sys_prompt_extras
@@ -668,8 +708,9 @@ def _run_main():
         print(" -- eva init skipped on --resume (the checkpoint's adapters "
               "already carry it)")
 
+    examples = balance_for_ddp(examples, world_size, args.batch)
     shard = examples[rank::world_size]
-    assert shard, "no training examples on this rank"
+    assert len(shard) >= args.batch, "insufficient training examples on this rank"
 
     # Finalize step count (from --epochs over the FULL train set) and warmup.
     eff_batch = args.batch * world_size * args.grad_accum
@@ -701,11 +742,11 @@ def _run_main():
 
     # Live-sample generator (rank 0 only; see --sample-every). The barrier keeps
     # the other ranks in lockstep while rank 0 generates.
-    generator, build_prompt = None, None
+    generator, build_prompt, sample_eot = None, None, None
     if args.sample_every:
         if is_main(rank):
             from exllamav3 import Generator
-            build_prompt, _ = format_prompt_and_eot(
+            build_prompt, sample_eot = format_prompt_and_eot(
                 model, tokenizer, args.prompt_format,
                 chat_template_file=args.chat_template_file,
                 template_vars=template_vars)
@@ -713,7 +754,7 @@ def _run_main():
             net.eval()
             with torch.inference_mode():
                 base = sample(model, cache, tokenizer, generator, build_prompt,
-                              args.sample_prompt)
+                              args.sample_prompt, eot=sample_eot)
             net.train()
             print(f"\n\U0001f3ad  baseline (step 0): {args.sample_prompt}\n     -> {base}\n")
         dist.barrier()
@@ -732,29 +773,29 @@ def _run_main():
     # Restore optimizer/schedule/step from the resumed checkpoint (every rank loads
     # the same trainer_state.pt; ranks hold identical synced state after each
     # all-reduce, so this keeps them in lockstep). --reset-optimizer skips it.
+    run_fp = {
+        "n_train": len(examples), "batch": args.batch, "grad_accum": args.grad_accum,
+        "world_size": world_size, "shuffle_seed": args.shuffle_seed,
+        "pack": bool(args.pack), "seq_len": args.seq_len,
+    }
     resume_step, resume_state = 0, None
     yaml_base_lrs = list(sched.base_lrs)  # per-group base LRs from the CONFIG
-    if args.resume and not args.reset_optimizer:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is not None:
-            restore_optimizer_state(opt, resume_state["optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
-            # Config lr wins on resume (see the single-GPU arm): re-base the
-            # restored schedule at the config value; moments/position kept.
-            # Deterministic, so every rank applies the identical override.
-            if list(sched.base_lrs) != yaml_base_lrs:
-                old_lr = sched.base_lrs[0]
-                sched.base_lrs = list(yaml_base_lrs)
-                for g, base, fn in zip(opt.param_groups, sched.base_lrs,
-                                       sched.lr_lambdas):
-                    g["initial_lr"] = base
-                    g["lr"] = base * fn(sched.last_epoch)
-                sched._last_lr = [g["lr"] for g in opt.param_groups]
-                if is_main(rank):
-                    print(f" -- resume LR override: base lr {old_lr:.2e} "
-                          f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
-                          f"optimizer moments and schedule position kept")
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True,
+                                    verbose=is_main(rank))
+        elif raw_rs is not None:
+            resume_state = raw_rs
+            restore_optimizer_state(
+                opt, resume_state["optimizer"],
+                saved_param_names=resume_state.get("param_names"),
+                current_param_names=_opt_param_names(opt, net),
+            )
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"),
+                                    yaml_base_lrs, verbose=is_main(rank))
+            restore_training_extras(resume_state, net=net, opt=opt,
+                                    fingerprint=run_fp, verbose=is_main(rank))
             resume_step = int(resume_state["step"])
             if is_main(rank):
                 print(f" -- resumed trainer state from {args.resume}: continuing at "
@@ -779,31 +820,29 @@ def _run_main():
                   "(--no-report set or no --out)")
         else:
             live_shards = [examples[r::world_size] for r in range(world_size)]
-            live_orders = [{"rng": random.Random(1234 + r),
-                            "order": list(range(len(live_shards[r]))),
-                            "perms": []} for r in range(world_size)]
+            live_gens = [make_batch_index_iterator(
+                len(live_shards[r]), args.batch, seed=args.shuffle_seed + 1234 + r)
+                for r in range(world_size)]
+            live_caches: list[list[list[int]]] = [[] for _ in range(world_size)]
 
-            def live_perm(r, e):
-                st = live_orders[r]
-                while len(st["perms"]) <= e:
-                    st["rng"].shuffle(st["order"])
-                    st["perms"].append(st["order"][:])
-                return st["perms"][e]
+            def live_mb(r, m):
+                c = live_caches[r]
+                while len(c) <= m:
+                    c.append(next(live_gens[r]))
+                return c[m]
 
             def live_batch_fn(s):
                 if not (0 < s <= args.steps):
                     raise ValueError(f"step must be in [1, {args.steps}]")
                 mbs = []
                 for r in range(world_size):
-                    mpe = max(1, len(live_shards[r]) // args.batch)
                     for g in range(args.grad_accum):
                         m = (s - 1) * args.grad_accum + g
-                        e, w = divmod(m, mpe)
+                        e = (m * args.batch) // max(len(live_shards[r]), 1)
                         seqs = [{"index": r + j * world_size,  # pre-shard index
                                  "docs": decode_example_docs(
                                      tokenizer, live_shards[r][j])}
-                                for j in live_perm(r, e)[w * args.batch:
-                                                         (w + 1) * args.batch]]
+                                for j in live_mb(r, m)]
                         mbs.append({"micro": g, "epoch": e, "rank": r,
                                     "sequences": seqs})
                 return {"step": s, "micro_batches": mbs}
@@ -840,41 +879,21 @@ def _run_main():
                     tot += (w.lora_b.detach().float().cpu() - b0).pow(2).sum().item()
             return tot ** 0.5
 
-    def batches():
-        order = list(range(len(shard)))
-        # Per-rank RNG so shards reshuffle independently each epoch.
-        rng = random.Random(1234 + rank)
-        while True:
-            rng.shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [shard[j] for j in order[i:i + args.batch]]
+    bgen = make_batch_iterator(
+        shard, args.batch, seed=args.shuffle_seed + 1234 + rank)
 
     def allreduce_grads():
-        # Average trainable grads across ranks == DDP. Once per optimizer step,
-        # after accumulation, before clipping. NB: with --train-embeddings/-head
-        # the embed/head grads (vocab x hidden) are reduced here too -- much
-        # larger than the usual few-MB LoRA grads.
-        #
-        # Zero-fill missing grads first: with routed-expert adapters
-        # (expert_* targets on a MoE model) an expert can receive tokens on
-        # one rank but not another, leaving p.grad None on some ranks only --
-        # the old per-rank `if grad is not None: all_reduce` would then pair
-        # MISMATCHED collectives across ranks (hang / silent corruption).
-        # Zero is the correct value for "no tokens routed here this step",
-        # and every rank running every all_reduce keeps them in lockstep.
-        for p in net.trainable_parameters():
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-            p.grad /= world_size
+        ddp_allreduce_grads(net.trainable_parameters(), world_size, device)
 
-    def save(tag):
+    def save(tag, directory=None):
         # Single writer; every rank holds identical adapters after the all-reduce.
+        directory = directory or args.out
         if is_main(rank):
-            net.save_adapter(args.out, base_model_name_or_path=args.model)
-            save_trainer_state(args.out, step=step, opt=opt, sched=sched,
-                               best_val=best_val, best_val_step=best_val_step, ema=ema)
-            print(f"{tag} adapter -> {args.out}")
+            net.save_adapter(directory, base_model_name_or_path=args.model)
+            save_trainer_state(directory, step=step, opt=opt, sched=sched,
+                               best_val=best_val, best_val_step=best_val_step,
+                               ema=ema, net=net, fingerprint=run_fp)
+            print(f"{tag} adapter -> {directory}")
         dist.barrier()
 
     def eval_loss(exs):
@@ -898,7 +917,6 @@ def _run_main():
     def evaluate():
         return eval_loss(val_examples)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward each rank's stream to where the original process
         # stopped (see the single-GPU arm; doc/bug_resume_data_order.md).
@@ -1043,6 +1061,7 @@ def _run_main():
                 dist.all_reduce(tot, op=dist.ReduceOp.SUM)
                 total_sup = max(tot.item(), 1.0)
             timer.mark("data")
+            step_finite = True
             for (input_ids, labels, attn, pos_ids, seg_ids), n_sup in zip(window, n_sups):
                 loss = net.compute_loss(input_ids, labels, attention_mask=attn,
                                         chunk=args.ce_chunk,
@@ -1051,6 +1070,9 @@ def _run_main():
                 # sections split cleanly at the sync.
                 loss_val = loss.item()
                 timer.mark("fwd")
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
                 w_i = (n_sup * world_size / total_sup) if args.ga_loss == "token" \
                     else (1.0 / args.grad_accum)
                 with _backbone.backward_dequant_cache(enable=dequant_cache):
@@ -1065,15 +1087,41 @@ def _run_main():
                 step_sup += int((labels != -100).sum())
                 step_tot += int(attn.sum())
 
+            # Agree across ranks before reducing / stepping so a non-finite
+            # loss or grad on ANY rank causes ALL ranks to skip together (R2-04).
+            local_ok = step_finite and grads_are_finite(net.trainable_parameters())
+            fin_t = torch.tensor(1 if local_ok else 0, device=device, dtype=torch.int32)
+            dist.all_reduce(fin_t, op=dist.ReduceOp.MIN)
+            if fin_t.item() == 0:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                if is_main(rank):
+                    print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                          f"loss/grad detected on a rank -- skipping optimizer step")
+                continue
+
             # "opt" section includes the grad all-reduce (the DDP comm cost) --
             # a fat opt% relative to the single-GPU arm points at the interconnect.
             allreduce_grads()
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                net.trainable_parameters(), args.max_grad_norm or float("inf")
-            ).item()
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
+            post_ok, gnorm = clip_grad_norm_if_finite(
+                net.trainable_parameters(), args.max_grad_norm
+            )
+            fin_t.fill_(1 if post_ok else 0)
+            dist.all_reduce(fin_t, op=dist.ReduceOp.MIN)
+            if fin_t.item() == 0:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                if is_main(rank):
+                    print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                          f"reduced grad detected -- skipping optimizer step")
+                continue
+            with _defer_sigint():
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                done_step = step
             timer.mark("opt")
             timer.end_step()
 
@@ -1146,10 +1194,12 @@ def _run_main():
                     if v2 is not None:
                         parts.append(f"{eval2_label} {v2:.4f}")
                     print(f"    [eval] step {step}: " + " | ".join(parts))
-                # Track best val for the run log regardless of --save-best; all
-                # ranks evaluate identically so they branch in lockstep (save()
-                # has a barrier). Only checkpoint when --save-best.
-                if vl is not None and vl < best_val:
+                # R2-09: broadcast rank 0's best-checkpoint decision before
+                # branching into save() (which calls dist.barrier()), so tiny
+                # cross-rank FP eval drift can never deadlock the barrier.
+                is_new_best = ddp_broadcast_flag(
+                    vl is not None and vl < best_val, rank, device)
+                if is_new_best:
                     best_val = vl
                     best_val_step = step
                     if args.save_best:
@@ -1168,16 +1218,22 @@ def _run_main():
                 if is_main(rank):
                     net.eval()
                     net.apply_to_native()  # make generation reflect the adapter
-                    with torch.inference_mode():
-                        txt = sample(model, cache, tokenizer, generator,
-                                     build_prompt, args.sample_prompt)
-                    net.remove_from_native()
-                    net.train()
+                    try:
+                        with torch.inference_mode():
+                            txt = sample(model, cache, tokenizer, generator,
+                                         build_prompt, args.sample_prompt,
+                                         eot=sample_eot)
+                    finally:
+                        net.remove_from_native()
+                        net.train()
                     print(f"\n  \U0001f3ad  [step {step}] {args.sample_prompt}\n     -> {txt}\n")
                 dist.barrier()
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
 
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 # Retained per-step checkpoint. Single writer (every rank holds
@@ -1188,13 +1244,10 @@ def _run_main():
                     net.save_adapter(cdir, base_model_name_or_path=args.model)
                     save_trainer_state(cdir, step=step, opt=opt, sched=sched,
                                        best_val=best_val, best_val_step=best_val_step,
-                                       ema=ema)
+                                       ema=ema, net=net, fingerprint=run_fp)
                     print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                     prune_checkpoints(args.out, args.keep_checkpoints)
                 dist.barrier()
-
-            # Reached only if the whole iteration ran: this step is now durable.
-            done_step = step
     except KeyboardInterrupt:
         status = "interrupted"
         # Roll back to the last completed step so the saved counter, the
@@ -1202,19 +1255,26 @@ def _run_main():
         # iteration, so this stays consistent across ranks.
         step = done_step
         # Don't clobber the best-val checkpoint with the current (later, likely
-        # worse) weights when --save-best is on; it's already saved.
+        # worse) weights when --save-best is on; preserve interrupted weights in
+        # final_dir() (and populate --out if no best adapter exists yet).
         if args.save_best and val_examples:
-            if is_main(rank):
-                print(f"\nInterrupted at step {step}; keeping best-val adapter.")
+            if step > 0:
+                need_init_best = ddp_broadcast_flag(
+                    not os.path.exists(os.path.join(args.out, "adapter_config.json")),
+                    rank, device)
+                if need_init_best:
+                    if is_main(rank):
+                        print(f"\nInterrupted at step {step} before any best eval; saving to {args.out}.")
+                    save("[interrupted]")
+                else:
+                    if is_main(rank):
+                        print(f"\nInterrupted at step {step}; keeping best-val adapter in {args.out}.")
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             if is_main(rank):
                 print(f"\nInterrupted at step {step}; saving.")
             if step > 0:
                 save("[interrupted]")
-
-    # With --save-best the best-val checkpoint is already saved; don't clobber it.
-    if not (args.save_best and val_examples):
-        save("Done.")
 
     # Held-out loss (all ranks compute identically; rank 0 reports) + global
     # throughput (sum supervised tokens across ranks) + this rank's peak VRAM.
@@ -1222,13 +1282,34 @@ def _run_main():
     dt = time.time() - t0
     # Reuse the last in-loop eval if it landed on the final step (all ranks share
     # it, computed in lockstep) instead of a duplicate full pass after the loop.
-    if last_eval_step == step:
+    if status == "interrupted":
+        val_loss, val2_loss = last_val, last_eval2
+    elif last_eval_step == step:
         val_loss, val2_loss = last_val, last_eval2
     else:
         if is_main(rank) and (val_examples or val2_examples):
             print(" -- computing final held-out eval (GPU busy, not hung) ...")
         val_loss = evaluate()
         val2_loss = eval_loss(val2_examples)
+    if status != "interrupted":
+        # R2-15 / R3-18 / R2-09: final off-cadence eval participates in --save-best
+        # selection; broadcast rank 0's decision so all ranks enter save() in lockstep.
+        final_is_best = ddp_broadcast_flag(
+            val_loss is not None and val_loss < best_val, rank, device)
+        if final_is_best:
+            best_val = val_loss
+            best_val_step = step
+            if args.save_best:
+                save(f"[best final step {step}, val {val_loss:.4f}]")
+        if args.save_best and val_examples:
+            need_fallback = ddp_broadcast_flag(
+                not os.path.exists(os.path.join(args.out, "adapter_config.json")),
+                rank, device)
+            if need_fallback:
+                save("Done. [fallback to --out]")
+            save("Done. [final weights]", directory=final_dir(args.out))
+        else:
+            save("Done.")
     tok_t = torch.tensor([float(tok_seen), float(tot_seen)], device=device)
     dist.all_reduce(tok_t, op=dist.ReduceOp.SUM)
     if is_main(rank):

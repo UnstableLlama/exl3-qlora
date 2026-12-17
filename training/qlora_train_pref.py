@@ -89,11 +89,13 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qlora_train_native import (  # noqa: E402
     ThroughputMeter, StepTimer, append_run_log,
-    checkpoint_dir, prune_checkpoints,
+    checkpoint_dir, final_dir, prune_checkpoints,
     save_trainer_state, load_trainer_state, restore_optimizer_state,
+    restore_scheduler_state, restore_training_extras, _opt_param_names, _defer_sigint,
     snapshot_datasets, resolve_resumed_datasets,
     format_prompt_and_eot, turn_end_token,
     build_optimizer, make_lr_scheduler, resolve_steps_and_warmup,
+    make_batch_iterator,
     parse_lr_group_specs,
     load_dataset_split, build_sft_examples, collate,
     _FAIL_CTX, _log_failure, _REPORT, _finish_report,
@@ -103,8 +105,11 @@ from chat_turns import (extract_turns, single_turn_shape,  # noqa: E402
                         make_segment_builder, encode_segments,
                         encode_completion, AUTO_SINGLE_TURN_HINT)
 
+import math  # noqa: E402
 from exllamav3 import Config, Model, Tokenizer  # noqa: E402
 from exllamav3.training.native_llama import NativeLlamaQLoRA  # noqa: E402
+from exllamav3.training.grad_guard import clip_grad_norm_if_finite  # noqa: E402
+from exllamav3.training.realtime import coerce_label, completion_is_structured  # noqa: E402
 from exllamav3.training.preference import (  # noqa: E402
     dpo_loss, kto_loss, simpo_loss, orpo_loss, mismatched_kl_shift,
     ORPO_NLL_MODES,
@@ -223,6 +228,32 @@ def _prompt_renderers(model, tokenizer, prompt_format,
     return seg_builder, build_prompt, eot, None
 
 
+def _encode_pref_completion(tokenizer, turns, raw_value, eot, seg_builder,
+                            extras=None):
+    """Encode a preference completion (string or message list). When the
+    completion is a structured message list (e.g. ``reasoning_content`` /
+    ``tool_calls``) and a segment builder is active, render ``turns + value``
+    through the chat template and encode the exact suffix following the
+    generation prompt (R3-13)."""
+    if completion_is_structured(raw_value):
+        if seg_builder is None:
+            return None
+        try:
+            kw = extras or {}
+            head = "".join(t for t, _ in seg_builder(
+                turns, add_generation_prompt=True, **kw))
+            full = "".join(t for t, _ in seg_builder(
+                list(turns) + list(raw_value), add_generation_prompt=False, **kw))
+        except ValueError:
+            return None
+        if not full.startswith(head):
+            return None
+        suffix = full[len(head):]
+        return encode_completion(tokenizer, suffix, "") if suffix else None
+    text = _completion_text(raw_value)
+    return encode_completion(tokenizer, text, eot) if text else None
+
+
 def build_dpo_examples(model, tokenizer, dataset_name, split, seq_len,
                        prompt_key="prompt", chosen_key="chosen",
                        rejected_key="rejected", max_samples=0,
@@ -243,31 +274,43 @@ def build_dpo_examples(model, tokenizer, dataset_name, split, seq_len,
 
     seg_builder, build_prompt, eot, row_extras = _prompt_renderers(
         model, tokenizer, prompt_format, chat_template_file, template_vars)
-    examples, skipped = [], 0
+    examples, skipped, n_ident = [], 0, 0
     for row in ds:
         turns = _prompt_turns(row.get(prompt_key), rich=row_extras is not None)
-        chosen = _completion_text(row.get(chosen_key))
-        rejected = _completion_text(row.get(rejected_key))
-        if not turns or not chosen or not rejected:
+        raw_chosen = row.get(chosen_key)
+        raw_rejected = row.get(rejected_key)
+        if not turns or not raw_chosen or not raw_rejected:
             skipped += 1
             continue
+        extras = row_extras(row) if row_extras else None
         prompt_ids = _encode_prompt_ids(
-            tokenizer, turns, build_prompt, seg_builder,
-            extras=row_extras(row) if row_extras else None)
+            tokenizer, turns, build_prompt, seg_builder, extras=extras)
         if prompt_ids is None:
             skipped += 1
             continue
-        chosen_ids = encode_completion(tokenizer, chosen, eot)
-        rejected_ids = encode_completion(tokenizer, rejected, eot)
+        chosen_ids = _encode_pref_completion(
+            tokenizer, turns, raw_chosen, eot, seg_builder, extras=extras)
+        rejected_ids = _encode_pref_completion(
+            tokenizer, turns, raw_rejected, eot, seg_builder, extras=extras)
+        if not chosen_ids or not rejected_ids:
+            skipped += 1
+            continue
         chosen_ids = _fit(prompt_ids, chosen_ids, seq_len)
         rejected_ids = _fit(prompt_ids, rejected_ids, seq_len)
         if chosen_ids is None or rejected_ids is None:
             skipped += 1
             continue
+        if chosen_ids == rejected_ids:
+            # Identical chosen/rejected after truncation carries zero preference
+            # signal and biases SimPO/ORPO margins (R3-12).
+            n_ident += 1
+            continue
         examples.append({"prompt_ids": prompt_ids, "chosen_ids": chosen_ids,
                          "rejected_ids": rejected_ids})
-    if skipped:
-        print(f" -- skipped {skipped} rows (missing fields or over --seq-len)")
+    if skipped or n_ident:
+        extra_note = f", {n_ident} identical after truncation" if n_ident else ""
+        print(f" -- skipped {skipped + n_ident} rows "
+              f"({skipped} missing/over --seq-len{extra_note})")
     return examples
 
 
@@ -290,24 +333,29 @@ def build_kto_examples(model, tokenizer, dataset_name, split, seq_len,
     examples, skipped = [], 0
     for row in ds:
         turns = _prompt_turns(row.get(prompt_key), rich=row_extras is not None)
-        completion = _completion_text(row.get(completion_key))
-        label = row.get(label_key)
-        if not turns or not completion or label is None:
+        raw_comp = row.get(completion_key)
+        raw_label = row.get(label_key)
+        if not turns or not raw_comp or raw_label is None:
             skipped += 1
             continue
+        label = coerce_label(raw_label)
+        extras = row_extras(row) if row_extras else None
         prompt_ids = _encode_prompt_ids(
-            tokenizer, turns, build_prompt, seg_builder,
-            extras=row_extras(row) if row_extras else None)
+            tokenizer, turns, build_prompt, seg_builder, extras=extras)
         if prompt_ids is None:
             skipped += 1
             continue
-        comp_ids = encode_completion(tokenizer, completion, eot)
+        comp_ids = _encode_pref_completion(
+            tokenizer, turns, raw_comp, eot, seg_builder, extras=extras)
+        if not comp_ids:
+            skipped += 1
+            continue
         comp_ids = _fit(prompt_ids, comp_ids, seq_len)
         if comp_ids is None:
             skipped += 1
             continue
         examples.append({"prompt_ids": prompt_ids, "completion_ids": comp_ids,
-                         "label": bool(label)})
+                         "label": label})
     if skipped:
         print(f" -- skipped {skipped} rows (missing fields or over --seq-len)")
     n_d = sum(1 for e in examples if e["label"])
@@ -379,12 +427,15 @@ def dpo_batch_metrics(net, batch, pad_id, args):
     return loss, metrics
 
 
-def simpo_batch_metrics(net, batch, pad_id, args):
+def simpo_batch_metrics(net, batch, pad_id, args, *,
+                        pair_denom=None, ce_token_denom=None):
     """Loss + logging metrics for one micro-batch of SimPO pairs. Same data
     layout as DPO (chosen block, then rejected block, ONE policy forward) but
     reference-free: there is no adapters_disabled() forward at all. With
     --sft-weight > 0 the batch-token-mean NLL of the CHOSEN completions is
-    mixed in (TRL CPOTrainer's cpo_alpha term)."""
+    mixed in (TRL CPOTrainer's cpo_alpha term); when ``pair_denom`` /
+    ``ce_token_denom`` are given (grad-accum), each term uses its own window
+    denominator so pair and token reductions stay decoupled (R2-13)."""
     rows = ([(e["prompt_ids"], e["chosen_ids"]) for e in batch]
             + [(e["prompt_ids"], e["rejected_ids"]) for e in batch])
     input_ids, labels, attn = rows_to_batch(rows, pad_id)
@@ -395,22 +446,29 @@ def simpo_batch_metrics(net, batch, pad_id, args):
         pol_logps[:b], pol_logps[b:], counts[:b], counts[b:],
         beta=args.beta, gamma=args.gamma,
         label_smoothing=args.label_smoothing)
-    loss = losses.mean()
+    p_den = max(int(pair_denom) if pair_denom is not None else b, 1)
+    pair_loss = losses.sum() / p_den
+    loss = pair_loss
+    ce_sup = int(counts[:b].sum())
     metrics = {
         "margin": (cr - rr).mean().item(),
         "acc": (cr > rr).float().mean().item(),
+        "pair_loss": losses.mean().item(),
         "sup": int((labels[:, 1:] != -100).sum()),
+        "ce_sup": ce_sup,
         "tot": int(attn.sum()),
         "n": b,
     }
     if args.sft_weight > 0:
-        nll = -pol_logps[:b].sum() / counts[:b].sum().clamp(min=1)
-        loss = loss + args.sft_weight * nll
-        metrics["nll"] = nll.item()
+        nll_sum = -pol_logps[:b].sum()
+        c_den = max(int(ce_token_denom) if ce_token_denom is not None else ce_sup, 1)
+        loss = loss + args.sft_weight * (nll_sum / c_den)
+        metrics["nll"] = (nll_sum / max(ce_sup, 1)).item()
     return loss, metrics
 
 
-def orpo_batch_metrics(net, batch, pad_id, args):
+def orpo_batch_metrics(net, batch, pad_id, args, *,
+                       pair_denom=None, ce_token_denom=None):
     """Loss + logging metrics for one micro-batch of ORPO pairs. Same data
     layout as DPO/SimPO (chosen block, then rejected block, ONE policy
     forward, no reference). Loss = NLL(chosen) + odds-ratio term. With
@@ -418,7 +476,9 @@ def orpo_batch_metrics(net, batch, pad_id, args):
     non-pad token, so the per-token logps serve both the full-sequence NLL
     on the chosen rows and the completion-only means the odds need; with
     ``completion`` the NLL is the batch-token mean over chosen completion
-    tokens (the same term as SimPO's --sft-weight)."""
+    tokens (the same term as SimPO's --sft-weight). When ``pair_denom`` /
+    ``ce_token_denom`` are given (grad-accum), each term uses its own window
+    denominator (R2-13)."""
     rows = ([(e["prompt_ids"], e["chosen_ids"]) for e in batch]
             + [(e["prompt_ids"], e["rejected_ids"]) for e in batch])
     input_ids, labels, attn = rows_to_batch(rows, pad_id)
@@ -433,20 +493,26 @@ def orpo_batch_metrics(net, batch, pad_id, args):
         pol_logps = (tok_logps * cmask).sum(dim=-1)
         counts = cmask.sum(dim=-1)
         fm = fmask[:b]
-        nll = -(tok_logps[:b] * fm).sum() / fm.sum().clamp(min=1)
+        nll_sum = -(tok_logps[:b] * fm).sum()
+        ce_sup = int(fm.sum())
     else:
         pol_logps, counts = net.compute_logps(input_ids, labels, attention_mask=attn,
                                               chunk=args.ce_chunk)
-        nll = -pol_logps[:b].sum() / counts[:b].sum().clamp(min=1)
+        nll_sum = -pol_logps[:b].sum()
+        ce_sup = int(counts[:b].sum())
     losses, cr, rr, log_odds = orpo_loss(
         pol_logps[:b], pol_logps[b:], counts[:b], counts[b:], beta=args.beta)
-    loss = nll + losses.mean()
+    p_den = max(int(pair_denom) if pair_denom is not None else b, 1)
+    c_den = max(int(ce_token_denom) if ce_token_denom is not None else ce_sup, 1)
+    loss = (nll_sum / c_den) + (losses.sum() / p_den)
     metrics = {
         "margin": (cr - rr).mean().item(),
         "acc": (cr > rr).float().mean().item(),
-        "nll": nll.item(),
+        "pair_loss": losses.mean().item(),
+        "nll": (nll_sum / max(ce_sup, 1)).item(),
         "log_odds": log_odds.mean().item(),
         "sup": int(cmask.sum()),
+        "ce_sup": ce_sup,
         "tot": int(attn.sum()),
         "n": b,
     }
@@ -497,6 +563,8 @@ def kto_batch_metrics(net, batch, pad_id, args):
         "kl": kl.item(),
         "reward_d": cr.mean().item() if cr.numel() else float("nan"),
         "reward_u": rr.mean().item() if rr.numel() else float("nan"),
+        "n_d": int(cr.numel()),
+        "n_u": int(rr.numel()),
         "sup": int((labels[:, 1:] != -100).sum()),
         "tot": int(attn.sum()),
         "n": len(batch),
@@ -745,6 +813,8 @@ def _run_main():
                     help="Opt-in recompute->backward frozen-weight cache (a net "
                          "loss under the default fast path; see the SFT arm).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
 
     # Process-wide, before any renderer is built (see chat_jinja).
     from chat_jinja import set_strip_sys_prompt_extras
@@ -764,7 +834,8 @@ def _run_main():
     # data files into <out>/dataset/; resumes verify against that record and
     # may substitute the snapshot. Before the failure-log record below so the
     # RESOLVED paths get logged.
-    if args.out:
+    # R3-30: --inspect is strictly read-only (never snapshot datasets or write run logs).
+    if args.out and not args.inspect:
         data_roles = {"dataset": args.dataset,
                       "eval_dataset": args.eval_dataset}
         if args.resume:
@@ -774,7 +845,7 @@ def _run_main():
         else:
             snapshot_datasets(args.out, data_roles)
 
-    _FAIL_CTX["run_log"] = args.run_log
+    _FAIL_CTX["run_log"] = "" if args.inspect else args.run_log
     _FAIL_CTX["phase"] = "startup"
     _FAIL_CTX["record"] = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -903,10 +974,12 @@ def _run_main():
     # Held-out eval set: a real split when given, else a val_frac carve.
     val_examples = []
     if args.eval_split:
+        eval_cfg = (None if (args.eval_dataset and args.eval_dataset != args.dataset)
+                    else args.dataset_config)
         val_examples = build_examples(
             model, tokenizer, args.eval_dataset or args.dataset,
             args.eval_split, args.seq_len, max_samples=args.eval_max_samples,
-            prompt_format=args.prompt_format, config_name=args.dataset_config,
+            prompt_format=args.prompt_format, config_name=eval_cfg,
             chat_template_file=args.chat_template_file,
             template_vars=template_vars, **keys)
         print(f" -- held-out eval: {len(val_examples)} examples from split "
@@ -925,13 +998,16 @@ def _run_main():
     sft_val_examples = []
     if args.sft_eval_dataset:
         _FAIL_CTX["phase"] = "build_sft_eval"
+        sft_eval_cfg = (args.dataset_config
+                        if args.sft_eval_dataset == args.dataset else None)
         sft_val_examples = build_sft_examples(
             model, tokenizer, args.sft_eval_dataset,
             args.sft_eval_max_samples, args.seq_len,
             split=args.sft_eval_split,
+            clean_text=False,
             messages_key=args.sft_eval_messages_key or None,
             prompt_format=args.prompt_format,
-            config_name=args.dataset_config,
+            config_name=sft_eval_cfg,
             chat_template_file=args.chat_template_file,
             template_vars=template_vars)
         print(f" -- SFT-style held-out eval: {len(sft_val_examples)} examples "
@@ -974,27 +1050,26 @@ def _run_main():
                                            lr_groups=parse_lr_group_specs(args.lr_groups)),
                           args.lr, args.optim)
     sched = make_lr_scheduler(opt, args.scheduler, args.steps, warmup_steps)
+    run_fp = {
+        "n_train": len(examples), "batch": args.batch, "grad_accum": args.grad_accum,
+        "world_size": 1, "shuffle_seed": args.shuffle_seed,
+        "seq_len": args.seq_len, "method": method,
+    }
     resume_step, resume_state = 0, None
     yaml_base_lrs = list(sched.base_lrs)  # per-group base LRs from the CONFIG
-    if args.resume and not args.reset_optimizer:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is not None:
-            restore_optimizer_state(opt, resume_state["optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
-            # Config lr wins on resume (see the SFT trainer): re-base the
-            # restored schedule at the config value; moments/position kept.
-            if list(sched.base_lrs) != yaml_base_lrs:
-                old_lr = sched.base_lrs[0]
-                sched.base_lrs = list(yaml_base_lrs)
-                for g, base, fn in zip(opt.param_groups, sched.base_lrs,
-                                       sched.lr_lambdas):
-                    g["initial_lr"] = base
-                    g["lr"] = base * fn(sched.last_epoch)
-                sched._last_lr = [g["lr"] for g in opt.param_groups]
-                print(f" -- resume LR override: base lr {old_lr:.2e} "
-                      f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
-                      f"optimizer moments and schedule position kept")
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True)
+        elif raw_rs is not None:
+            resume_state = raw_rs
+            restore_optimizer_state(
+                opt, resume_state["optimizer"],
+                saved_param_names=resume_state.get("param_names"),
+                current_param_names=_opt_param_names(opt, net),
+            )
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"), yaml_base_lrs)
+            restore_training_extras(resume_state, net=net, opt=opt, fingerprint=run_fp)
             resume_step = int(resume_state["step"])
             print(f" -- resumed trainer state from {args.resume}: continuing at "
                   f"step {resume_step + 1}/{args.steps}")
@@ -1002,12 +1077,7 @@ def _run_main():
             print(f" -- {args.resume} has no trainer_state.pt; resuming weights "
                   f"only (cold optimizer + schedule from step 0).")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(0).shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [examples[j] for j in order[i:i + args.batch]]
+    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed)
 
     # |dB| telemetry baseline (same convention as the SFT trainer: distance from
     # the init, so SVD-initialized runs show the trained delta, not the init).
@@ -1037,11 +1107,32 @@ def _run_main():
                      "simpo": simpo_batch_metrics,
                      "orpo": orpo_batch_metrics}[method]
 
-    def save(tag):
-        net.save_adapter(args.out, base_model_name_or_path=args.model)
-        save_trainer_state(args.out, step=step, opt=opt, sched=sched,
-                           best_val=best_val, best_val_step=best_val_step, ema=ema)
-        print(f"{tag} Adapter written to {args.out}")
+    def save(tag, directory=None):
+        directory = directory or args.out
+        net.save_adapter(directory, base_model_name_or_path=args.model)
+        save_trainer_state(directory, step=step, opt=opt, sched=sched,
+                           best_val=best_val, best_val_step=best_val_step,
+                           ema=ema, net=net, fingerprint=run_fp)
+        print(f"{tag} Adapter written to {directory}")
+
+    def _metric_weight(k, m):
+        # KTO class rewards weight by per-class counts (R3-48); ORPO/SimPO NLL
+        # weights by chosen CE tokens (R2-13); everything else by examples.
+        if k == "reward_d":
+            return m.get("n_d", m["n"])
+        if k == "reward_u":
+            return m.get("n_u", m["n"])
+        if k == "nll" and method in ("orpo", "simpo"):
+            return m.get("ce_sup", m["n"])
+        return m["n"]
+
+    def _window_ce_tokens(window):
+        if method == "orpo" and args.orpo_nll == "full":
+            return sum(max(len(e["prompt_ids"]) + len(e["chosen_ids"]) - 1, 0)
+                       for b in window for e in b)
+        if method == "orpo" or (method == "simpo" and args.sft_weight > 0):
+            return sum(len(e["chosen_ids"]) for b in window for e in b)
+        return 0
 
     def evaluate():
         """Mean preference loss (+ reward metrics) over the eval set, in
@@ -1050,6 +1141,7 @@ def _run_main():
             return None, {}
         net.eval()
         tot_loss, tot_n = 0.0, 0
+        tot_pair, tot_nll, tot_ce = 0.0, 0.0, 0
         agg = {}
         with torch.no_grad():
             for i in range(0, len(val_examples), args.batch):
@@ -1059,15 +1151,27 @@ def _run_main():
                 loss, m = batch_metrics(net, vb, pad_id, args)
                 tot_loss += loss.item() * m["n"]
                 tot_n += m["n"]
+                if method == "orpo" or (method == "simpo" and args.sft_weight > 0):
+                    tot_pair += m["pair_loss"] * m["n"]
+                    tot_nll += m["nll"] * m["ce_sup"]
+                    tot_ce += m["ce_sup"]
                 for k in ("margin", "acc", "kl", "reward_d", "reward_u", "nll",
                           "log_odds"):
                     if k in m and m[k] == m[k]:   # skip NaN (empty subsets)
-                        s, n = agg.get(k, (0.0, 0))
-                        agg[k] = (s + m[k] * m["n"], n + m["n"])
+                        wt = _metric_weight(k, m)
+                        if wt > 0:
+                            s, n = agg.get(k, (0.0, 0))
+                            agg[k] = (s + m[k] * wt, n + wt)
         net.train()
         if not tot_n:
             return None, {}
-        return tot_loss / tot_n, {k: s / n for k, (s, n) in agg.items()}
+        if method == "orpo":
+            eval_loss = (tot_pair / tot_n) + (tot_nll / max(tot_ce, 1))
+        elif method == "simpo" and args.sft_weight > 0:
+            eval_loss = (tot_pair / tot_n) + args.sft_weight * (tot_nll / max(tot_ce, 1))
+        else:
+            eval_loss = tot_loss / tot_n
+        return eval_loss, {k: s / n for k, (s, n) in agg.items()}
 
     def sft_eval_loss():
         """Mean completion-only CE over --sft-eval-dataset, one example at a
@@ -1105,7 +1209,6 @@ def _run_main():
             parts.append(f"reward D {em['reward_d']:.3f} / U {em['reward_u']:.3f}")
         return " | ".join(parts)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward the data stream to where the original process stopped
         # (see the SFT trainer; doc/bug_resume_data_order.md). Deterministic
@@ -1267,12 +1370,24 @@ def _run_main():
             # micro-batch by its example share of the window.
             window = [next(bgen) for _ in range(args.grad_accum)]
             total_n = max(sum(len(b) for b in window), 1)
+            split_ce = (method == "orpo") or (method == "simpo" and args.sft_weight > 0)
+            total_ce = max(_window_ce_tokens(window), 1) if split_ce else 0
             timer.mark("data")
+            step_finite = True
             for batch in window:
-                loss, m = batch_metrics(net, batch, pad_id, args)
+                if split_ce:
+                    loss, m = batch_metrics(net, batch, pad_id, args,
+                                            pair_denom=total_n,
+                                            ce_token_denom=total_ce)
+                    w_i = 1.0
+                else:
+                    loss, m = batch_metrics(net, batch, pad_id, args)
+                    w_i = m["n"] / total_n
                 loss_val = loss.item()
                 timer.mark("fwd")
-                w_i = m["n"] / total_n
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
                 with _backbone.backward_dequant_cache(
                         enable=args.dequant_cache and not args.no_grad_ckpt):
                     (loss * w_i).backward()
@@ -1283,15 +1398,27 @@ def _run_main():
                 for k in ("margin", "acc", "kl", "reward_d", "reward_u", "nll",
                           "log_odds"):
                     if k in m and m[k] == m[k]:
-                        s, n = step_m.get(k, (0.0, 0))
-                        step_m[k] = (s + m[k] * m["n"], n + m["n"])
+                        wt = _metric_weight(k, m)
+                        if wt > 0:
+                            s, n = step_m.get(k, (0.0, 0))
+                            step_m[k] = (s + m[k] * wt, n + wt)
 
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                net.trainable_parameters(), args.max_grad_norm or float("inf")
-            ).item()
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
+            is_finite, gnorm = clip_grad_norm_if_finite(
+                net.trainable_parameters(), args.max_grad_norm,
+                loss_finite=step_finite,
+            )
+            if not is_finite:
+                opt.zero_grad(set_to_none=True)
+                timer.mark("opt")
+                timer.end_step()
+                print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                      f"loss/grad detected -- skipping optimizer step")
+                continue
+            with _defer_sigint():
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                done_step = step
             timer.mark("opt")
             timer.end_step()
 
@@ -1377,25 +1504,31 @@ def _run_main():
                     report.log(eval_row, step=step)
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
 
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 cdir = checkpoint_dir(args.out, step)
                 net.save_adapter(cdir, base_model_name_or_path=args.model)
                 save_trainer_state(cdir, step=step, opt=opt, sched=sched,
                                    best_val=best_val, best_val_step=best_val_step,
-                                   ema=ema)
+                                   ema=ema, net=net, fingerprint=run_fp)
                 print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                 prune_checkpoints(args.out, args.keep_checkpoints)
-
-            # Reached only if the whole iteration ran: this step is now durable.
-            done_step = step
     except KeyboardInterrupt:
         # Roll back to the last completed step so the saved counter, the
         # scheduler and the data stream all agree.
         step = done_step
         if args.save_best and val_examples:
-            print(f"\nInterrupted at step {step}; keeping best-val adapter.")
+            if step > 0 and not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                print(f"\nInterrupted at step {step} before any best eval; saving adapter to {args.out}.")
+                save("[interrupted]")
+            else:
+                print(f"\nInterrupted at step {step}; keeping best-val adapter in {args.out}.")
+                if step > 0:
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             print(f"\nInterrupted at step {step}; saving adapter before exit.")
             if step > 0:
@@ -1434,7 +1567,17 @@ def _run_main():
             print(f"    [eval] final: sft-held-out {sv:.4f}")
             if report is not None:
                 report.log({"eval/sft_held_out": sv}, step=step)
-    if not (args.save_best and val_examples):
+    # R2-15 / R3-18: final off-cadence eval participates in --save-best selection.
+    if val_loss is not None and val_loss < best_val:
+        best_val = val_loss
+        best_val_step = step
+        if args.save_best:
+            save(f"[best final step {step}, val {val_loss:.4f}]")
+    if args.save_best and val_examples:
+        if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+            save("Done. [fallback to --out]")
+        save("Done. [final weights]", directory=final_dir(args.out))
+    else:
         save("Done.")
     if torch.cuda.is_available():
         peak_str = " / ".join(

@@ -1,8 +1,11 @@
 #include <Python.h>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include "blocksparse_mlp.h"
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include "../util.h"
@@ -70,32 +73,98 @@ std::tuple<at::Tensor, at::Tensor> blocksparse_mlp_routing(
     }
 }
 
-void BC_BlockSparseMLP::run_bszN
+// EXL3_MOE_SHARED_STREAM: unset (auto) runs the shared expert on a dedicated non-blocking aux
+// stream whenever the caller allows it (pure-GPU MoE on CUDA and ROCm, overlapping routing +
+// routed MoE before joining on main_stream right before routed Kernel B / shared-expert merge;
+// disabled by default for ROCm CPU-split decode where cross-stream events stall behind
+// hipStreamWaitValue64, issue #706). Set EXL3_MOE_SHARED_STREAM=0 to force single-stream or =1
+// to force aux-stream everywhere.
+static int moe_shared_stream_mode()
+{
+    static int mode = -2;
+    if (mode == -2)
+    {
+        const char* e = std::getenv("EXL3_MOE_SHARED_STREAM");
+        if (!e || !*e) mode = -1;
+        else mode = (*e == '0') ? 0 : 1;
+    }
+    return mode;
+}
+
+static bool moe_shared_stream_use(bool allow_aux_stream)
+{
+    const int mode = moe_shared_stream_mode();
+    return mode == 1 || (mode == -1 && allow_aux_stream);
+}
+
+struct MoeSharedStreamCtx
+{
+    std::atomic<bool> ready{false};
+    std::mutex mu;
+    cudaStream_t raw = nullptr;
+    cudaEvent_t ev_fork = nullptr;
+    cudaEvent_t ev_join = nullptr;
+};
+
+static MoeSharedStreamCtx& moe_shared_stream_ctx(int device)
+{
+    static MoeSharedStreamCtx ctxs[MAX_DEVICES];
+    TORCH_CHECK(device >= 0 && device < MAX_DEVICES, "moe_shared_stream_ctx: device out of range");
+    MoeSharedStreamCtx& c = ctxs[device];
+    if (!c.ready.load(std::memory_order_acquire))
+    {
+        std::lock_guard<std::mutex> lock(c.mu);
+        if (!c.ready.load(std::memory_order_relaxed))
+        {
+            c10::cuda::CUDAGuard g(device);
+            AT_CUDA_CHECK(cudaStreamCreateWithFlags(&c.raw, cudaStreamNonBlocking));
+            AT_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_fork, cudaEventDisableTiming));
+            AT_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_join, cudaEventDisableTiming));
+            c.ready.store(true, std::memory_order_release);
+        }
+    }
+    return c;
+}
+
+cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
 (
     const at::Tensor& y,
-    at::Tensor& selected_experts,
-    at::Tensor& routing_weights
+    int num_tokens,
+    c10::optional<at::Tensor>& sh_o,
+    bool allow_aux_stream
 )
 {
-    // Two fused launches per layer cover every (token, expert) slot of the batch (see
-    // exl3_moe_coop_kernel.cuh): input rotation + gate/up GEMVs + activation, then down GEMVs +
-    // the weighted per-token reduction, with expert biases, padded dims (x zero-padded to the
-    // quantized input width in the kernel, output trimmed to H) and expert-range masking
-    // (out-of-range picks contribute exact zeros to the partial sum) handled inside. Nothing is
-    // captured or patched: routing tensors are read directly, so no per-bsz statics or graphs
-    int num_tokens = (int) y.size(0);
-    TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
-
-    c10::cuda::CUDAGuard device_guard(y.device());
-
 #if defined(USE_ROCM)
-    if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights)) return;
+    // On RDNA, BC_GatedMLP::run_bszN runs the fast fdot2 GEMV graph; keep sh_coop only when
+    // rdna_moe is unavailable or there is no shared_experts BC_GatedMLP.
+    const bool run_sh_coop = sh_coop && !rdna_moe && !shared_experts_lora() && (num_tokens == 1 || !shared_experts);
+#else
+    const bool run_sh_coop = sh_coop && !shared_experts_lora() && (num_tokens == 1 || !shared_experts);
 #endif
+    // A runtime LoRA on the shared experts takes the BC_GatedMLP graph below: the one-expert
+    // fused launch reads the pointer tables and cannot apply it
+    if (!run_sh_coop && !shared_experts)
+        return nullptr;
 
-    // Shared experts run through their own multi-row graph first (same stream); the kernel adds
-    // the result into the routed sum, through the sigmoid gate when there is one
-    c10::optional<at::Tensor> sh_o;
-    if (sh_coop && !shared_experts_lora() && (num_tokens == 1 || !shared_experts))
+    cudaEvent_t sh_ready_ev = nullptr;
+    c10::optional<c10::cuda::CUDAStreamGuard> aux_guard;
+
+    if (moe_shared_stream_use(allow_aux_stream) && out_d_sh)
+    {
+        int device = y.get_device();
+        cudaStream_t main_stream = at::cuda::getCurrentCUDAStream(device).stream();
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(main_stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
+        {
+            MoeSharedStreamCtx& ctx = moe_shared_stream_ctx(device);
+            AT_CUDA_CHECK(cudaEventRecord(ctx.ev_fork, main_stream));
+            AT_CUDA_CHECK(cudaStreamWaitEvent(ctx.raw, ctx.ev_fork, 0));
+            aux_guard.emplace(c10::cuda::getStreamFromExternal(ctx.raw, device));
+            sh_ready_ev = ctx.ev_join;
+        }
+    }
+
+    if (run_sh_coop)
     {
         // One-expert fused launch at single-token decode (exl3_moe_coop_fp32 at K >= 5 / dp4a at
         // K <= 4); for num_tokens > 1, the CUDA-graphed BC_GatedMLP beats the generic cooperative
@@ -114,7 +183,54 @@ void BC_BlockSparseMLP::run_bszN
         shared_experts->run_bszN(x_dense, out_d_sh_n);
         sh_o = out_d_sh_n;
     }
-    exl3_moe_coop_run(coop_p, coop_K_gu, coop_K_d, coop_cb, y, selected_experts, routing_weights, sh_o);
+
+    if (sh_ready_ev)
+    {
+        cudaStream_t aux_stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
+        AT_CUDA_CHECK(cudaEventRecord(sh_ready_ev, aux_stream));
+    }
+    return sh_ready_ev;
+}
+
+void BC_BlockSparseMLP::run_bszN_impl
+(
+    const at::Tensor& y,
+    at::Tensor& selected_experts,
+    at::Tensor& routing_weights,
+    const c10::optional<at::Tensor>& sh_o,
+    cudaEvent_t sh_ready_ev
+)
+{
+    exl3_moe_coop_run(coop_p, coop_K_gu, coop_K_d, coop_cb, y, selected_experts, routing_weights, sh_o, sh_ready_ev);
+}
+
+void BC_BlockSparseMLP::run_bszN
+(
+    const at::Tensor& y,
+    at::Tensor& selected_experts,
+    at::Tensor& routing_weights,
+    bool allow_aux_stream
+)
+{
+    // Two fused launches per layer cover every (token, expert) slot of the batch (see
+    // exl3_moe_coop_kernel.cuh): input rotation + gate/up GEMVs + activation, then down GEMVs +
+    // the weighted per-token reduction, with expert biases, padded dims (x zero-padded to the
+    // quantized input width in the kernel, output trimmed to H) and expert-range masking
+    // (out-of-range picks contribute exact zeros to the partial sum) handled inside. Nothing is
+    // captured or patched: routing tensors are read directly, so no per-bsz statics or graphs
+    int num_tokens = (int) y.size(0);
+    TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
+
+    c10::cuda::CUDAGuard device_guard(y.device());
+
+    // Shared experts run on an aux stream (default when allowed, unless EXL3_MOE_SHARED_STREAM=0)
+    // so they overlap routed MoE execution before merging the result (through the sigmoid gate if any)
+    c10::optional<at::Tensor> sh_o;
+    cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, allow_aux_stream);
+#if defined(USE_ROCM)
+    if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights, sh_o, sh_ready_ev)) return;
+#endif
+    run_bszN_impl(y, selected_experts, routing_weights, sh_o, sh_ready_ev);
 }
 
 void BC_BlockSparseMLP::set_router
@@ -151,6 +267,32 @@ void BC_BlockSparseMLP::run_bszN_routed
 )
 {
     TORCH_CHECK(has_router, "run_bszN_routed: no router set");
+    if (moe_shared_stream_use(true) && (sh_coop || shared_experts) && out_d_sh)
+    {
+        int num_tokens = (int) y.size(0);
+        TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
+        c10::cuda::CUDAGuard device_guard(y.device());
+
+        // Fork the shared expert onto the aux stream BEFORE routing so it overlaps both
+        // routing and routed MoE execution, joining on main_stream right before merging.
+        c10::optional<at::Tensor> sh_o;
+        cudaEvent_t sh_ready_ev = launch_shared_expert(y, num_tokens, sh_o, true);
+        if (router_mode == 1)
+        {
+            routing_std(y, router_gate, scores, selected_experts, routing_weights, router_per_expert_scale,
+                        router_gate_t, router_bias, router_gate_i8, router_gate_sb);
+        }
+        else
+        {
+            routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
+                                router_gate_t, router_act, router_gate_i8, router_gate_sb);
+        }
+#if defined(USE_ROCM)
+        if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights, sh_o, sh_ready_ev)) return;
+#endif
+        run_bszN_impl(y, selected_experts, routing_weights, sh_o, sh_ready_ev);
+        return;
+    }
     if (router_mode == 1)
     {
         routing_std(y, router_gate, scores, selected_experts, routing_weights, router_per_expert_scale,
@@ -165,14 +307,16 @@ void BC_BlockSparseMLP::run_bszN_routed
 }
 
 #if defined(USE_ROCM)
-// RDNA route of run_bszN: four launches through exl3_rocm_moe_decode into out_d2, then the shared expert (its
-// own multi-row graph, merged through the sigmoid gate when there is one, as the fused kernels do) and the copy
-// into out_bszn. Returns false, having launched nothing, when the call is outside the op's bounds
+// RDNA route of run_bszN: four launches through exl3_rocm_moe_decode into out_d2, then merge the
+// shared expert (which may already be running on the aux stream, joining on sh_ready_ev right
+// before the merge) into out_bszn. Returns false, having launched nothing, when outside bounds.
 bool BC_BlockSparseMLP::run_bszN_rdna
 (
     const at::Tensor& y,
     const at::Tensor& selected_experts,
-    const at::Tensor& routing_weights
+    const at::Tensor& routing_weights,
+    const c10::optional<at::Tensor>& sh_o,
+    cudaEvent_t sh_ready_ev
 )
 {
     const int bsz = (int) y.size(0);
@@ -181,41 +325,53 @@ bool BC_BlockSparseMLP::run_bszN_rdna
     const int Hi = (int) yh2.size(-1);
     const int I = (int) interm_a2.size(-1);
     const int Ho = (int) out_d2.size(-1);
-    if (y.size(-1) != Hi || !y.is_contiguous() || !selected_experts.is_contiguous() || !routing_weights.is_contiguous()) return false;
+    const int n_proj = gated ? 2 : 1;
+    if (y.size(-1) > Hi || !y.is_contiguous() || !selected_experts.is_contiguous() || !routing_weights.is_contiguous()) return false;
     if (selected_experts.scalar_type() != at::kLong || routing_weights.scalar_type() != at::kHalf) return false;
-    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb)) return false;
-    if (yh2.numel() < (int64_t) 2 * S * Hi || interm_gu.numel() < (int64_t) 2 * S * I
+    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, gated)) return false;
+    if (yh2.numel() < (int64_t) n_proj * S * Hi || interm_gu.numel() < (int64_t) n_proj * S * I
         || interm_a2.numel() < (int64_t) S * I || out_d2.numel() < (int64_t) S * Ho) return false;
+
+    const int H = (int) out_bszn.size(-1);
+    at::Tensor dst = out_bszn.slice(0, 0, bsz);
 
     exl3_rocm_moe_decode
     (
         y, selected_experts, routing_weights,
         rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
         down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
-        yh2, interm_gu, interm_a2, out_d2,
-        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit
+        gate_bias_ptrs, up_bias_ptrs, down_bias_ptrs,
+        yh2, interm_gu, interm_a2, out_d2, dst,
+        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb,
+        rdna_act, gated, act_limit, act_limit2,
+        min_expert, max_expert
     );
 
-    const int H = (int) out_bszn.size(-1);
-    at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
-    at::Tensor dst = out_bszn.slice(0, 0, bsz);
-    if (shared_experts && out_d_sh)
+    if (sh_o)
     {
-        at::Tensor x_dense = y.unsqueeze(0);
-        at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, bsz);
-        shared_experts->run_bszN(x_dense, out_d_sh_n);
-        at::Tensor sh = out_d_sh_n.view({bsz, -1}).slice(1, 0, H);
-        dst.copy_(routed);
+        if (sh_ready_ev)
+        {
+            cudaStream_t main_stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
+            AT_CUDA_CHECK(cudaStreamWaitEvent(main_stream, sh_ready_ev, 0));
+        }
+        at::Tensor sh = sh_o.value().view({bsz, -1}).slice(1, 0, H);
         if (shared_gate)
         {
-            at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
-            dst.addcmul_(g, sh);
+            if (sh.is_contiguous() && dst.is_contiguous() && shared_gate->weight.is_contiguous() &&
+                shared_gate->weight.scalar_type() == at::kHalf && shared_gate->weight.size(-1) == 1 &&
+                y.size(-1) == H)
+            {
+                add_sigmoid_gate_proj(sh, y, dst, shared_gate->weight);
+            }
+            else
+            {
+                at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
+                dst.addcmul_(g, sh);
+            }
         }
         else
             dst.add_(sh);
     }
-    else
-        dst.copy_(routed);
     return true;
 }
 #endif
@@ -396,20 +552,31 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         rdna_K_gu = kcode(up_K);
         rdna_K_d = kcode(down_K);
         rdna_cb = up_mul1 ? 2 : up_mcg ? 1 : 0;
+        rdna_act = act_softcap ? MOE_COOP_ACT_SOFTCAP :
+                   act_silu_oai ? MOE_COOP_ACT_SILU_OAI :
+                   act_gelu ? MOE_COOP_ACT_GELU :
+                   act_relu2 ? MOE_COOP_ACT_RELU2 :
+                   MOE_COOP_ACT_SILU;
         // EXL3_ROCM_MOE_DECODE=0 keeps run_bszN on the kernels above
         const char* env = std::getenv("EXL3_ROCM_MOE_DECODE");
         rdna_moe = !(env && env[0] == '0')
-            && gated && act_silu && !act_gelu && !act_silu_oai && !act_relu2 && !act_softcap
-            && !gate_bias_ptrs && !up_bias_ptrs && !down_bias_ptrs
-            && min_expert < 0
             && rdna_K_gu && rdna_K_d
             && interm_gu.scalar_type() == at::kHalf && interm_a2.scalar_type() == at::kHalf
             && out_d2.scalar_type() == at::kFloat;
         if (rdna_moe)
         {
-            rdna_gu_trellis = at::cat({gate_ptrs_trellis, up_ptrs_trellis}).contiguous();
-            rdna_gu_suh = at::cat({gate_ptrs_suh, up_ptrs_suh}).contiguous();
-            rdna_gu_svh = at::cat({gate_ptrs_svh, up_ptrs_svh}).contiguous();
+            if (gated)
+            {
+                rdna_gu_trellis = at::cat({gate_ptrs_trellis, up_ptrs_trellis}).contiguous();
+                rdna_gu_suh = at::cat({gate_ptrs_suh, up_ptrs_suh}).contiguous();
+                rdna_gu_svh = at::cat({gate_ptrs_svh, up_ptrs_svh}).contiguous();
+            }
+            else
+            {
+                rdna_gu_trellis = up_ptrs_trellis;
+                rdna_gu_suh = up_ptrs_suh;
+                rdna_gu_svh = up_ptrs_svh;
+            }
         }
     }
 #endif

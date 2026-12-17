@@ -24,7 +24,11 @@
 // otherwise rewrite HIP's own declarations of them in a header included later
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
-#include <hip/hip_bf16.h>
+// Host .cpp units do not use __hip_bfloat16, and older ROCm headers (e.g. 7.2) use clang-only
+// builtins and union extensions in amd_hip_bf16.h that fail to parse under g++
+#if defined(__HIPCC__)
+    #include <hip/hip_bf16.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <algorithm>
@@ -40,10 +44,9 @@
     #if !defined(__forceinline__)
         #define __forceinline__ inline
     #endif
-    // Device-only intrinsics referenced from inline __device__ bodies in shared headers (util.cuh). The host
+    // Device-only intrinsic referenced from inline __device__ bodies in shared headers (util.cuh). The host
     // compiler parses those bodies but never emits them, so a declaration is all it needs
     __half2 __halves2half2(__half, __half);
-    __hip_bfloat162 __halves2bfloat162(__hip_bfloat16, __hip_bfloat16);
 #endif
 
 // hipify rewrites std::min to ::min for the device's sake, and HIP's global min only takes two arguments; host
@@ -176,6 +179,16 @@ __device__ __forceinline__ unsigned int __dp4a(unsigned int a, unsigned int b, u
 // extensions (gfx1010) has no such instruction; the compiler's invocability test selects the FMA form there.
 // EXL3_FORCE_SCALAR_DOT (and EXL3_FORCE_WMMA_EMULATION, rdna_wmma_emu.cuh) build the fallbacks on a part
 // that has the instructions, to test them
+#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+__device__ __forceinline__ float exl3_fdot2(__hip_bfloat162 a, __hip_bfloat162 b, float c)
+{
+    return fmaf(__bfloat162float(a.x), __bfloat162float(b.x),
+           fmaf(__bfloat162float(a.y), __bfloat162float(b.y), c));
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ float exl3_fdot2(T a, T b, float c)
 {

@@ -92,6 +92,15 @@ shared experts with 128-aligned widths and no post-norm. Under tensor parallelis
 expert is placed whole on one rank (its contribution enters the all-reduce from that rank only)
 rather than split across ranks. Set to `0` to keep the separate graph and the tensor split.
 
+### `EXL3_MOE_SHARED_STREAM` (default: unset / auto)
+
+Whether MoE decode runs the shared expert on a dedicated non-blocking auxiliary stream so it
+overlaps routing and routed MoE execution before joining `main_stream` prior to the routed
+merge. When unset (auto), the aux stream is used for pure-GPU MoE on both CUDA and ROCm, and
+disabled for ROCm CPU-split decode where cross-stream `hipEvent` synchronization stalls behind
+`hipStreamWaitValue64` (issue #706). Set to `0` to force single-stream execution everywhere, or `1`
+to force the aux stream everywhere (including ROCm CPU-split decode).
+
 ### `EXL3_HC_FOLD` (default: `1`)
 
 Launch-count folds for the mHC hyper-connection sites (DeepSeek V4, GLM 5.3) at decode row counts
@@ -244,6 +253,38 @@ blocks any row of a group selected are loaded from the K/V cache once and masked
 prefill chunks of 256 rows or more whose compression ratio and head dimension are powers of two
 in the supported range. Set to `0` to disable.
 
+### `EXL3_SPARSE_KV_SYSMEM` (default: `0`)
+
+Offload the large K/V pools of eligible sparse attention layers — QSA layers (`k`/`v` or quantized
+`qk`/`qv`/`sk`/`sv`, plus `raw_k`) and fine-grained DSA CSA layers (`compress_rate <= 16`:
+`pool_c`/`pool_q`/`pool_s` and `pool_r`) — to page-locked host RAM exposed via zero-copy device
+views (`pinned_cuda_view`), leaving only the compact indexer planes (`pooled` / `pool_idx`) and
+coarse HCA pools in VRAM. Decode kernels (including the graphed `BC_Attention` and
+`BC_DSV4Attention` paths) read the selected tokens directly over PCIe; multi-query prefill chunks
+stage only the unique referenced blocks/entries once into transient VRAM so GPU L2 bypass does not
+re-read them across query groups. Each offloaded layer is backed by a `PinnedArena` that checks
+`MemAvailable` against `EXL3_HOST_MEM_RESERVE_MB` before mapping and refuses cleanly rather than
+triggering an OS OOM. Equivalent to `Cache(..., sysmem=True)` (an explicit `sysmem` or
+`sysmem_num_layers` argument on `Cache`, or `-csl` / `--cache_sysmem_layers` via `model_init`,
+overrides this variable). Ignored on dense / non-sparse cache layers.
+
+### `EXL3_SPARSE_KV_SYSMEM_LAYERS` (default: unset)
+
+Integer cap on how many eligible sparse layers (first N, skipping dense and DSA HCA layers) to
+offload to pinned system RAM: `0` disables, `-1` offloads all eligible layers, and a positive value
+`N` enables sysmem offload for up to `N` layers without needing `EXL3_SPARSE_KV_SYSMEM=1`. When set,
+takes precedence over `EXL3_SPARSE_KV_SYSMEM`; overridden by `Cache(..., sysmem=False)` or an
+explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`) argument.
+
+### `EXL3_QSA_HOT_TOKENS` (default: auto)
+
+Size (in tokens) of the per-layer VRAM hot block cache placed in front of sysmem-offloaded QSA K/V
+layers for graph-captured decode (`BC_Attention`). Selected blocks stay resident in VRAM across
+consecutive decode steps and speculative verify rows instead of being re-read over PCIe every step.
+Defaults to auto-sizing (at least `16384` tokens, capped at `65536` and the cache size) to cover the
+configured batch size and speculative draft length. Set to `0` to disable the VRAM hot cache and
+read offloaded QSA K/V planes directly over PCIe.
+
 ### `EXL3_SDPA_PREFILL` (default: on for sm_75, off elsewhere)
 
 Prefill chunks (more than 8 query rows, causal, no sliding window, softcap or sinks) attend over a
@@ -288,14 +329,6 @@ kernel that declines to the eager path for lack of shared memory.
 Prefill strategy for MLA layers: `mha` up-projects past latent tiles from the compressed cache
 and attends in MHA form (~2.8× fewer FLOPs per query-past pair); `absorbed` restores the
 single-kernel absorbed-form prefill for A/B testing.
-
-### `EXL3_PREFER_FA2` (default: `0`)
-
-Put the flash-attn-2 backends ahead of the built-in Triton attention kernels in the dispatch
-order. flash-attn is an optional dependency; when it is not installed, this switch is ignored
-(with a warning) and the built-in kernels serve everything. The Triton kernels match or beat
-FA2 across supported hardware and cover more cases (quantized caches, head dims > 256,
-attention sinks); this switch exists for A/B comparison.
 
 ## EXL3 GEMM / GEMV
 
@@ -657,7 +690,7 @@ can first occur when packed experts stream to the GPU. This is why fractional pa
 explicit and default-off. Set the flag before starting both parent and worker; changing this
 load-time policy requires fresh processes and a model reload.
 
-### `EXL3_MOE_MEMOPS` (default: `1`)
+### `EXL3_MOE_MEMOPS` (default: `1`, ROCm: `0`)
 
 The parent enqueues its wait/publish handshake with the worker as CUDA stream memory operations
 (`cuStreamWaitValue32`/`WriteValue32`, front-end executed: no SM occupancy, no per-op launch
@@ -665,6 +698,10 @@ cost) rather than the older spin-wait kernels. Set to `0` to force the kernel fa
 around specifically because the memop path is not yet exercised on Windows. The kernel path's
 30-second stall timeout does not apply to the memop path; a dead worker there is instead detected
 by a host-side watchdog that unblocks any pending wait.
+
+On ROCm the default is `0`: with `hipStreamWriteValue64`/`hipStreamWaitValue64` the slot copies are not reliably
+ordered against the flags, so the worker or the GPU can read data from before the handoff (wrong logits under
+whole-layer offload, test_moe_offload `layer`). The flag kernels are exact there and no slower.
 
 ### `EXL3_MOE_STREAM_DEBUG` (default: `0`)
 
@@ -1030,10 +1067,14 @@ Enable GPU/CPU handoff profiling, for debug purposes.
 
 ## Model loading
 
-### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`)
+### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`, ROCm: `0`)
 
 Use expandable segments for all Torch allocations. Opt out with a value of 0 or by explicitly
 setting `PYTORCH_CUDA_ALLOC_CONF`.
+
+On ROCm it is off unless set to `1`: where the driver cannot reserve virtual address ranges, every
+allocation after the first fails as out of memory. With `1` it is turned on like on CUDA, unless the
+allocator is configured through `PYTORCH_HIP_ALLOC_CONF` or `PYTORCH_ALLOC_CONF`.
 
 ### `EXL3_LOAD_ARENA` (default: `1`)
 
@@ -1055,7 +1096,10 @@ is tens of GB, and streaming costs little on SSD-class storage (decode is latenc
 ~30 rows/token; prefill gathers are batched). Set to `0` to hold the table in RAM — worthwhile
 only when the table lives on high-latency storage (e.g. HDD, where per-row seeks make streaming
 unusable). Also settable per load via `config.infer_params.ngram_stream_from_disk` or
-`--ngram_ram` in `model_init`-based scripts.
+`--ngram_ram` in `model_init`-based scripts. Under tensor parallelism the rank that owns the table
+follows the main process's setting (and `EXL3_NGRAM_LOCK` / `--ngram_lock`): it reads the table into its
+own RAM at load. Under TP decode the owner's row gathers sit on the critical path (the other ranks wait at
+the PLE broadcast), so holding the table in RAM can pay off there even on fast storage.
 
 ### `EXL3_NGRAM_LOCK` (default: `0`)
 
@@ -1066,6 +1110,26 @@ Linux only. The process's `RLIMIT_MEMLOCK` must cover the table (the soft limit 
 hard limit when that suffices; `ulimit -l unlimited`, `LimitMEMLOCK=infinity` for systemd
 services) or the interpreter needs `CAP_IPC_LOCK`; this is checked before the table loads. Also
 `--ngram_lock` / `-ngl` in `model_init`-based scripts.
+
+### `EXL3_NGRAM_CACHE_MB` (default: `0` on Linux/POSIX, `256` on Windows)
+
+Default for `Config.infer_params.ngram_cache_mb`: bounded C++ RAM cache (in MiB) for a
+disk-streamed n-gram embedding table (`EXL3_NGRAM_STREAM=1`). Uses a 4-way set-associative
+LFU-victim cache with 4-bit decayed Count-Min Sketch (TinyLFU) admission so frequently used
+n-grams stay resident and resist eviction during one-off prefill scans.
+
+Defaults to `256` on Windows, where unbuffered streaming (`FILE_FLAG_NO_BUFFERING`) bypasses the
+OS file cache so every cache hit avoids a direct random NVMe read, and to `0` on Linux/POSIX,
+where warm `preadv2(RWF_NOWAIT)` / `mmap` reads from the OS page cache already match or beat the
+cache at typical steady-state hit rates (set e.g. `256` or `512` on Linux if host RAM is too
+tight to keep active table pages warm in the OS page cache).
+
+Clamped to the table's row count (switching automatically to collision-free direct indexing when
+the full table fits) and to available host memory minus `EXL3_HOST_MEM_RESERVE_MB` so it cannot
+OOM a memory-constrained host. When an auxiliary `scale` table is present, the budget is split
+proportionally between the two tables. Forwarded to the owning rank under tensor parallelism (and
+skipped on the TP coordinator during export, or when `--ngram_ram` / `--ngram_lock` holds the
+table in RAM). Set to `0` to disable explicitly on any platform.
 
 ### `EXL3_EMBED_STREAM` (default: `0`)
 
@@ -1129,6 +1193,14 @@ weights (fp16 or EXL3 trellis) in pinned host memory instead of VRAM, computing 
 a zero-copy device alias. Trades vision-tower speed for VRAM. Set before loading the vision
 component.
 
+### `EXL3_DFLASH2_HOST_CB` (default: `1`)
+
+Store the DFlash2 candidate selector's predecessor and successor codebooks (`[vocab, rank]`
+fp16/bf16, typically ~200–250 MiB) in pinned host RAM and serve `dflash2_selector_walk` via
+a zero-copy device alias (`pinned_cuda_view`), falling back to VRAM if pinning or mapping
+fails. The walk reads only ~60 KB per 7-token draft round (~6–15 µs at `bsz = 1`). Set to
+`0` to keep the codebooks in VRAM.
+
 ## Multi-GPU
 
 ### `EXLLAMA_NO_P2P_COPY` (default: unset)
@@ -1177,6 +1249,22 @@ supports F16C (universal on AVX2-era hardware, probed at runtime): exactly-round
 two ranks, fp16-level rounding beyond, at the same PCIe traffic as the bf16 wire. fp32 payloads
 always use the bf16 wire (fp16 lacks the range for residual-stream outliers). Set to `1` to
 force the bf16 wire for fp16 payloads too, e.g. for A/B comparison.
+
+### `EXL3_TP_DIRECT_AR` (default: `1`)
+
+Bypass the CPU reduce helper process for decode-size all-reduces in the native TP backend on small
+world sizes (2 GPUs up to 128 KB wire, 3 GPUs up to 16 KB, 4 GPUs up to 8 KB). Each GPU writes its
+16-byte-vectorized wire slice into a dedicated 8-slot pinned host ring, polls peer stage flags
+directly, and sums contributing ranks in canonical ascending rank order in fp32 (bit-exact across
+ranks). Larger payloads and larger world sizes fall back to the CPU helper path. Set to `0` to
+force the CPU helper path everywhere.
+
+### `EXL3_TP_FUSED_AR_NORM` (default: `1`)
+
+Fuse direct GPU-SHM decode all-reduces in `TransformerBlock` with the following residual add and
+`RMSNorm` (`x += reduced; y = rms_norm(x)`) into a single kernel, eliminating the intermediate
+residual-add and norm launches on standard pre-norm blocks. Requires `EXL3_TP_DIRECT_AR=1`. Set
+to `0` to run direct all-reduce and `RMSNorm` as separate launches.
 
 ### `EXL3_TP_NCCL_FP32` (default: `0`)
 
@@ -1244,6 +1332,13 @@ from the first device operation until the process exits, including while it is i
 `exllamav3` therefore sets it to `0` when it is not already in the environment. Export
 `ROCPROFILER_REGISTER_ENABLED=1` for profiling runs: without registration `torch.profiler` records
 no device events. Ignored by CUDA builds.
+
+### `TRITON_DEFAULT_FP_FUSION` (set to `1` on import unless already set)
+
+Not an ExLlamaV3 variable: Triton 3.9 warns when this is unset and plans to flip its default to
+disabled in Triton 3.10 (disabling FP contraction / passing `--fmad=false`). Importing `exllamav3`
+sets it to `1` unless already set in the environment so FMA fusion stays enabled in Triton kernels
+and the deprecation warning is silenced. Export `TRITON_DEFAULT_FP_FUSION=0` to disable FP fusion.
 
 ### `EXL3_NGRAM_GATHER_PROF` (default: unset)
 

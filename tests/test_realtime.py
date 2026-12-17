@@ -1690,6 +1690,156 @@ def test_vision_encode_before_park():
     print("vision encode before aux park: OK")
 
 
+def test_ingest_skips_nonfinite_loss_and_grad():
+    """R2-04: RealtimeQLoRA must skip optimizer step on nonfinite loss or grad
+    without poisoning weights, Adam moments, step count, or samples_seen."""
+    class BadNet(StubNet):
+        def __init__(self):
+            super().__init__()
+            self.mode = "ok"
+        def compute_loss(self, input_ids, labels, **kw):
+            loss = super().compute_loss(input_ids, labels, **kw)
+            if self.mode == "nan_loss":
+                return loss * float("nan")
+            if self.mode == "nan_grad":
+                def _poison(g):
+                    return torch.full_like(g, float("nan"))
+                # Attach hook to the trainable parameter's contribution
+                p = self.trainable_parameters()[0]
+                return loss + (p.sum() * 0.0) + p.register_hook(_poison) * 0 if False else loss
+            return loss
+
+    net = BadNet()
+    rt = make_rt(net=net)
+    # 1. Healthy step establishes Adam moments and baseline weights.
+    s0 = rt.ingest([{"text": "hello world"}])
+    assert s0["steps"] == 1 and rt.step == 1 and rt.samples_seen == 1
+    w_before = [p.detach().clone() for p in net.trainable_parameters()]
+
+    # 2. NaN loss must be skipped without stepping or advancing counters.
+    net.mode = "nan_loss"
+    s1 = rt.ingest([{"text": "bad loss sample"}])
+    assert s1["steps"] == 0 and s1["skipped"] == 1
+    assert rt.step == 1 and rt.samples_seen == 1
+    for wb, p in zip(w_before, net.trainable_parameters()):
+        assert torch.equal(wb, p), "weights changed on NaN loss"
+        assert torch.isfinite(p).all()
+
+    # 3. Finite loss with NaN gradient must also be skipped without poisoning Adam.
+    net.mode = "ok"
+    p0 = net.trainable_parameters()[0]
+    hook = p0.register_hook(lambda g: torch.full_like(g, float("nan")))
+    try:
+        s2 = rt.ingest([{"text": "bad grad sample"}])
+    finally:
+        hook.remove()
+    assert s2["steps"] == 0 and s2["skipped"] == 1
+    assert rt.step == 1 and rt.samples_seen == 1
+    for wb, p in zip(w_before, net.trainable_parameters()):
+        assert torch.equal(wb, p), "weights changed on NaN grad"
+
+    # 4. Subsequent healthy ingest still trains cleanly with unpoisoned moments.
+    s3 = rt.ingest([{"text": "good recovery sample"}])
+    assert s3["steps"] == 1 and rt.step == 2 and rt.samples_seen == 2
+    for p in net.trainable_parameters():
+        assert torch.isfinite(p).all()
+    print("nonfinite loss & grad guard: OK")
+
+
+def test_phase5_concurrency_recovery_and_pruning(tmp_path):
+    """R2-33..36, R3-16,32,49..51: lock-timeout lr isolation, serialized
+    checkpoint/load, empty-target SFT skip, weights-only load reset, partial
+    park & mid-ingest failure recovery, and numeric step9->step10 pruning."""
+    import pytest
+
+    # 1. Lock-timeout lr isolation + serialized checkpoint/load (R2-33/R3-50)
+    rt = make_rt(RealtimeConfig(lr=1e-4, checkpoint_dir=str(tmp_path / "ck0")))
+    with rt.inference():
+        with pytest.raises(TimeoutError):
+            rt.ingest([{"text": "hi"}], lr=9e-5, lock_timeout=0.01)
+        assert rt.lr == 1e-4, "timed-out ingest mutated rt.lr!"
+        with pytest.raises(TimeoutError):
+            rt.checkpoint(lock_timeout=0.01)
+        with pytest.raises(TimeoutError):
+            rt.load(str(tmp_path / "ck0"), lock_timeout=0.01)
+
+    # 2. Empty-target SFT rows skipped before touching optimizer/counters (R3-16)
+    st_empty = rt.ingest([
+        {"input_ids": [1, 2, 3], "labels": [-100, -100, -100]},
+        {"input_ids": [1], "labels": [1]},
+    ])
+    assert st_empty["steps"] == 0 and st_empty["skipped"] == 2
+    assert rt.step == 0 and rt.samples_seen == 0 and not rt.opt.state
+
+    # 3. Weights-only load() resets optimizer moments, step, and samples_seen (R2-34/R3-51)
+    rt.ingest([{"text": "ab"}, {"text": "cd"}])
+    assert rt.step == 1 and rt.samples_seen == 2 and len(rt.opt.state) > 0
+    weights_only_dir = tmp_path / "weights_only"
+    rt.net.save_adapter(str(weights_only_dir))
+    rt.load(str(weights_only_dir))
+    assert rt.step == 0 and rt.samples_seen == 0 and len(rt.opt.state) == 0
+
+    # 4a. Partial ModelParker.park() failure still restores already-unloaded modules (R2-35/R3-49)
+    aux_part = StubAuxModel(["cuda:0", "cuda:0"])
+    orig_unload_1 = aux_part.modules[1].unload
+    def _boom_unload():
+        raise RuntimeError("unload failed on mod 1")
+    aux_part.modules[1].unload = _boom_unload
+    rt_p = make_rt(net=OffloadStubNet())
+    rt_p.attach_aux_models(aux_part)
+    with pytest.raises(RuntimeError, match="unload failed"):
+        rt_p.ingest([{"text": "ab"}])
+    assert aux_part.modules[0].device == "cuda:0", "module 0 stranded after partial park failure!"
+    assert aux_part.modules[1].device == "cuda:0"
+    aux_part.modules[1].unload = orig_unload_1
+
+    # 4b. Mid-ingest failure after step 1 clears grads, syncs step 1, re-offloads, unparks (R2-36)
+    class FailOnSecondStepNet(OffloadStubNet):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+        def compute_loss(self, input_ids, labels, **kw):
+            self.calls += 1
+            if self.calls == 2:
+                # Leave a gradient on self.p before raising to verify finally clears it
+                (self.p.sum() * 1.0).backward()
+                raise RuntimeError("step 2 oom")
+            return super().compute_loss(input_ids, labels, **kw)
+
+    fnet = FailOnSecondStepNet()
+    aux2 = StubAuxModel(["cuda:0"])
+    gen2 = StubGenerator(); gen2.cache = StubCache(["cuda:0"])
+    rt_f = make_rt(RealtimeConfig(batch_size=1, grad_accum=1), net=fnet)
+    rt_f.attach_aux_models(aux2)
+    rt_f.attach_generator(gen2)
+    with pytest.raises(RuntimeError, match="step 2 oom"):
+        rt_f.ingest([{"text": "aa"}, {"text": "bb"}])
+    assert rt_f.step == 1
+    assert fnet.p.grad is None, "partial grad not cleared on mid-ingest failure"
+    assert fnet.applied == 1, "committed step 1 not synced to inference on failure"
+    assert rt_f._idle_offloaded and fnet.offloaded
+    assert aux2.modules[0].device == "cuda:0"
+    assert gen2.cache.layers[0].device == "cuda:0"
+
+    # 5. Same-second step9 -> step10 numeric sort & foreign ckpt-* untouched (R3-32)
+    ck_root = tmp_path / "pruning"
+    ck_root.mkdir()
+    foreign = ck_root / "ckpt-manual-backup"
+    foreign.mkdir()
+    frozen_now = time.localtime(1700000000)
+    rt_ck = make_rt(RealtimeConfig(checkpoint_dir=str(ck_root), keep_checkpoints=1))
+    with patch.object(rt_mod.time, "localtime", return_value=frozen_now):
+        rt_ck.step = 9
+        p9 = rt_ck.checkpoint()
+        rt_ck.step = 10
+        p10 = rt_ck.checkpoint()
+    assert not os.path.exists(p9), "older step9 was not pruned"
+    assert os.path.exists(p10), "newer step10 was wrongly pruned by lexical sort!"
+    assert foreign.is_dir(), "unrelated ckpt-manual-backup directory was deleted!"
+    assert rt_mod.list_realtime_checkpoints(str(ck_root)) == [os.path.basename(p10)]
+    print("phase 5 concurrency, recovery & pruning: OK")
+
+
 if __name__ == "__main__":
     test_rwlock()
     test_encode_prompt_response()
@@ -1730,4 +1880,5 @@ if __name__ == "__main__":
     test_vision_preference()
     test_vision_skip_and_refuse()
     test_vision_encode_before_park()
+    test_ingest_skips_nonfinite_loss_and_grad()
     print("\nALL OK")

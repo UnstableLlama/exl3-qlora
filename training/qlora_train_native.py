@@ -38,6 +38,7 @@ The adapter is saved in PEFT format, loadable by exllamav3.model.lora.LoRA
 """
 
 import argparse
+import contextlib
 import csv
 import datetime
 import hashlib
@@ -47,7 +48,10 @@ import os
 import random
 import re
 import shutil
+import signal
 import sys
+import tempfile
+import threading
 import time
 from collections import deque
 import torch
@@ -55,6 +59,9 @@ import torch
 from exllamav3 import Config, Model, Tokenizer
 from exllamav3.training.native_llama import (NativeLlamaQLoRA, parse_lr_group_specs,
                                              describe_lr_groups, adapter_has_no_linear)
+from exllamav3.training.grad_guard import (
+    clip_grad_norm_if_finite, clear_offload_grads,
+)
 
 # Local run logger + self-contained HTML report -- the default logging path
 # (replaces wandb for shareable dashboards). Same dir on sys.path when this file
@@ -343,16 +350,57 @@ def prune_checkpoints(out, keep):
 TRAINER_STATE_FILE = "trainer_state.pt"
 
 
+@contextlib.contextmanager
+def _defer_sigint():
+    """Defer ``SIGINT`` across an atomic optimizer+scheduler+``done_step``
+    update boundary so Ctrl-C can never split ``opt.step()``, ``sched.step()``,
+    and ``done_step = step`` (R2-16/R3-20,22)."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    interrupted = False
+    prev = signal.getsignal(signal.SIGINT)
+
+    def _handler(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    try:
+        signal.signal(signal.SIGINT, _handler)
+    except (ValueError, OSError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, prev)
+    if interrupted:
+        raise KeyboardInterrupt()
+
+
+def _opt_param_names(opt, net) -> list[list[str]] | None:
+    """Return nested ``[[canonical_name, ...], ...]`` matching ``opt.param_groups``."""
+    if net is None or not hasattr(net, "param_name_map"):
+        return None
+    nmap = net.param_name_map()
+    groups = []
+    for g in opt.param_groups:
+        row = []
+        for p in g["params"]:
+            name = nmap.get(id(p))
+            if name is None:
+                return None
+            row.append(name)
+        groups.append(row)
+    return groups
+
+
 def save_trainer_state(directory, *, step, opt, sched, best_val, best_val_step, ema,
-                       offload_opt=None):
-    """Persist resumable training state next to the adapter so --resume continues
-    the optimizer + LR schedule instead of cold-restarting them (which would
-    wrongly replay warmup/cosine from step 0). Small for LoRA (AdamW moments are a
-    few MB at low rank). Written into every save target, so any checkpoint dir --
-    the best at --out, a --save-every copy, or a --checkpoint-every history dir --
-    is a complete resume point. ``offload_opt`` is the optional CPU-offload optimizer
-    for the embed/head group (its state is large -- the embed/head Adam moments --
-    but lives on CPU); stored under a separate key so a run without it still loads."""
+                       offload_opt=None, net=None, extra_rng=None, fingerprint=None):
+    """Persist resumable training state atomically next to the adapter so
+    ``--resume`` continues optimizer moments, LR schedule, exact FP32 masters,
+    RNG/QA state, and data-topology fingerprint (R2-18..25, R3-19..29)."""
+    os.makedirs(directory, exist_ok=True)
     state = {
         "step": int(step),
         "optimizer": opt.state_dict(),
@@ -363,7 +411,51 @@ def save_trainer_state(directory, *, step, opt, sched, best_val, best_val_step, 
     }
     if offload_opt is not None:
         state["offload_optimizer"] = offload_opt.state_dict()
-    torch.save(state, os.path.join(directory, TRAINER_STATE_FILE))
+    if net is not None:
+        pnames = _opt_param_names(opt, net)
+        if pnames is not None:
+            state["param_names"] = pnames
+        state["freeze_trunk"] = bool(getattr(net, "freeze_trunk", False))
+        # Save exact FP32 masters for compact trainable params (LoRA, token rows,
+        # PLE, n-gram deltas) so non-PiSSA resume does not suffer FP16 rounding
+        # jumps (R2-24/R3-24). Skip huge full embed/head matrices (modules_to_save).
+        if getattr(net, "init_lora", "default") != "pissa" and hasattr(net, "named_trainable_parameters"):
+            fp32_masters = {}
+            for name, p in net.named_trainable_parameters():
+                if not name.startswith("modules_to_save."):
+                    fp32_masters[name] = p.detach().float().cpu()
+            if fp32_masters:
+                state["fp32_masters"] = fp32_masters
+        qa_state = getattr(net, "_qa_state", None)
+        if isinstance(qa_state, dict) and "tick" in qa_state:
+            state["qa_tick"] = int(qa_state["tick"])
+    rng_state = {
+        "python": random.getstate(),
+        "torch": torch.random.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        try:
+            rng_state["cuda"] = torch.cuda.get_rng_state_all()
+        except Exception:
+            pass
+    if extra_rng is not None and hasattr(extra_rng, "getstate"):
+        rng_state["extra"] = extra_rng.getstate()
+    state["rng_state"] = rng_state
+    if fingerprint is not None:
+        state["fingerprint"] = dict(fingerprint)
+
+    dst = os.path.join(directory, TRAINER_STATE_FILE)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".pt", dir=directory)
+    os.close(fd)
+    try:
+        torch.save(state, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_trainer_state(directory):
@@ -377,16 +469,150 @@ def load_trainer_state(directory):
     return torch.load(path, map_location="cpu", weights_only=False)
 
 
-def restore_optimizer_state(opt, opt_state):
-    """Load an optimizer state_dict and move each state tensor onto its param's
-    current device -- params can be split across GPUs under --parallel split, so a
-    single map_location won't do. Matches saved state to params by order, so the
-    param_groups must be built identically (same --r/--targets/--train-*)."""
+def restore_optimizer_state(opt, opt_state, *,
+                            saved_param_names=None, current_param_names=None):
+    """Load an optimizer ``state_dict`` and move each state tensor onto its
+    param's current device.
+
+    When both ``saved_param_names`` and ``current_param_names`` are available,
+    validates that the exact parameter set matches and remaps saved state by
+    canonical parameter name into ``opt``'s current ``param_groups`` order, so
+    reordering ``--lr-groups`` never silently binds one layer's Adam moments
+    onto another (R2-18/R3-26)."""
+    if saved_param_names is not None and current_param_names is not None:
+        saved_groups = opt_state.get("param_groups", [])
+        saved_flat_ids = [pid for g in saved_groups for pid in g.get("params", [])]
+        saved_flat_names = [n for g in saved_param_names for n in g]
+        cur_flat_names = [n for g in current_param_names for n in g]
+        if len(saved_flat_ids) != len(saved_flat_names):
+            raise ValueError(
+                f"corrupt optimizer manifest: {len(saved_flat_ids)} param ids vs "
+                f"{len(saved_flat_names)} param names")
+        saved_set, cur_set = set(saved_flat_names), set(cur_flat_names)
+        if saved_set != cur_set:
+            missing = sorted(cur_set - saved_set)[:4]
+            extra = sorted(saved_set - cur_set)[:4]
+            raise ValueError(
+                f"optimizer parameter set mismatch on resume "
+                f"(missing={missing}, extra={extra})")
+        # Build name -> saved state entry, then re-index to current opt's layout
+        # while preserving current group hyperparameters (lr, weight_decay, etc.).
+        state_by_name = {}
+        raw_state = opt_state.get("state", {})
+        for pid, name in zip(saved_flat_ids, saved_flat_names):
+            if pid in raw_state:
+                state_by_name[name] = raw_state[pid]
+        new_groups = []
+        new_state = {}
+        next_id = 0
+        for g, g_names in zip(opt.param_groups, current_param_names):
+            g_copy = {k: v for k, v in g.items() if k != "params"}
+            pids = []
+            for name in g_names:
+                pids.append(next_id)
+                if name in state_by_name:
+                    new_state[next_id] = state_by_name[name]
+                next_id += 1
+            g_copy["params"] = pids
+            new_groups.append(g_copy)
+        opt_state = {"state": new_state, "param_groups": new_groups}
+
     opt.load_state_dict(opt_state)
     for p, st in opt.state.items():
         for k, v in st.items():
             if isinstance(v, torch.Tensor):
                 st[k] = v.to(p.device)
+
+
+def restore_scheduler_state(opt, sched, sched_state, yaml_base_lrs, *, verbose=True):
+    """Restore scheduler position (``last_epoch``) while ALWAYS re-basing on
+    the current config's ``yaml_base_lrs`` AND recomputing current group LRs
+    through the NEW ``lr_lambdas`` (so horizon/warmup/LR changes take effect
+    immediately on the first resumed step; R2-19/R3-27)."""
+    if sched_state is None or sched is None:
+        return
+    old_base_lrs = list(sched_state.get("base_lrs") or [])
+    last_epoch = int(sched_state.get("last_epoch", 0))
+    # Load only when group count matches; otherwise preserve last_epoch directly
+    # (e.g. when --lr-groups were reordered/regrouped across the same params).
+    if len(old_base_lrs) == len(yaml_base_lrs):
+        sched.load_state_dict(sched_state)
+    else:
+        sched.last_epoch = last_epoch
+        sched._step_count = int(sched_state.get("_step_count", last_epoch + 1))
+    sched.base_lrs = list(yaml_base_lrs)
+    for g, base, fn in zip(opt.param_groups, sched.base_lrs, sched.lr_lambdas):
+        g["initial_lr"] = base
+        g["lr"] = base * fn(sched.last_epoch)
+    sched._last_lr = [g["lr"] for g in opt.param_groups]
+    if verbose and old_base_lrs and (
+        len(old_base_lrs) != len(yaml_base_lrs)
+        or any(abs(a - b) > 1e-12 for a, b in zip(old_base_lrs, yaml_base_lrs))
+    ):
+        print(f" -- resume LR override: base lr {old_base_lrs[0]:.2e} "
+              f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
+              f"optimizer moments and schedule position kept")
+
+
+def restore_training_extras(resume_state, *, net=None, opt=None, extra_rng=None,
+                            fingerprint=None, restore_fp32=True, verbose=True):
+    """Restore non-optimizer resume state: exact FP32 masters (R2-24/R3-24),
+    padded-slice optimizer moment scrub (R2-23), RNG & QA tick (R2-25/R3-28),
+    and data/topology fingerprint verification (R3-29)."""
+    if not resume_state:
+        return
+    if restore_fp32 and net is not None and "fp32_masters" in resume_state:
+        masters = resume_state["fp32_masters"]
+        restored = 0
+        with torch.no_grad():
+            for name, p in net.named_trainable_parameters():
+                t = masters.get(name)
+                if t is not None and tuple(t.shape) == tuple(p.shape):
+                    p.copy_(t.to(p.dtype).to(p.device))
+                    restored += 1
+        if restored and verbose:
+            print(f" -- restored {restored} exact FP32 master parameter(s) from trainer_state.pt")
+    if net is not None and opt is not None and hasattr(net, "zero_optimizer_padding_"):
+        scrubbed = net.zero_optimizer_padding_(opt)
+        if scrubbed and verbose:
+            print(f" -- scrubbed {scrubbed} padded optimizer moment slice(s)")
+    qa_tick = resume_state.get("qa_tick")
+    qa_state = getattr(net, "_qa_state", None) if net is not None else None
+    if qa_tick is not None and isinstance(qa_state, dict):
+        qa_state["tick"] = int(qa_tick)
+        if verbose:
+            print(f" -- restored quant-aware noise tick={qa_state['tick']}")
+    rng_state = resume_state.get("rng_state")
+    if isinstance(rng_state, dict):
+        if "python" in rng_state:
+            try:
+                random.setstate(rng_state["python"])
+            except Exception:
+                pass
+        if "torch" in rng_state:
+            try:
+                torch.random.set_rng_state(rng_state["torch"])
+            except Exception:
+                pass
+        if "cuda" in rng_state and torch.cuda.is_available():
+            try:
+                if len(rng_state["cuda"]) == torch.cuda.device_count():
+                    torch.cuda.set_rng_state_all(rng_state["cuda"])
+            except Exception:
+                pass
+        if extra_rng is not None and "extra" in rng_state and hasattr(extra_rng, "setstate"):
+            try:
+                extra_rng.setstate(rng_state["extra"])
+            except Exception:
+                pass
+    saved_fp = resume_state.get("fingerprint")
+    if isinstance(saved_fp, dict) and isinstance(fingerprint, dict):
+        diffs = [f"{k}: {saved_fp[k]} -> {fingerprint[k]}"
+                 for k in sorted(set(saved_fp) & set(fingerprint))
+                 if saved_fp[k] != fingerprint[k]]
+        if diffs and verbose:
+            print(f" -- WARNING: resume data/topology changed since checkpoint "
+                  f"({', '.join(diffs)}); batch fast-forward may not align exactly")
 
 
 def turn_end_token(tokenizer):
@@ -703,7 +929,25 @@ def load_trainable_token_init_map(arg):
         with open(s, encoding="utf8") as f:
             if s.endswith((".yaml", ".yml")):
                 import yaml
-                m = yaml.safe_load(f)
+
+                class _StrictLoader(yaml.SafeLoader):
+                    pass
+
+                def _strict_map(loader, node, deep=False):
+                    mapping = {}
+                    for k_node, v_node in node.value:
+                        k = loader.construct_object(k_node, deep=deep)
+                        if k in mapping:
+                            raise SystemExit(
+                                f"--trainable-tokens-init: duplicate YAML key {k!r} in {s}"
+                            )
+                        mapping[k] = loader.construct_object(v_node, deep=deep)
+                    return mapping
+
+                _StrictLoader.add_constructor(
+                    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _strict_map
+                )
+                m = yaml.load(f, Loader=_StrictLoader)
             else:
                 m = json.load(f)
     else:
@@ -1072,11 +1316,24 @@ def resolve_resumed_datasets(out_dir, resume_dir, roles, interactive=True,
             continue  # hub id, or a role this run didn't record
         snap_path = os.path.join(snap_dir, rec["copy"])
         cur = os.path.expanduser(name)
+
+        def _verify_snapshot():
+            if not os.path.isfile(snap_path):
+                raise SystemExit(
+                    f"dataset '{role}' snapshot missing: {snap_path} "
+                    f"(recorded sha256 {rec['sha256'][:12]}...)")
+            got = _sha256_file(snap_path)
+            if rec.get("sha256") and got != rec["sha256"]:
+                raise SystemExit(
+                    f"dataset '{role}' snapshot corrupted/modified: {snap_path} "
+                    f"(expected sha256 {rec['sha256'][:12]}..., got {got[:12]}...)")
+
         if not os.path.isfile(cur):
+            _verify_snapshot()
             resolved[role] = snap_path
             if verbose:
                 print(f" -- dataset '{role}': {name} no longer exists; using "
-                      f"the run's snapshot {snap_path}")
+                      f"verified snapshot {snap_path}")
             continue
         if _sha256_file(cur) == rec["sha256"]:
             if verbose:
@@ -1097,6 +1354,7 @@ def resolve_resumed_datasets(out_dir, resume_dir, roles, interactive=True,
                         "[c]urrent file (new mix mid-run), or [a]bort? "
                         ).strip().lower()
             if ans in ("s", "snapshot"):
+                _verify_snapshot()
                 resolved[role] = snap_path
                 break
             if ans in ("c", "current"):
@@ -1104,6 +1362,18 @@ def resolve_resumed_datasets(out_dir, resume_dir, roles, interactive=True,
             if ans in ("a", "abort", "q", "quit"):
                 raise SystemExit("aborted: dataset changed since run start")
     return resolved
+
+
+_SPAN_MARKER_TAG_RE = re.compile(r"(</?(?:un)?mask>)")
+
+
+def _upper_preserving_span_markers(text: str, span_markers: str) -> str:
+    """Uppercase ``text`` while leaving lowercase ``<mask>``/``<unmask>`` tags
+    intact so ``apply_span_markers`` parses and strips them cleanly (R3-07)."""
+    if span_markers == "off":
+        return text.upper()
+    parts = _SPAN_MARKER_TAG_RE.split(text)
+    return "".join(p if _SPAN_MARKER_TAG_RE.fullmatch(p) else p.upper() for p in parts)
 
 
 def _build_multi_turn_example(tokenizer, seg_builder, turns, seq_len,
@@ -1139,7 +1409,7 @@ def _build_multi_turn_example(tokenizer, seg_builder, turns, seq_len,
             t.get("tool_calls") or t.get("reasoning_content") for t in asst):
         return None, "short"
     if uppercase_response:
-        turns = [dict(t, content=t["content"].upper())
+        turns = [dict(t, content=_upper_preserving_span_markers(t["content"], span_markers))
                  if t["role"] == "assistant" and isinstance(t.get("content"), str)
                  else t for t in turns]
     try:
@@ -1176,7 +1446,7 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                        prompt_format="auto", shuffle=False, shuffle_seed=0,
                        config_name=None, chat_template_file=None,
                        template_vars=None, vision=None, last_turn_only=False,
-                       span_markers="off"):
+                       span_markers="off", val_frac=0.0):
     """
     Load an instruction dataset and tokenize for completion-only SFT using the
     model's native chat template (Llama-3, Mistral, etc. -- whatever
@@ -1265,14 +1535,26 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                                            eos_token=tokenizer.eos_token)
 
     examples = []
+    val_examples = [] if val_frac and val_frac > 0 else None
+    n_val_rows = max(1, int(len(ds) * val_frac)) if val_examples is not None else 0
     n_multi, n_mm, n_img, skipped = 0, 0, 0, {}
-    resolver = (vision.resolver(dataset_name, ds, messages_key)
+    view_tag = f"shuf={int(bool(shuffle))}:{shuffle_seed}:max={max_samples}"
+    resolver = (vision.resolver(dataset_name, ds, messages_key,
+                                split=split, config_name=config_name,
+                                view_tag=view_tag)
                 if vision is not None and messages_key else None)
     for row_idx, ex in enumerate(ds):
-        # --vision: flatten image content parts to sentinels (one per image,
-        # the pixels resolved lazily) so the chat renderers below see plain
-        # strings; the encode step re-expands each sentinel into the arch's
-        # image token layout. refs is empty on a text-only row.
+        # Split --val-frac row indices BEFORE applying train-only masks
+        # (--last-turn-only, --span-markers) so held-out eval rows stay
+        # unmasked like --eval-split (R3-06 / R2-32).
+        is_val = val_examples is not None and row_idx < n_val_rows
+        row_last_turn = False if is_val else last_turn_only
+        row_span_markers = "off" if is_val else span_markers
+        dest = val_examples if is_val else examples
+
+        # --vision: flatten content-parts lists (both image rows AND text-only
+        # content-parts lists, R3-03) so chat renderers see plain strings; the
+        # encode step re-expands image sentinels into the arch's token layout.
         refs = []
         if resolver is not None:
             try:
@@ -1282,9 +1564,10 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                 if skipped["unsupported_media"] <= 3:
                     print(f" -- skipping row {row_idx}: {e}")
                 continue
-            if refs:
+            if msgs is not ex.get(messages_key):
                 ex = dict(ex)
                 ex[messages_key] = msgs
+            if refs:
                 n_img += 1
         if messages_key and jinja:
             # The template is the single source of truth: every messages row
@@ -1302,13 +1585,13 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
             built, reason = _build_multi_turn_example(
                 tokenizer, row_builder, turns, seq_len, clean_text,
                 min_response_words, uppercase_response,
-                vision=vision, refs=refs, last_turn_only=last_turn_only,
-                span_markers=span_markers)
+                vision=vision, refs=refs, last_turn_only=row_last_turn,
+                span_markers=row_span_markers)
             if built is None:
                 skipped[reason] = skipped.get(reason, 0) + 1
             else:
                 n_multi += 1
-                examples.append(built)
+                dest.append(built)
             continue
         if messages_key:
             # Trailing non-assistant turns supervise nothing; trimming them
@@ -1325,13 +1608,13 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                 built, reason = _build_multi_turn_example(
                     tokenizer, seg_builder, turns, seq_len, clean_text,
                     min_response_words, uppercase_response,
-                    vision=vision, refs=refs, last_turn_only=last_turn_only,
-                    span_markers=span_markers)
+                    vision=vision, refs=refs, last_turn_only=row_last_turn,
+                    span_markers=row_span_markers)
                 if built is None:
                     skipped[reason] = skipped.get(reason, 0) + 1
                 else:
                     n_multi += 1
-                    examples.append(built)
+                    dest.append(built)
                 continue
             sys_text, instr, resp = single
             ctx = ""
@@ -1347,10 +1630,9 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
             continue
         # Smoke test: a maximally dense+consistent transform (every token of every
         # response changes), so there's no low-loss path that ISN'T uppercased and
-        # it must surface in generation. Only the response is transformed, so it
-        # proves a learned *behavior*, not input echoing.
+        # it must surface in generation. Preserve lowercase span-marker tags (R3-07).
         if uppercase_response:
-            resp = resp.upper()
+            resp = _upper_preserving_span_markers(resp, row_span_markers)
         user = instr if not ctx else f"{instr}\n\n{ctx}"
 
         # default_chat_prompt() already includes <|begin_of_text|> and ends with
@@ -1359,16 +1641,16 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
         # (exact mask boundary) and normalizes to exactly one leading BOS.
         prompt_text = build_prompt(user, system=sys_text or None)
         segs = [(prompt_text, False), (resp + eot, True)]
-        if span_markers != "off":
+        if row_span_markers != "off":
             # --span-markers on a single-turn row: only rows that actually
             # carry a marker leave the bit-exact prompt/response path.
-            marked = apply_span_markers(segs, span_markers)
+            marked = apply_span_markers(segs, row_span_markers)
             if marked != segs and not refs:
                 input_ids, labels = encode_segments(tokenizer, marked)
                 input_ids, labels = input_ids[:seq_len], labels[:seq_len]
                 if all(l == -100 for l in labels):
                     continue
-                examples.append({"input_ids": input_ids, "labels": labels})
+                dest.append({"input_ids": input_ids, "labels": labels})
                 continue
             segs = marked
         if refs:
@@ -1380,7 +1662,7 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
             if built is None:
                 skipped[reason] = skipped.get(reason, 0) + 1
             else:
-                examples.append(built)
+                dest.append(built)
             continue
         prompt_ids, resp_ids = encode_prompt_response(
             tokenizer, prompt_text, resp, eot)
@@ -1390,7 +1672,7 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
         labels = labels[:seq_len]
         if all(l == -100 for l in labels):
             continue  # response got truncated away; skip
-        examples.append({"input_ids": input_ids, "labels": labels})
+        dest.append({"input_ids": input_ids, "labels": labels})
 
     if n_img and int(os.environ.get("RANK", "0") or 0) == 0:
         print(f" -- vision: {n_img} rows carried images; {vision.describe()}")
@@ -1406,12 +1688,14 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                   f"(image/video/audio). They render as the template's "
                   f"placeholder tokens WITHOUT pixel features -- this trainer "
                   f"is text-only, so only the text is trained.")
+    if val_examples is not None:
+        return examples, val_examples
     return examples
 
 
 def build_lm_examples(tokenizer, dataset_name, split, seq_len,
                       text_key="text", max_samples=0, config_name=None,
-                      max_blocks=0):
+                      max_blocks=0, shuffle=False, shuffle_seed=0):
     """Plain-text language-modeling eval set (e.g. wikitext) for a second,
     task-independent held-out loss.
 
@@ -1428,6 +1712,9 @@ def build_lm_examples(tokenizer, dataset_name, split, seq_len,
     """
     # Many text corpora need a config (e.g. wikitext -> "wikitext-2-raw-v1").
     ds = load_dataset_split(dataset_name, split, config_name)
+    # Shuffle before capping when requested (EBFT pretrain --shuffle, R3-54).
+    if shuffle:
+        ds = ds.shuffle(seed=shuffle_seed)
     if max_samples and max_samples < len(ds):
         ds = ds.select(range(max_samples))
 
@@ -1555,13 +1842,15 @@ def pack_examples(examples, seq_len, pad_id, algo="bfd"):
             cur_labels += labs
             cur_seg += [seg] * len(ids)
             cur_pos += list(range(len(ids)))
-        pad = seq_len - len(cur_ids)
+        n_real = len(cur_ids)
+        pad = seq_len - n_real
         last_seg = cur_seg[-1] if cur_seg else 0
         blocks.append({
             "input_ids": cur_ids + [pad_id] * pad,
             "labels": cur_labels + [-100] * pad,
             "seg_ids": cur_seg + [last_seg] * pad,
             "position_ids": cur_pos + [0] * pad,
+            "n_real": n_real,
         })
     return blocks
 
@@ -1589,10 +1878,13 @@ def collate(batch, pad_id):
     pos3 = [] if mrope else None
     for b in batch:
         n = len(b["input_ids"])
+        n_real = min(int(b.get("n_real", n)), n)
         pad = maxlen - n
         input_ids.append(b["input_ids"] + [pad_id] * pad)
         labels.append(b["labels"] + [-100] * pad)
-        attn.append([1] * n + [0] * pad)
+        # Packed blocks are pre-padded to seq_len; mask trailing pad tokens
+        # using their tracked real length n_real (R3-09 / R2-29).
+        attn.append([1] * n_real + [0] * (maxlen - n_real))
         if packed:
             last_seg = b["seg_ids"][-1] if b["seg_ids"] else 0
             seg_ids.append(b["seg_ids"] + [last_seg] * pad)
@@ -1613,13 +1905,114 @@ def collate(batch, pad_id):
     )
 
 
-def sample(model, cache, tokenizer, generator, build_prompt, prompt, max_new_tokens=48):
+def make_batch_index_iterator(n: int, batch_size: int, seed: int = 0):
+    """Infinite shuffled batch-index iterator over ``range(n)`` (R2-06/R3-01/R3-02).
+
+    - Fails fast with ``ValueError`` when ``n == 0`` or ``n < batch_size``
+      instead of spinning forever.
+    - Uses one advancing ``random.Random(seed)`` across epochs (never recreates
+      the RNG with a fixed seed per epoch).
+    - Carries leftover tail indices into the next epoch's first batch (avoiding
+      duplicates within the wrap batch) so tail rows are never permanently dropped.
+    """
+    if n == 0:
+        raise ValueError("dataset has 0 usable training examples")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if n < batch_size:
+        raise ValueError(
+            f"dataset has only {n} usable example(s), fewer than batch_size={batch_size}; "
+            f"lower --batch / --prompts-per-step or provide more data"
+        )
+
+    def _gen():
+        rng = random.Random(int(seed))
+        carry: list[int] = []
+        while True:
+            order = list(range(n))
+            rng.shuffle(order)
+            if carry:
+                need = batch_size - len(carry)
+                carry_set = set(carry)
+                front = [idx for idx in order if idx not in carry_set][:need]
+                front_set = set(front)
+                rest = [idx for idx in order if idx not in front_set]
+                pool = carry + front + rest
+            else:
+                pool = order
+            end = (len(pool) // batch_size) * batch_size
+            for i in range(0, end, batch_size):
+                yield pool[i:i + batch_size]
+            carry = pool[end:]
+
+    return _gen()
+
+
+def make_batch_iterator(examples, batch_size: int, seed: int = 0):
+    """Infinite shuffled batch iterator over ``examples`` backed by
+    :func:`make_batch_index_iterator`."""
+    idx_gen = make_batch_index_iterator(len(examples), batch_size, seed=seed)
+
+    def _gen():
+        for idxs in idx_gen:
+            yield [examples[j] for j in idxs]
+
+    return _gen()
+
+
+def balance_for_ddp(examples, world_size: int, batch_size: int):
+    """Ensure ``examples`` can serve every DDP rank with identical shard length
+    and at least ``batch_size`` examples per rank (R3-01 / R3-02)."""
+    n = len(examples)
+    min_needed = max(1, int(world_size)) * max(1, int(batch_size))
+    if n < min_needed:
+        raise ValueError(
+            f"DDP requires at least world_size * batch = {min_needed} usable "
+            f"training examples, got {n}"
+        )
+    rem = n % world_size
+    if rem == 0:
+        return list(examples)
+    pad = world_size - rem
+    return list(examples) + [examples[i % n] for i in range(pad)]
+
+
+def default_stop_conditions(model, tokenizer, eot=None):
+    """Turn-ending stop conditions for live preview generation (matches
+    ``qlora_infer_native.py`` and filters out ``None`` entries)."""
+    cfg = getattr(model, "config", None)
+    stop = [t for t in (getattr(cfg, "eos_token_id_list", None) or [])
+            if t is not None]
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is not None and eos_id not in stop:
+        stop.append(eos_id)
+    for tok in ("<|eot_id|>", "<|start_header_id|>", "</s>", "<|im_end|>",
+                "<|eot|>", "<|eom|>", "<|start|>"):
+        if tok not in stop:
+            stop.append(tok)
+    if eot and eot not in stop:
+        stop.append(eot)
+    return stop
+
+
+def sample(model, cache, tokenizer, generator, build_prompt, prompt,
+           max_new_tokens=48, eot=None, stop_conditions=None):
     """Quick native generation for live progress feedback (uses the same chat
-    format as training, so a metharme-trained adapter previews meaningfully)."""
+    format as training, so a metharme-trained adapter previews meaningfully).
+
+    Invalidates the generator's prefix/recurrent cache before generating so an
+    adapter swap never reuses stale KV pages (R2-14 / R3-39), encodes chat
+    control tokens as specials (R3-40), and stops on turn boundaries."""
+    from exllamav3.training.realtime import RealtimeQLoRA
+    if hasattr(generator, "pagetable"):
+        RealtimeQLoRA.invalidate_generator_cache(generator)
     text = build_prompt(prompt)
+    stop = (default_stop_conditions(model, tokenizer, eot=eot)
+            if stop_conditions is None else stop_conditions)
     resp = generator.generate(
         prompt=text, max_new_tokens=max_new_tokens,
-        add_bos=False, completion_only=True,
+        add_bos=False, encode_special_tokens=True,
+        completion_only=True, stop_conditions=stop,
     )
     return resp.strip().replace("\n", " ")
 
@@ -2475,6 +2868,8 @@ def _run_main():
     ap.add_argument("--wandb-entity", default="",
                     help="wandb entity (user/team; empty = account default).")
     args = ap.parse_args()
+    if args.seq_len < 2:
+        raise SystemExit("--seq-len must be >= 2 for causal LM training.")
 
     # Set before anything can build a renderer, so every jinja_renderers() call
     # in this process (dataset build, eval build, --sample-every prompts) agrees.
@@ -2516,7 +2911,8 @@ def _run_main():
     # trained on stays knowable and reloadable even after the source jsonl is
     # edited or regenerated. Done before the failure-log record below so the
     # RESOLVED paths are what gets logged.
-    if args.out:
+    # R3-30: --inspect is strictly read-only (never snapshot datasets or write run logs).
+    if args.out and not args.inspect:
         data_roles = {"dataset": args.dataset,
                       "eval_dataset": args.eval_dataset,
                       "eval2_dataset": args.eval2_dataset}
@@ -2544,7 +2940,7 @@ def _run_main():
     # crash at ANY later point (bad dataset name, OOM, unsupported arch guard)
     # still produces a run-log row identifying the attempt. Progress fields
     # (steps_done, end_loss, peak VRAM, phase) are refreshed as the run advances.
-    _FAIL_CTX["run_log"] = args.run_log
+    _FAIL_CTX["run_log"] = "" if args.inspect else args.run_log
     _FAIL_CTX["phase"] = "startup"
     _FAIL_CTX["record"] = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -2688,6 +3084,7 @@ def _run_main():
     # the tokenizer, and the optional description init against the base table.
     trainable_tokens = None
     token_init = None
+    trainable_token_pieces = None
     if args.trainable_tokens is not None:
         if args.train_embeddings or args.lora_embed:
             raise SystemExit("--trainable-tokens is mutually exclusive with "
@@ -2702,6 +3099,8 @@ def _run_main():
         token_init, init_summary = build_trainable_token_init(
             tokenizer, init_map, trainable_tokens, _table, head_w)
         pieces = tokenizer.get_id_to_piece_list(include_special_tokens=True)
+        trainable_token_pieces = {tid: pieces[tid] for tid in trainable_tokens
+                                  if 0 <= tid < len(pieces)}
         shown = ", ".join(f"{pieces[t] if t < len(pieces) else '?'}({t})"
                           for t in trainable_tokens[:12])
         print(f" -- trainable token rows: {len(trainable_tokens)} "
@@ -2734,6 +3133,9 @@ def _run_main():
         mtp_model=mtp_model, mtp_targets=(args.mtp_targets or None),
         mtp_loss_weight=args.mtp_loss_weight, freeze_trunk=args.freeze_trunk,
     )
+    if trainable_token_pieces:
+        net._trainable_token_pieces = trainable_token_pieces
+        net._tokenizer_dir = args.model
     net.train()
     if net.mtp is not None:
         if not net.mtp_parameters():
@@ -2829,7 +3231,8 @@ def _run_main():
     _FAIL_CTX["phase"] = "build_dataset"
     from chat_jinja import parse_template_vars
     template_vars = parse_template_vars(args.template_vars)
-    examples = build_sft_examples(
+    split_val_here = (not args.eval_split) and (args.val_frac > 0)
+    built = build_sft_examples(
         model, tokenizer, args.dataset, args.max_samples, args.seq_len,
         instruction_key=args.instruction_key, context_key=args.context_key,
         response_key=args.response_key, split=args.dataset_split,
@@ -2843,7 +3246,12 @@ def _run_main():
         shuffle=args.shuffle, shuffle_seed=args.shuffle_seed,
         chat_template_file=args.chat_template_file,
         template_vars=template_vars, vision=vdata,
+        val_frac=args.val_frac if split_val_here else 0.0,
     )
+    if split_val_here:
+        examples, pre_val_examples = built
+    else:
+        examples, pre_val_examples = built, []
     print(f" -- {len(examples)} SFT examples{' (shuffled)' if args.shuffle else ''}")
     assert examples, "no usable training examples"
     if vdata is not None and not any(ex.get("images") for ex in examples):
@@ -2957,9 +3365,8 @@ def _run_main():
         print(f" -- held-out eval: {len(val_examples)} {kind} examples from "
               f"split '{args.eval_split}'; {len(examples)} for training")
     elif args.val_frac > 0:
-        n_val = max(1, int(len(examples) * args.val_frac))
-        val_examples, examples = examples[:n_val], examples[n_val:]
-        print(f" -- held out {len(val_examples)} val examples; "
+        val_examples = pre_val_examples
+        print(f" -- held out {len(val_examples)} val examples (split before train-only masks); "
               f"{len(examples)} for training")
         assert examples, "val_frac too large; no training examples left"
 
@@ -2986,7 +3393,7 @@ def _run_main():
                 messages_key=args.messages_key, prompt_format=args.prompt_format,
                 config_name=args.eval2_config,
                 chat_template_file=args.chat_template_file,
-                template_vars=template_vars)
+                template_vars=template_vars, vision=vdata)
             kind = "SFT"
         print(f" -- eval2 ({eval2_label}): {len(val2_examples)} {kind} examples "
               f"from split '{args.eval2_split}'")
@@ -3067,7 +3474,7 @@ def _run_main():
     # 4. Optional generator for live samples (KV-cache inference path). The cache
     #    was allocated before load() above. Use the training chat format so the
     #    preview is meaningful for a metharme-trained adapter.
-    build_prompt, _ = format_prompt_and_eot(
+    build_prompt, sample_eot = format_prompt_and_eot(
         model, tokenizer, args.prompt_format,
         chat_template_file=args.chat_template_file,
         template_vars=template_vars)
@@ -3077,7 +3484,8 @@ def _run_main():
         generator = Generator(model=model, cache=cache, tokenizer=tokenizer)
         net.eval()
         with torch.inference_mode():
-            base = sample(model, cache, tokenizer, generator, build_prompt, args.sample_prompt)
+            base = sample(model, cache, tokenizer, generator, build_prompt,
+                          args.sample_prompt, eot=sample_eot)
         net.train()
         print(f"\n\U0001f3ad  baseline (step 0): {args.sample_prompt}\n     -> {base}\n")
 
@@ -3121,29 +3529,42 @@ def _run_main():
     # 5a. Optionally restore optimizer/schedule/step from the resumed checkpoint so
     #     the run continues instead of cold-restarting warmup/cosine. resume_state
     #     seeds best_val/ema below; resume_step shifts the loop's start.
+    run_fp = {
+        "n_train": len(examples), "batch": args.batch, "grad_accum": args.grad_accum,
+        "world_size": 1, "shuffle_seed": args.shuffle_seed, "pack": bool(args.pack),
+        "seq_len": args.seq_len, "freeze_trunk": bool(args.freeze_trunk),
+    }
     resume_step, resume_state = 0, None
     yaml_base_lrs = list(sched.base_lrs)  # per-group base LRs from the CONFIG
-    # --freeze-trunk changes the trainable set (head only), so the resumed
-    # optimizer state (trunk adapters) can't apply: always a cold start there.
-    if args.resume and not args.reset_optimizer and not args.freeze_trunk:
-        resume_state = load_trainer_state(args.resume)
-        if resume_state is None:
+    # R3-25: allow --freeze-trunk resume when the checkpoint's trainable stage
+    # matches (i.e. resuming an interrupted stage-2 MTP run). If resuming a
+    # stage-1 trunk checkpoint into --freeze-trunk, the param-name manifest
+    # mismatch cleanly triggers the cold-start fallback below.
+    if args.resume:
+        raw_rs = load_trainer_state(args.resume)
+        if args.reset_optimizer:
+            # Weights-only resume still benefits from exact FP32 masters if saved.
+            restore_training_extras(raw_rs, net=net, opt=None, restore_fp32=True)
+        elif raw_rs is None:
             print(f" -- {args.resume} has no trainer_state.pt; resuming weights "
                   f"only (cold optimizer + schedule from step 0).")
+        elif args.freeze_trunk and "param_names" not in raw_rs and not raw_rs.get("freeze_trunk", False):
+            # Legacy trunk checkpoint (pre-manifest) resumed with --freeze-trunk: cold start.
+            print(f" -- {args.resume} is a trunk checkpoint; starting --freeze-trunk "
+                  f"head optimizer and schedule cold from step 0.")
         else:
+            resume_state = raw_rs
             try:
-                restore_optimizer_state(opt, resume_state["optimizer"])
+                restore_optimizer_state(
+                    opt, resume_state["optimizer"],
+                    saved_param_names=resume_state.get("param_names"),
+                    current_param_names=_opt_param_names(opt, net),
+                )
             except ValueError as e:
                 if net.mtp is None and n_resumed:
                     raise
-                # The trainable set grew between the checkpoint and this run
-                # -- a trunk checkpoint resumed into a joint trunk+MTP run, or
-                # a rows-only stage-1 adapter (trainable_tokens, targets [])
-                # resumed into the stage-2 SFT -- so the saved moments don't
-                # line up with the param groups. load_adapter has already
-                # checked the weights themselves against the checkpoint, so
-                # continue cold (weights restored, schedule from step 0)
-                # rather than die -- the same as --reset-optimizer.
+                # The trainable set changed between stages (trunk -> joint/frozen MTP,
+                # or stage-1 rows-only -> stage-2 SFT) -- continue cold rather than die.
                 print(f" -- note: optimizer state in {args.resume} does not match "
                       f"this run's parameter set ({e}); starting the optimizer "
                       f"and schedule cold (as --reset-optimizer).")
@@ -3155,29 +3576,11 @@ def _run_main():
                 resume_state = None
         if resume_state is not None:
             # The CPU-offload optimizer manages its own (CPU) state placement, so
-            # load it directly rather than through restore_optimizer_state (which would
-            # move state onto the params' GPU devices). Absent in pre-offload runs.
+            # load it directly rather than through restore_optimizer_state.
             if offload_opt is not None and resume_state.get("offload_optimizer") is not None:
                 offload_opt.load_state_dict(resume_state["offload_optimizer"])
-            if resume_state.get("scheduler") is not None:
-                sched.load_state_dict(resume_state["scheduler"])
-            # The config is the source of truth for the base LR on resume: the
-            # restored optimizer/scheduler state carries the ORIGINAL run's lr
-            # in param_groups/base_lrs, which used to silently override an
-            # edited lr:. Re-base the schedule at the config value -- moments,
-            # step counter and schedule position all kept. A byte-identical
-            # config leaves everything exactly as restored.
-            if list(sched.base_lrs) != yaml_base_lrs:
-                old_lr = sched.base_lrs[0]
-                sched.base_lrs = list(yaml_base_lrs)
-                for g, base, fn in zip(opt.param_groups, sched.base_lrs,
-                                       sched.lr_lambdas):
-                    g["initial_lr"] = base
-                    g["lr"] = base * fn(sched.last_epoch)
-                sched._last_lr = [g["lr"] for g in opt.param_groups]
-                print(f" -- resume LR override: base lr {old_lr:.2e} "
-                      f"(checkpoint) -> {yaml_base_lrs[0]:.2e} (config); "
-                      f"optimizer moments and schedule position kept")
+            restore_scheduler_state(opt, sched, resume_state.get("scheduler"), yaml_base_lrs)
+            restore_training_extras(resume_state, net=net, opt=opt, fingerprint=run_fp)
             resume_step = int(resume_state["step"])
             print(f" -- resumed trainer state from {args.resume}: continuing at "
                   f"step {resume_step + 1}/{args.steps} (best_val "
@@ -3186,12 +3589,8 @@ def _run_main():
                 print(f" -- WARNING: resume step {resume_step} >= --steps "
                       f"{args.steps}; nothing to do. Raise --steps/--epochs.")
 
-    def batches():
-        order = list(range(len(examples)))
-        while True:
-            random.Random(0).shuffle(order)
-            for i in range(0, len(order) - args.batch + 1, args.batch):
-                yield [examples[j] for j in order[i:i + args.batch]]
+    # Fail fast before entering the training loop if dataset < batch.
+    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed)
 
     # |dB| telemetry baseline. With an SVD init the raw ‖B‖ is dominated by the
     # constant init component (a whole run moves it in the 4th decimal), so the
@@ -3228,14 +3627,14 @@ def _run_main():
 
     def save(tag, directory=None):
         # Always leave net in train mode after; saving touches the adapter only.
-        # ``directory`` defaults to --out (the best-val / --save-every target);
-        # the final and interrupted saves pass final_dir() so they never clobber
-        # a kept best-val adapter.
+        # ``directory`` defaults to --out (the best-val / latest target);
+        # final, interrupted, and --save-every-under---save-best saves pass
+        # final_dir() so they never clobber a kept best-val adapter.
         directory = directory or args.out
         net.save_adapter(directory, base_model_name_or_path=args.model)
         save_trainer_state(directory, step=step, opt=opt, sched=sched,
                            best_val=best_val, best_val_step=best_val_step, ema=ema,
-                           offload_opt=offload_opt)
+                           offload_opt=offload_opt, net=net, fingerprint=run_fp)
         print(f"{tag} Adapter written to {directory}")
 
     def eval_loss(exs):
@@ -3261,7 +3660,6 @@ def _run_main():
     def evaluate():
         return eval_loss(val_examples)
 
-    bgen = batches()
     if resume_step:
         # Fast-forward the data stream to where the original process stopped:
         # the sequence is fully deterministic from Random(0), so skipping
@@ -3334,14 +3732,14 @@ def _run_main():
     if args.live_report and report is None:
         print(" -- --live-report needs the local report; ignoring (--no-report set)")
     elif args.live_report:
-        live_orders = {"order": list(range(len(examples))), "perms": []}
-        live_mpe = max(1, len(examples) // args.batch)  # micro-batches per pass
+        live_idx_gen = make_batch_index_iterator(
+            len(examples), args.batch, seed=args.shuffle_seed)
+        live_cache: list[list[int]] = []
 
-        def live_perm(e):
-            while len(live_orders["perms"]) <= e:
-                random.Random(0).shuffle(live_orders["order"])
-                live_orders["perms"].append(live_orders["order"][:])
-            return live_orders["perms"][e]
+        def live_mb(m):
+            while len(live_cache) <= m:
+                live_cache.append(next(live_idx_gen))
+            return live_cache[m]
 
         def live_batch_fn(s):
             if not (0 < s <= args.steps):
@@ -3349,10 +3747,10 @@ def _run_main():
             mbs = []
             for g in range(args.grad_accum):
                 m = (s - 1) * args.grad_accum + g
-                e, w = divmod(m, live_mpe)
+                e = (m * args.batch) // max(len(examples), 1)
                 seqs = [{"index": j,
                          "docs": decode_example_docs(tokenizer, examples[j])}
-                        for j in live_perm(e)[w * args.batch:(w + 1) * args.batch]]
+                        for j in live_mb(m)]
                 mbs.append({"micro": g, "epoch": e, "sequences": seqs})
             return {"step": s, "micro_batches": mbs}
 
@@ -3635,6 +4033,7 @@ def _run_main():
             n_sups = [int((w[1][:, 1:] != -100).sum()) for w in window]
             total_sup = max(sum(n_sups), 1)
             timer.mark("data")
+            step_finite = True
             for (input_ids, labels, attn, pos_ids, seg_ids, mm), n_sup in zip(window, n_sups):
                 loss = net.compute_loss(input_ids, labels, attention_mask=attn,
                                         chunk=args.ce_chunk,
@@ -3644,6 +4043,9 @@ def _run_main():
                 # sections split cleanly at the sync.
                 loss_val = loss.item()
                 timer.mark("fwd")
+                if not math.isfinite(loss_val):
+                    step_finite = False
+                    break
                 w_i = (n_sup / total_sup) if args.ga_loss == "token" \
                     else (1.0 / args.grad_accum)
                 with _backbone.backward_dequant_cache(enable=dequant_cache):
@@ -3661,24 +4063,38 @@ def _run_main():
             # grad norm BEFORE clipping is a direct check that gradients reach the
             # adapters (a flat ~0 here would mean the backward graph is broken).
             # Under --offload-embed-head-optim the embed/head params are excluded
-            # (torchao's CPUOffloadOptimizer forbids grad clipping on its params);
-            # the LoRA grads are what the norm/clip should reflect anyway.
+            # from clipping (torchao's CPUOffloadOptimizer forbids grad clipping on
+            # its params), but their grads are still checked for finiteness (R2-04).
             clip_params = (net.lora_parameters() if offload_opt is not None
                            else net.trainable_parameters())
-            gnorm = torch.nn.utils.clip_grad_norm_(
-                clip_params, args.max_grad_norm or float("inf")
-            ).item()
-            if offload_opt is not None:
-                # Mirror the schedule's current LR (the one opt.step() is about to use)
-                # onto the offload optimizer, which has no scheduler support, then step
-                # both. Set before stepping so embed/head move at the same LR as LoRA.
-                set_offload_lr(offload_opt, sched.get_last_lr()[0])
-                offload_opt.step()
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
-            if offload_opt is not None:
-                offload_opt.zero_grad(set_to_none=True)
+            is_finite, gnorm = clip_grad_norm_if_finite(
+                clip_params, args.max_grad_norm,
+                offload_opt=offload_opt, loss_finite=step_finite,
+            )
+            if not is_finite:
+                opt.zero_grad(set_to_none=True)
+                clear_offload_grads(offload_opt)
+                timer.mark("opt")
+                timer.end_step()
+                print(f"  step {step:>5}/{args.steps} | WARNING: non-finite "
+                      f"loss/grad detected -- skipping optimizer step")
+                continue
+            with _defer_sigint():
+                if offload_opt is not None:
+                    # Mirror the schedule's current LR (the one opt.step() is about to use)
+                    # onto the offload optimizer, which has no scheduler support, then step
+                    # both. Set before stepping so embed/head move at the same LR as LoRA.
+                    set_offload_lr(offload_opt, sched.get_last_lr()[0])
+                    offload_opt.step()
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                if offload_opt is not None:
+                    offload_opt.zero_grad(set_to_none=True)
+                # Commit done_step atomically with the optimizer+scheduler step so
+                # Ctrl-C during eval/sample/checkpointing never rolls back a
+                # completed step (R2-16/R3-20,22).
+                done_step = step
             timer.mark("opt")
             timer.end_step()
 
@@ -3785,21 +4201,30 @@ def _run_main():
             if args.sample_every and step % args.sample_every == 0:
                 net.eval()
                 net.apply_to_native()      # make generation reflect the adapter
-                with torch.inference_mode():
-                    txt = sample(model, cache, tokenizer, generator, build_prompt, args.sample_prompt)
-                net.remove_from_native()
-                net.train()
+                try:
+                    with torch.inference_mode():
+                        txt = sample(model, cache, tokenizer, generator, build_prompt,
+                                     args.sample_prompt, eot=sample_eot)
+                finally:
+                    net.remove_from_native()
+                    net.train()
                 print(f"\n  \U0001f3ad  [step {step}] {args.sample_prompt}\n     -> {txt}\n")
 
             if args.save_every and step % args.save_every == 0:
-                save(f"[checkpoint step {step}]")
+                # R3-17: never overwrite --out when --save-best owns it; route
+                # periodic latest saves to final_dir(args.out) instead.
+                if args.save_best and val_examples:
+                    save(f"[checkpoint step {step}, latest]", directory=final_dir(args.out))
+                else:
+                    save(f"[checkpoint step {step}]")
 
             if args.checkpoint_every and step % args.checkpoint_every == 0:
                 cdir = checkpoint_dir(args.out, step)
                 net.save_adapter(cdir, base_model_name_or_path=args.model)
                 save_trainer_state(cdir, step=step, opt=opt, sched=sched,
                                    best_val=best_val, best_val_step=best_val_step,
-                                   ema=ema, offload_opt=offload_opt)
+                                   ema=ema, offload_opt=offload_opt,
+                                   net=net, fingerprint=run_fp)
                 print(f"  [checkpoint] step {step} -> {cdir} (resumable)")
                 print_trainable_token_stats(net, tokenizer)
                 print_engram_stats(net)
@@ -3812,9 +4237,6 @@ def _run_main():
                 if (step - resume_step) >= 5 + args.torch_profile:
                     prof.stop()
                     prof = None
-
-            # Reached only if the whole iteration ran: this step is now durable.
-            done_step = step
     except KeyboardInterrupt:
         if prof is not None:   # window incomplete: no artifacts, just release
             prof.stop()
@@ -3827,12 +4249,17 @@ def _run_main():
         # Stopping early at the loss plateau is a normal workflow; never discard
         # the adapter trained so far. Under --save-best, --out belongs to the
         # best-val adapter, so the interrupted weights go to final_dir() instead
-        # of clobbering it with later (likely overfit) weights.
+        # of clobbering it with later (likely overfit) weights (unless no best
+        # adapter has been written to --out yet, in which case populate --out too).
         if args.save_best and val_examples:
-            print(f"\nInterrupted at step {step}; best-val adapter kept in "
-                  f"{args.out}.")
-            if step > 0:
-                save("[interrupted, final weights]", directory=final_dir(args.out))
+            if step > 0 and not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+                print(f"\nInterrupted at step {step} before any best eval; saving adapter to {args.out}.")
+                save("[interrupted]")
+            else:
+                print(f"\nInterrupted at step {step}; best-val adapter kept in "
+                      f"{args.out}.")
+                if step > 0:
+                    save("[interrupted, final weights]", directory=final_dir(args.out))
         else:
             print(f"\nInterrupted at step {step}; saving adapter before exit.")
             if step > 0:
@@ -3863,7 +4290,17 @@ def _run_main():
         final_eval2 = eval_loss(val2_examples) if val2_examples else None
     else:
         val_loss, final_eval2 = None, None
+    # R2-15 / R3-18: final off-cadence eval participates in --save-best selection.
+    if val_loss is not None and val_loss < best_val:
+        best_val = val_loss
+        best_val_step = step
+        if args.save_best:
+            save(f"[best final step {step}, val {val_loss:.4f}]")
     if args.save_best and val_examples:
+        # R3-21: guarantee --out holds a saved adapter on completion even if
+        # best_val came from a resumed run in another dir or eval was skipped.
+        if not os.path.exists(os.path.join(args.out, "adapter_config.json")):
+            save("Done. [fallback to --out]")
         # --out holds the best-val adapter; keep the final-step weights too, in
         # final_dir(), so a run whose last step misses a --checkpoint-every
         # boundary doesn't lose them.

@@ -1,9 +1,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 import torch
 from ..constants import PAGE_SIZE
-from .cache import Cache, CacheLayer
+from .cache import Cache, CacheLayer, alloc_sysmem_views
 from .recurrent import new_checkpoint_handle, mp_cache_recurrent_stash, mp_cache_recurrent_unstash, host_copy
+if TYPE_CHECKING:
+    from ..model import Config
 
 """
 Cache state for DSA (DeepSeek-V4-style hybrid sparse attention) layers, split along the
@@ -54,6 +57,10 @@ class CacheLayer_dsa(CacheLayer):
     Requires D_c to be a multiple of 32 (448 on DeepSeek-V4).
     """
 
+    @classmethod
+    def can_sysmem(cls, attention) -> bool:
+        return bool(attention.compress_rate and attention.compress_rate <= 16)
+
     def __init__(
         self,
         config: Config | None,
@@ -63,6 +70,7 @@ class CacheLayer_dsa(CacheLayer):
         k_bits: int = 0,
         v_bits: int | None = None,
         compand_a: float = 0.0,
+        sysmem: bool = False,
         **kwargs
     ):
         super().__init__(config, attention, cache_id, max_num_tokens)
@@ -86,6 +94,11 @@ class CacheLayer_dsa(CacheLayer):
             assert 2 <= k_bits <= 8, "quantized DSA pool must be from 2 to 8 bits"
             assert self.D_c % 32 == 0, "quantized DSA pool requires head_dim - rope_dim to be a multiple of 32"
         self.G = self.D_c // 32
+        # Only offload fine-grained CSA pools (compress_rate <= 16): coarse HCA pools (e.g. m=128)
+        # are tiny and read densely without top-k selection
+        self.sysmem = bool(sysmem) and self.compress_rate <= 16
+        self._arena = None
+        self._host_slices = []
         self.pool_c = None
         self.pool_q = None
         self.pool_s = None
@@ -99,20 +112,48 @@ class CacheLayer_dsa(CacheLayer):
         return self.k_bits > 0
 
     def alloc(self, device: torch.device):
-        self.device = device
-        if self.k_bits:
-            self.pool_q = torch.zeros((self.num_pages, self.epp, self.G * self.k_bits), dtype = torch.int32, device = device)
-            self.pool_s = torch.zeros((self.num_pages, self.epp, self.G), dtype = torch.half, device = device)
-        else:
-            self.pool_c = torch.zeros((self.num_pages, self.epp, self.D_c), dtype = torch.half, device = device)
-        self.pool_r = torch.zeros((self.num_pages, self.epp, self.D_r), dtype = torch.half, device = device)
-        if self.D_i:
-            self.pool_idx = torch.zeros((self.num_pages, self.epp, self.D_i), dtype = torch.half, device = device)
+        self.free()
+        try:
+            self.device = device
+            if self.sysmem:
+                if self.k_bits:
+                    specs = [
+                        ((self.num_pages, self.epp, self.G * self.k_bits), torch.int32),
+                        ((self.num_pages, self.epp, self.G), torch.half),
+                        ((self.num_pages, self.epp, self.D_r), torch.half),
+                    ]
+                    self._arena, self._host_slices, (self.pool_q, self.pool_s, self.pool_r) = alloc_sysmem_views(
+                        specs, device, what = f"DSA sysmem pool cache (layer {getattr(self.attention, 'layer_idx', '?')})",
+                    )
+                else:
+                    specs = [
+                        ((self.num_pages, self.epp, self.D_c), torch.half),
+                        ((self.num_pages, self.epp, self.D_r), torch.half),
+                    ]
+                    self._arena, self._host_slices, (self.pool_c, self.pool_r) = alloc_sysmem_views(
+                        specs, device, what = f"DSA sysmem pool cache (layer {getattr(self.attention, 'layer_idx', '?')})",
+                    )
+            else:
+                if self.k_bits:
+                    self.pool_q = torch.zeros((self.num_pages, self.epp, self.G * self.k_bits), dtype = torch.int32, device = device)
+                    self.pool_s = torch.zeros((self.num_pages, self.epp, self.G), dtype = torch.half, device = device)
+                else:
+                    self.pool_c = torch.zeros((self.num_pages, self.epp, self.D_c), dtype = torch.half, device = device)
+                self.pool_r = torch.zeros((self.num_pages, self.epp, self.D_r), dtype = torch.half, device = device)
+            if self.D_i:
+                self.pool_idx = torch.zeros((self.num_pages, self.epp, self.D_i), dtype = torch.half, device = device)
+        except BaseException:
+            self.free()
+            raise
 
     def free(self):
         self.device = None
         self.pool_c = self.pool_q = self.pool_s = self.pool_r = self.pool_idx = None
         self._slot_bt = None
+        self._host_slices = []
+        if self._arena is not None:
+            self._arena.close()
+            self._arena = None
 
     def pool_c_view(self) -> torch.Tensor:
         """Flat nope pool for the attention kernels: (rows, D_c) fp16, or the packed
@@ -154,6 +195,8 @@ class CacheLayer_dsa(CacheLayer):
 
     def storage_size(self):
         rows = self.num_pages * self.epp
+        if self.sysmem:
+            return rows * self.D_i * torch.half.itemsize
         if self.k_bits:
             return rows * (self.G * self.k_bits * torch.int32.itemsize +
                            (self.G + self.D_r + self.D_i) * torch.half.itemsize)
@@ -185,6 +228,7 @@ class CacheLayer_dsa(CacheLayer):
                 "max_num_tokens": self.max_num_tokens,
                 "k_bits": self.k_bits,
                 "v_bits": self.v_bits,
+                "sysmem": self.sysmem,
             }
         }
 
@@ -236,6 +280,12 @@ class DSV4State:
         self.checkpoint_size = sum(
             l.get_checkpoint_size() for l in cache.get_all_recurrent_layers().values()
         )
+        # A layer state that keeps its history in a window which shifts in place (V4.1's Engram id
+        # context, sharing this cache with the position-derived DSA layers) can only undo the
+        # tokens the last pass recorded, so the state as a whole cannot roll back in place the
+        # way the DSA rings can. Same shape as SWATailState over the conv tails it composes
+        self.inplace_rollback = not any(getattr(l, "rollback_needs_history", False)
+                                        for l in cache.get_all_recurrent_layers().values())
         if clear and stashed is None:
             for l in cache.get_all_recurrent_layers().values():
                 l.clear(slot)
@@ -254,7 +304,14 @@ class DSV4State:
         self.last_history = 0
 
     def rollback_capacity(self):
-        return self.position - self.window_beg
+        ring_cap = self.position - self.window_beg
+        if not self.inplace_rollback:
+            # Only immediately after a pass that recorded history (as ShortConvState); further
+            # back the rewind restores a stashed checkpoint and replays, which has no length
+            # limit. The rewind that settles a speculative pass stays in range because it never
+            # exceeds that pass's own history
+            return min(self.last_history, ring_cap)
+        return ring_cap
 
     def post_advance(self):
         self.window_beg += self.wshift

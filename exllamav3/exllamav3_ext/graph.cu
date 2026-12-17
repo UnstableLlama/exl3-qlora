@@ -46,10 +46,10 @@ Graph::Graph()
     captured_epoch = structure_epoch;
 }
 
-bool Graph::refresh()
+bool Graph::refresh_slow()
 {
-    if (!ready || captured_epoch == structure_epoch) return false;
     capture_abort();
+    captured_epoch = structure_epoch;
     return true;
 }
 
@@ -272,7 +272,7 @@ void Graph::inspect_graph()
     // Get the nodes in the graph
     std::vector<cudaGraphNode_t> nodes(numNodes);
     cudaGraphGetNodes(graph, nodes.data(), &numNodes);
-    DBGI(nodes.size());
+    DBGI((int) nodes.size());
 
     // Inspect each node
     for (size_t i = 0; i < numNodes; ++i)

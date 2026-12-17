@@ -70,20 +70,29 @@ class ModelParker:
 
     def park(self) -> None:
         """Unload every device-resident top-level module of the model and
-        flush the CUDA caching allocator so the freed VRAM is returned."""
+        flush the CUDA caching allocator so the freed VRAM is returned.
+        Records each module incrementally before unloading so a mid-loop
+        failure still lets :meth:`unpark` restore every unloaded module
+        (R2-35/R3-49)."""
         if self._homes is not None:
             return
         assert not getattr(self.model, "loaded_tp", False), \
             "cannot park a tensor-parallel-loaded model"
-        homes = []
-        for module in self.model.modules:
-            device = module.device
-            if device is None or torch.device(device).type == "cpu":
-                continue
-            homes.append((module, device))
-            module.unload()
-        self._homes = homes
-        if homes:
+        self._homes = []
+        try:
+            for module in self.model.modules:
+                device = module.device
+                if device is None or torch.device(device).type == "cpu":
+                    continue
+                self._homes.append((module, device))
+                module.unload()
+        except Exception:
+            # Leave self._homes populated with every module unloaded (or
+            # mid-unload) so unpark() in the caller's finally restores them.
+            if not self._homes:
+                self._homes = None
+            raise
+        if self._homes:
             _free_mem()
 
     def unpark(self) -> None:
@@ -105,21 +114,25 @@ class ModelParker:
             getattr(getattr(config, "infer_params", None), "vision_pinned", False) and
             getattr(self.model, "component", "text") == "vision"
         )
-        for module, device in homes:
-            defer = module.can_defer_load()
-            if defer:
-                stc.begin_deferred_load()
-            try:
-                module.load(device)
-            except Exception:
+        try:
+            for i, (module, device) in enumerate(homes):
+                defer = module.can_defer_load()
                 if defer:
-                    stc.abort_deferred_load()
-                raise
-            if defer:
-                stc.end_deferred_load()
-            if pin:
-                module.pin_linears()
-        stc.close()
+                    stc.begin_deferred_load()
+                try:
+                    module.load(device)
+                except Exception:
+                    if defer:
+                        stc.abort_deferred_load()
+                    # Retain remaining un-restored modules for a subsequent retry.
+                    self._homes = homes[i:]
+                    raise
+                if defer:
+                    stc.end_deferred_load()
+                if pin:
+                    module.pin_linears()
+        finally:
+            stc.close()
         # Mirror Model.load_gen(): release global shared scratch tensors that
         # module loading may have (re)created; modules keep their own refs.
         try:
@@ -175,23 +188,31 @@ class CacheParker:
         model = getattr(self.cache, "model", None)
         assert not getattr(model, "loaded_tp", False), \
             "cannot park the cache of a tensor-parallel-loaded model"
-        homes = []
+        self._homes = []
         groups = (getattr(self.cache, "layers", None) or {},
                   getattr(self.cache, "recurrent_layers", None) or {})
-        for group in groups:
-            for layer in group.values():
-                device = getattr(layer, "device", None)
-                if not self._resident(device):
-                    continue
-                homes.append((layer, device))
-                layer.free()
-        self._homes = homes
-        if homes:
+        try:
+            for group in groups:
+                for layer in group.values():
+                    device = getattr(layer, "device", None)
+                    if not self._resident(device):
+                        continue
+                    self._homes.append((layer, device))
+                    layer.free()
+        except Exception:
+            if not self._homes:
+                self._homes = None
+            raise
+        if self._homes:
             _free_mem()
 
     def unpark(self) -> None:
         if self._homes is None:
             return
         homes, self._homes = self._homes, None
-        for layer, device in homes:
-            layer.alloc(device)
+        for i, (layer, device) in enumerate(homes):
+            try:
+                layer.alloc(device)
+            except Exception:
+                self._homes = homes[i:]
+                raise

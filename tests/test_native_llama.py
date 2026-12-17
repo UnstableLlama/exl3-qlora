@@ -1055,6 +1055,521 @@ def test_rows_only_adapter_resume():
     print("[trainable_tokens] rows-only adapter resumes into default/pissa stage 2 PASSED")
 
 
+def test_difflinear_lora_dropout_active_and_ste_refused():
+    """R2-02: DiffLinear.lora_drop must not be shadowed by a class attribute;
+    dropout must be active in train mode, leave base undropped, and be refused
+    by quant_aware=ste."""
+    import pytest
+    torch.manual_seed(20)
+    lin = MockLinear(32, 24, key="model.layers.0.self_attn.q_proj", dtype=torch.float64)
+    dl = DiffLinear(lin, r=4, alpha=8.0, compute_dtype=torch.float64, dropout=0.5)
+    assert dl.lora_drop is not None and isinstance(dl.lora_drop, nn.Dropout)
+    assert dl.lora_drop.p == 0.5
+
+    dl.train()
+    x = torch.randn(16, 32, dtype=torch.float64)
+    # B == 0: base path must be completely undropped.
+    assert torch.allclose(dl(x), x @ lin.inner._w, atol=1e-10)
+
+    # Nonzero B: train mode dropout must vary outputs; eval mode must be deterministic.
+    with torch.no_grad():
+        dl.lora_b.normal_(0, 0.5)
+    y1 = dl(x)
+    y2 = dl(x)
+    assert not torch.allclose(y1, y2), "DiffLinear lora_dropout had no effect in train mode"
+    dl.eval()
+    expected = x @ lin.inner._w + dl.scale * ((x @ dl.lora_a.double()) @ dl.lora_b.double())
+    assert torch.allclose(dl(x), expected, atol=1e-10)
+
+    # quant_aware=ste must refuse lora_dropout > 0 now that w.lora_drop is visible.
+    qa = _load("quant_aware")
+    net = _headless_net()
+    net._wrappers = [dl]
+    with pytest.raises(SystemExit):
+        qa.configure_quant_aware(net, "ste", scale=1.0, verbose=False)
+    print("[difflinear] R2-02 lora_dropout active + STE refusal PASSED")
+
+
+def test_difflinear_padded_in_and_trim_padded_out():
+    """M07 (training half): DiffLinear must zero-extend narrower inputs and
+    trim padded outputs when trim_padded_out=True, for both r > 0 and r == 0."""
+    torch.manual_seed(21)
+    in_pad, in_real = 128, 96
+    out_pad, out_real = 128, 80
+
+    for r in (4, 0):
+        lin = MockLinear(in_pad, out_pad, key="model.layers.0.self_attn.o_proj",
+                         dtype=torch.float64)
+        lin.in_features_unpadded = in_real
+        lin.out_features_unpadded = out_real
+        lin.trim_padded_out = True
+        # Put large noise in the padded output columns and padded input rows to
+        # prove neither leaks into trimmed outputs or input gradients.
+        with torch.no_grad():
+            lin.inner._w[:, out_real:] = 100.0
+            lin.inner._w[in_real:, :] = 100.0
+
+        dl = DiffLinear(lin, r=r, alpha=8.0, compute_dtype=torch.float64)
+        if r > 0:
+            with torch.no_grad():
+                dl.lora_b[:, :out_real].normal_(0, 0.2)
+
+        x = torch.randn(2, 5, in_real, dtype=torch.float64, requires_grad=True)
+        y = dl(x)
+        assert y.shape == (2, 5, out_real), f"expected trimmed shape, got {y.shape}"
+        y.pow(2).sum().backward()
+        assert x.grad.shape == (2, 5, in_real)
+
+        # Reference on real unpadded slice only
+        xr = x.detach().clone().requires_grad_(True)
+        yr = xr @ lin.inner._w[:in_real, :out_real]
+        if r > 0:
+            yr = yr + dl.scale * ((xr @ dl.lora_a[:in_real, :].detach().double())
+                                  @ dl.lora_b[:, :out_real].detach().double())
+        yr.pow(2).sum().backward()
+        assert torch.allclose(y, yr, atol=1e-9), f"r={r} trimmed forward mismatch"
+        assert torch.allclose(x.grad, xr.grad, atol=1e-9), f"r={r} trimmed grad_x mismatch"
+    print("[difflinear] M07 padded input & trim_padded_out PASSED")
+
+
+def test_sqrtsp_router_extreme_negative_logits_no_nan():
+    """M08: sqrtsp and sqrtsp_hash routers must produce finite gradients even
+    when unselected expert logits are extremely negative (softplus underflow)."""
+    torch.manual_seed(22)
+    d, num_experts, top_k = 8, 6, 2
+    for rtype in ("sqrtsp", "sqrtsp_hash"):
+        net = _headless_net()
+        nn.Module.__init__(net)
+        net.compute_dtype = torch.float32
+        net._expert_bank_map = {}
+
+        # Craft router weights so experts 2..5 get logits ~ -500 (softplus == 0).
+        r_lin = MockLinear(d, num_experts, key="model.layers.0.mlp.gate", dtype=torch.float32)
+        with torch.no_grad():
+            r_lin.inner._w.zero_()
+            r_lin.inner._w[0, 0] = 1.0
+            r_lin.inner._w[0, 1] = 0.5
+            r_lin.inner._w[0, 2:] = -500.0
+        router = DiffLinear(r_lin, r=0, compute_dtype=torch.float32, use_bias=False)
+
+        entry = nn.Module()
+        entry.router = router
+        entry.expert_gates = nn.ModuleList([
+            DiffLinear(MockLinear(d, d, key=f"e{e}.g", dtype=torch.float32),
+                       r=2, alpha=4.0, compute_dtype=torch.float32)
+            for e in range(num_experts)
+        ])
+        entry.expert_ups = nn.ModuleList([
+            DiffLinear(MockLinear(d, d, key=f"e{e}.u", dtype=torch.float32),
+                       r=2, alpha=4.0, compute_dtype=torch.float32)
+            for e in range(num_experts)
+        ])
+        entry.expert_downs = nn.ModuleList([
+            DiffLinear(MockLinear(d, d, key=f"e{e}.d", dtype=torch.float32),
+                       r=2, alpha=4.0, compute_dtype=torch.float32)
+            for e in range(num_experts)
+        ])
+        entry.gates = nn.ModuleList()
+        entry.ups = nn.ModuleList()
+        entry.downs = nn.ModuleList()
+        entry.shared_gate = None
+
+        meta = {
+            "num_experts": num_experts,
+            "num_experts_per_tok": top_k,
+            "activation": "silu",
+            "router_type": rtype,
+            "routed_scaling_factor": 1.0,
+        }
+        input_ids = None
+        if rtype == "sqrtsp_hash":
+            meta["tid2eid"] = torch.tensor([[0, 1], [0, 1], [1, 0], [0, 1]], dtype=torch.long)
+            input_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.long)
+
+        x = torch.ones(2, 2, d, dtype=torch.float32, requires_grad=True)
+        out = net._moe_out(meta, entry, x, input_ids=input_ids)
+        out.pow(2).sum().backward()
+        assert torch.isfinite(out).all(), f"{rtype} forward nonfinite"
+        assert torch.isfinite(x.grad).all(), f"{rtype} backward produced NaN/Inf grad"
+    print("[moe] M08 sqrtsp/sqrtsp_hash extreme negative logits no NaN PASSED")
+
+
+def test_head_loss_fp16_lora_head_and_token_rows_no_underflow():
+    """M21: NativeLlamaQLoRA._head_loss with FP16 frozen head + lora_head +
+    head_token_rows must not underflow gradients at large V and M."""
+    torch.manual_seed(23)
+    b, t, d, v, r = 8, 129, 16, 4096, 4
+    w_fp16 = (torch.randn(d, v, dtype=torch.float32) * 0.05).to(torch.float16)
+
+    net = _headless_net()
+    nn.Module.__init__(net)
+    net.train_head = False
+    net.lora_head = True
+    net.final_softcap = 0.0
+    net._adapters_off = False
+    net._module_lora_scale = 0.5
+    net.lm_head = MockLinear(d, v, key="lm_head", dtype=torch.float16)
+    net.lm_head.inner._w = w_fp16
+    net.head_lora_a = nn.Parameter(torch.randn(d, r, dtype=torch.float32) * 0.1)
+    net.head_lora_b = nn.Parameter(torch.randn(r, v, dtype=torch.float32) * 0.1)
+    net.token_ids = torch.tensor([3, 123, 2048], dtype=torch.long)
+    net.head_token_rows = nn.Parameter(torch.randn(3, d, dtype=torch.float32) * 0.1)
+
+    hidden0 = torch.randn(b, t, d, dtype=torch.float32) * 0.5
+    labels = torch.randint(0, v, (b, t))
+    labels[:, :5] = -100
+
+    # Through _head_loss (with FP16 frozen head weight)
+    h_c = hidden0.clone().requires_grad_(True)
+    loss_c = net._head_loss(h_c, labels, chunk=128)
+    loss_c.backward()
+
+    # Exact FP32 reference
+    h_r = hidden0.clone().requires_grad_(True)
+    ha_r = net.head_lora_a.detach().clone().requires_grad_(True)
+    hb_r = net.head_lora_b.detach().clone().requires_grad_(True)
+    htr_r = net.head_token_rows.detach().clone().requires_grad_(True)
+    hs = h_r[:, :-1, :].reshape(-1, d)
+    lbl = labels[:, 1:].reshape(-1)
+    valid = lbl != -100
+    logits_r = hs[valid] @ w_fp16.float() + 0.5 * ((hs[valid] @ ha_r) @ hb_r)
+    logits_r = logits_r.index_copy(1, net.token_ids, hs[valid] @ htr_r.t())
+    loss_r = F.cross_entropy(logits_r, lbl[valid])
+    loss_r.backward()
+
+    assert abs(loss_c.item() - loss_r.item()) < 5e-3
+    for name, gc, gr in [
+        ("hidden", h_c.grad, h_r.grad),
+        ("head_lora_a", net.head_lora_a.grad, ha_r.grad),
+        ("head_lora_b", net.head_lora_b.grad, hb_r.grad),
+        ("head_token_rows", net.head_token_rows.grad, htr_r.grad),
+    ]:
+        cos = F.cosine_similarity(gc.flatten(), gr.flatten(), dim=0).item()
+        assert cos > 0.999, f"M21 _head_loss {name} underflow: cos={cos}"
+    print("[head] M21 _head_loss fp16 lora_head + head_token_rows no underflow PASSED")
+
+
+def test_grad_guard_nonfinite_skips_and_clears_offload():
+    """R2-04: grad_guard catches nonfinite loss, clip_params grads, and
+    CPUOffloadOptimizer device/queued host grads, and drains queue on skip."""
+    gg = _load("grad_guard")
+
+    p1 = nn.Parameter(torch.ones(4))
+    p2 = nn.Parameter(torch.ones(4))
+    p1.grad = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    p2.grad = torch.tensor([0.5, 0.5, 0.5, 0.5])
+
+    # Healthy grads pass and clip
+    ok, gn = gg.clip_grad_norm_if_finite([p1, p2], max_grad_norm=1.0, loss_finite=True)
+    assert ok and gn > 1.0 and p1.grad.norm() <= 1.0 + 1e-5
+
+    # Nonfinite loss fails before clipping
+    p1.grad = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    ok, _ = gg.clip_grad_norm_if_finite([p1], max_grad_norm=1.0, loss_finite=False)
+    assert not ok
+
+    # Nonfinite clip_params grad (NaN / Inf) fails cleanly without raising
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        p1.grad = torch.tensor([1.0, bad_val, 0.0, 0.0])
+        ok, _ = gg.clip_grad_norm_if_finite([p1], max_grad_norm=1.0)
+        assert not ok
+
+    # Mock CPUOffloadOptimizer with queued host grad (offload_gradients=True case)
+    class _FakeEvent:
+        def __init__(self): self.synced = False
+        def synchronize(self): self.synced = True
+
+    class _FakeOffloadOpt:
+        def __init__(self, p_dev, p_host):
+            self.d_opt = None
+            self.param_d2h_map = {p_dev: p_host}
+            self.queue = {p_dev: _FakeEvent()}
+            self.zeroed = False
+        def zero_grad(self, set_to_none=True):
+            for p in self.param_d2h_map:
+                p.grad = None
+            self.zeroed = True
+
+    p_dev = nn.Parameter(torch.ones(4))
+    p_dev.grad = None  # freed on GPU, only on host
+    p_host = torch.ones(4)
+    p_host.grad = torch.tensor([1.0, float("nan"), 0.0, 0.0])
+    off = _FakeOffloadOpt(p_dev, p_host)
+
+    p1.grad = torch.tensor([0.5, 0.5, 0.5, 0.5])
+    ok, _ = gg.clip_grad_norm_if_finite([p1], max_grad_norm=1.0, offload_opt=off)
+    assert not ok, "nonfinite queued offload host grad was not caught"
+    ev = off.queue[p_dev]
+    assert ev.synced, "queued D2H event was not synchronized before checking host grad"
+
+    gg.clear_offload_grads(off)
+    assert len(off.queue) == 0 and off.zeroed, "clear_offload_grads did not clear queue"
+    print("[grad_guard] R2-04 nonfinite loss/grad/offload guard PASSED")
+
+
+def test_lr_groups_scalar_layer_zero():
+    """R2-26 / R3-45: scalar `layers: 0` (falsy int) must match ONLY layer 0,
+    never all layers, and normalize cleanly before logging."""
+    specs = _nl.parse_lr_group_specs(['{"name": "L0", "lr_mul": 0.5, "layers": 0, "modules": "q_proj"}'])
+    assert specs == [{"name": "L0", "lr_mul": 0.5, "layers": [0], "modules": ["q_proj"]}]
+    assert "L0=x0.5[q_proj,L0]" in _nl.describe_lr_groups(specs)
+
+    w0 = DiffLinear(MockLinear(8, 8, key="model.layers.0.self_attn.q_proj", dtype=torch.float32),
+                    r=2, alpha=4.0, compute_dtype=torch.float32)
+    w0.block_index = 0
+    w1 = DiffLinear(MockLinear(8, 8, key="model.layers.1.self_attn.q_proj", dtype=torch.float32),
+                    r=2, alpha=4.0, compute_dtype=torch.float32)
+    w1.block_index = 1
+    meta = [{"sliding_window": None}, {"sliding_window": None}]
+    default_p, groups = _nl.resolve_lr_groups([w0, w1], meta, specs, base_lr=1e-4, weight_decay=0.0)
+    assert len(groups) == 1 and len(groups[0]["params"]) == 2
+    assert len(default_p) == 2  # w1 stays in default group!
+    print("[lr_groups] R2-26 scalar layers: 0 PASSED")
+
+
+def test_phase4_save_load_and_resume_invariants(tmp_path):
+    """R2-17..23, R3-19,23,26,27,53: stale pissa sidecar cleanup on dir reuse,
+    fresh MTP head on PiSSA trunk, scale mismatch rejection, optimizer param-name
+    manifest remapping on reordered lr_groups, scheduler LR recompute on horizon
+    change, and padded-slice optimizer moment scrub."""
+    import contextlib, json, random, signal, tempfile, threading
+    import pytest
+
+    torch.manual_seed(42)
+
+    def _make_net(r=2, alpha=4.0, use_rslora=False, pissa=False, with_mtp=False, pad_out=False):
+        net = _headless_net()
+        nn.Module.__init__(net)
+        w0 = DiffLinear(MockLinear(8, 12 if pad_out else 8, key="model.layers.0.self_attn.q_proj",
+                                   dtype=torch.float32),
+                        r=r, alpha=alpha, use_rslora=use_rslora, compute_dtype=torch.float32)
+        w1 = DiffLinear(MockLinear(8, 8, key="model.layers.1.self_attn.q_proj",
+                                   dtype=torch.float32),
+                        r=r, alpha=alpha, use_rslora=use_rslora, compute_dtype=torch.float32)
+        if pad_out:
+            w0.out_real = 8
+            w0.zero_padding_()
+        if pissa:
+            for w in (w0, w1):
+                w.set_init_offset(torch.randn(w.lora_a.shape), torch.randn(w.lora_b.shape))
+        wrappers = [w0, w1]
+        mtp_wrappers = []
+        if with_mtp:
+            wm = DiffLinear(MockLinear(8, 8, key="mtp.layers.0.self_attn.q_proj",
+                                       dtype=torch.float32),
+                            r=r, alpha=alpha, use_rslora=use_rslora, compute_dtype=torch.float32)
+            wrappers.append(wm)
+            mtp_wrappers.append(wm)
+        net._wrappers = wrappers
+        net._mtp_wrappers = mtp_wrappers
+        net.mtp = types.SimpleNamespace() if with_mtp else None
+        net.mtp_target_modules = ["q_proj"] if with_mtp else []
+        net.r, net.lora_alpha, net.use_rslora = r, alpha, use_rslora
+        net.init_lora = "pissa" if pissa else "default"
+        net.embed_weight = net.head_weight = None
+        net.embed_lora_a = net.embed_lora_b = None
+        net.head_lora_a = net.head_lora_b = None
+        net.lora_embed = net.lora_head = False
+        net.tie_word_embeddings = True
+        net._module_lora_scale = alpha / r
+        return net
+
+    # 1. PiSSA -> default reuse removes stale pissa_init.safetensors (R2-20/R3-19)
+    d_reuse = tmp_path / "reuse"
+    net_p = _make_net(pissa=True)
+    net_p.save_adapter(str(d_reuse))
+    assert (d_reuse / "pissa_init.safetensors").exists()
+    cfg_p = json.loads((d_reuse / "adapter_config.json").read_text())
+    assert cfg_p["train_r"] == 2 and cfg_p["train_alpha"] == 4.0 and cfg_p["train_use_rslora"] is False
+
+    # 2. Fresh MTP head on PiSSA trunk saves & reloads cleanly (R2-22/R3-53)
+    d_mtp = tmp_path / "pissa_mtp"
+    net_mtp = _make_net(pissa=False, with_mtp=True)
+    net_mtp.load_adapter(str(d_reuse))  # trunk loads PiSSA; fresh MTP gets zero-product offsets
+    assert net_mtp._mtp_wrappers[0].init_a0 is not None
+    net_mtp.save_adapter(str(d_mtp))
+    net_mtp2 = _make_net(pissa=False, with_mtp=True)
+    assert net_mtp2.load_adapter(str(d_mtp)) == 3
+
+    # Now overwrite d_reuse with a default adapter -> stale pissa_init must be gone!
+    net_d = _make_net(pissa=False)
+    net_d.save_adapter(str(d_reuse))
+    assert not (d_reuse / "pissa_init.safetensors").exists()
+
+    # 3. Scale mismatch rejected on load_adapter (R2-17/R3-23)
+    net_bad_alpha = _make_net(alpha=16.0)
+    with pytest.raises(ValueError, match="scale mismatch"):
+        net_bad_alpha.load_adapter(str(d_reuse))
+    net_bad_rs = _make_net(use_rslora=True)
+    with pytest.raises(ValueError, match="scale mismatch"):
+        net_bad_rs.load_adapter(str(d_reuse))
+
+    # Extract pure resume helpers from qlora_train_native.py without importing CUDA exllamav3
+    src = open(os.path.join(_ROOT, "training", "qlora_train_native.py")).read()
+    lo = src.index("TRAINER_STATE_FILE = ")
+    hi = src.index("def turn_end_token(")
+    ns = {"os": os, "random": random, "signal": signal, "tempfile": tempfile,
+          "threading": threading, "contextlib": contextlib, "torch": torch}
+    exec(src[lo:hi], ns)
+
+    # 4. Optimizer param-name manifest remaps reordered groups + scrubs padding (R2-18,23)
+    net1 = _make_net(pad_out=True)
+    w0, w1 = net1._wrappers
+    opt1 = torch.optim.AdamW([
+        {"params": [w0.lora_a, w0.lora_b], "lr": 1e-3},
+        {"params": [w1.lora_a, w1.lora_b], "lr": 2e-3},
+    ])
+    for i, p in enumerate((w0.lora_a, w0.lora_b, w1.lora_a, w1.lora_b)):
+        p.grad = torch.full_like(p, float(i + 1))
+    opt1.step()
+    sched1 = torch.optim.lr_scheduler.LambdaLR(opt1, lambda s: max(0.0, 1.0 - s / 10.0))
+    for _ in range(10):
+        opt1.step()
+        sched1.step()  # old horizon reached -> LR is 0.0
+    # Inject non-zero moment into w0.lora_b's padded slice [:, 8:] AFTER stepping to verify scrub
+    opt1.state[w0.lora_b]["exp_avg"][:, 8:] = 9.0
+    assert sched1.get_last_lr()[0] == 0.0
+    d_st = tmp_path / "state"
+    ns["save_trainer_state"](str(d_st), step=10, opt=opt1, sched=sched1,
+                             best_val=1.5, best_val_step=8, ema=1.4, net=net1)
+
+    # Resume with REVERSED group order and EXTENDED horizon (steps=20)
+    net2 = _make_net(pad_out=True)
+    w0_b, w1_b = net2._wrappers
+    opt2 = torch.optim.AdamW([
+        {"params": [w1_b.lora_a, w1_b.lora_b], "lr": 2e-3},
+        {"params": [w0_b.lora_a, w0_b.lora_b], "lr": 1e-3},
+    ])
+    sched2 = torch.optim.lr_scheduler.LambdaLR(opt2, lambda s: max(0.0, 1.0 - s / 20.0))
+    rs = ns["load_trainer_state"](str(d_st))
+    ns["restore_optimizer_state"](
+        opt2, rs["optimizer"],
+        saved_param_names=rs["param_names"],
+        current_param_names=ns["_opt_param_names"](opt2, net2),
+    )
+    ns["restore_scheduler_state"](opt2, sched2, rs["scheduler"], list(sched2.base_lrs))
+    ns["restore_training_extras"](rs, net=net2, opt=opt2)
+
+    # Verify w0's moment landed on w0_b (NOT w1_b) and padded slice was scrubbed!
+    assert torch.allclose(opt2.state[w1_b.lora_a]["exp_avg"], opt1.state[w1.lora_a]["exp_avg"])
+    assert torch.allclose(opt2.state[w0_b.lora_a]["exp_avg"], opt1.state[w0.lora_a]["exp_avg"])
+    assert opt2.state[w0_b.lora_b]["exp_avg"][:, 8:].abs().max().item() == 0.0
+    # Verify scheduler LR immediately recomputed for step=10 / new horizon=20 -> 0.5 * base_lr!
+    assert abs(opt2.param_groups[0]["lr"] - 1e-3) < 1e-9
+    assert abs(opt2.param_groups[1]["lr"] - 5e-4) < 1e-9
+    print("[phase4] save/load/resume/manifest/horizon/pad-scrub invariants PASSED")
+
+
+def test_phase6_ddp_bitmap_inkling_head_and_expert_stream():
+    """M14, R2-07,08,28,30,31: DDP MoE global usage bitmap, Inkling2 execution
+    coords, tied embed/head effective projection in _head_logits, and
+    expert_stream multi-reader stream synchronization."""
+    import collections, contextlib, importlib.util as _ilu
+
+    # 1. R2-07/08: DDP global per-param usage bitmap leaves globally-unused
+    #    experts grad=None while syncing partially-routed experts cleanly.
+    ddp_src = open(os.path.join(_ROOT, "training", "qlora_train_native_ddp.py")).read()
+    lo = ddp_src.index("def ddp_allreduce_grads(")
+    hi = ddp_src.index("def ddp_broadcast_flag(")
+    reduced = []
+    class _FakeDist:
+        class ReduceOp:
+            MAX = "MAX"
+            SUM = "SUM"
+        @staticmethod
+        def all_reduce(t, op=None):
+            if op == "MAX":
+                # Simulate another rank having a grad on param 1 (not param 2!)
+                t[1] = 1
+            else:
+                reduced.append(t.clone())
+                t.mul_(2.0)  # pretend sum across 2 ranks
+    ns = {"torch": torch, "dist": _FakeDist}
+    exec(ddp_src[lo:hi], ns)
+    p0 = nn.Parameter(torch.ones(2)); p0.grad = torch.tensor([2.0, 4.0])
+    p1 = nn.Parameter(torch.ones(2))  # None on rank 0, active on rank 1
+    p2 = nn.Parameter(torch.ones(2))  # None on ALL ranks
+    ns["ddp_allreduce_grads"]([p0, p1, p2], world_size=2, device="cpu")
+    assert p0.grad is not None and torch.allclose(p0.grad, torch.tensor([2.0, 4.0]))
+    assert p1.grad is not None and torch.equal(p1.grad, torch.zeros(2))
+    assert p2.grad is None, "globally unused MoE expert must remain grad=None"
+    assert len(reduced) == 2
+
+    # 2. R2-28: Inkling2 feature_block_indices uses len(layer_plan), not len(blocks)
+    net_ink = _headless_net()
+    net_ink.blocks = [None] * 4
+    net_ink.layer_plan = [(i % 4, i // 4) for i in range(16)]
+    assert net_ink.feature_block_indices((0.25, 0.50, 0.75)) == [3, 7, 11]
+
+    # 3. R2-30 / R2-31: _head_logits honors tied embed_weight, lora_head, and head_token_rows
+    torch.manual_seed(0)
+    V, d, r = 10, 4, 2
+    net_h = _headless_net()
+    nn.Module.__init__(net_h)
+    net_h._adapters_off = False
+    net_h.head_vocab_chunk = 0
+    net_h._head_slice = None
+    net_h.final_softcap = 0.0
+    net_h.train_head = True
+    net_h._tied_embed_head = True
+    net_h.embed_weight = nn.Parameter(torch.randn(V, d))
+    net_h.head_weight = None
+    net_h.lora_head = True
+    net_h._module_lora_scale = 0.5
+    net_h.head_lora_a = nn.Parameter(torch.randn(d, r))
+    net_h.head_lora_b = nn.Parameter(torch.randn(r, V))
+    net_h.token_ids = torch.tensor([2, 7])
+    net_h.head_token_rows = nn.Parameter(torch.randn(2, d))
+    h = torch.randn(1, 3, d)
+    got = net_h._head_logits(h)
+    ref = h @ net_h.embed_weight.t() + 0.5 * ((h @ net_h.head_lora_a) @ net_h.head_lora_b)
+    ref = ref.clone()
+    ref[..., net_h.token_ids] = h @ net_h.head_token_rows.t()
+    assert torch.allclose(got, ref, atol=1e-5)
+
+    # 4. M14: expert_stream waits on ALL reader streams before evicting/refilling a slot
+    spec = _ilu.spec_from_file_location(
+        "exl3train.expert_stream",
+        os.path.join(_ROOT, "exllamav3", "training", "expert_stream.py"))
+    es = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(es)
+    class _FakeStream:
+        def __init__(self, sid):
+            self.cuda_stream = sid
+            self.waited_streams = []
+            self.waited_events = []
+        def wait_stream(self, other): self.waited_streams.append(other.cuda_stream)
+        def wait_event(self, ev): self.waited_events.append(ev)
+    class _FakeEvent:
+        def record(self, s): pass
+    s1, s2, side = _FakeStream(101), _FakeStream(202), _FakeStream(999)
+    streamer = es.ExpertStreamer("cpu", slots=2, pin=False)
+    streamer.cuda = True
+    streamer._side = side
+    slot = es._Slot(torch.zeros(4, dtype=torch.int16), _FakeEvent())
+    cur_ref = [s1]
+    orig_cur = torch.cuda.current_stream
+    orig_stream_ctx = torch.cuda.stream
+    try:
+        torch.cuda.current_stream = lambda dev=None: cur_ref[0]
+        torch.cuda.stream = lambda s: contextlib.nullcontext()
+        streamer._wait(slot)        # s1 reads slot
+        cur_ref[0] = s2
+        streamer._wait(slot)        # s2 also reads slot
+        assert set(slot.readers) == {101, 202}
+        # Now s2 triggers an eviction/fill on slot -> side MUST wait on BOTH s1 and s2!
+        lay = es._Layer(0)
+        lay.numel = 4
+        lay.host = torch.ones(4, dtype=torch.int16)
+        streamer._fill(lay, slot)
+        assert set(side.waited_streams) == {101, 202}, f"missed reader stream: {side.waited_streams}"
+        assert slot.readers == {}, "readers must reset for new slot generation"
+    finally:
+        torch.cuda.current_stream = orig_cur
+        torch.cuda.stream = orig_stream_ctx
+    print("[phase6] DDP bitmap, Inkling2 coords, tied/overlay head & expert_stream M14 PASSED")
+
+
 def main():
     from util import run_timed
     run_timed([
@@ -1073,6 +1588,11 @@ def main():
         test_lr_groups_param_groups,
         test_trainable_token_rows_embed_and_head,
         test_rows_only_adapter_resume,
+        test_difflinear_lora_dropout_active_and_ste_refused,
+        test_difflinear_padded_in_and_trim_padded_out,
+        test_sqrtsp_router_extreme_negative_logits_no_nan,
+        test_head_loss_fp16_lora_head_and_token_rows_no_underflow,
+        test_grad_guard_nonfinite_skips_and_clears_offload,
     ], label="native-llama")
     print("\nAll native-Llama differentiable-forward checks passed.")
 

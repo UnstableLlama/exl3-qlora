@@ -48,6 +48,7 @@ class Generator:
     sparse_head = None
     _sparse_flag = False
     _decode_hot = False
+    memt_memory: MemTConversationMemory | None = None
 
     def __init__(
         self,
@@ -77,7 +78,7 @@ class Generator:
         pipelined_prefill: bool = True,
         ngram_match_min: int = 0,
         dynamic_draft_tokens: bool = False,
-        draft_confidence: float = 0.4,
+        draft_confidence: float | None = None,
         record_draft_stats: bool = False,
         ngram_corpus: str | None = None,
         hybrid_draft_tokens: int = 0,
@@ -178,15 +179,16 @@ class Generator:
             drafting, whose draft length already adapts through the match length.
 
         :param draft_confidence:
-            Used with dynamic_draft_tokens and a draft model: target acceptance probability for drafted
-            positions, evaluated against an online mapping from drafter confidence scores to observed
-            acceptance rates. Scale-free and portable across model pairs. For DFlash (block produced at fixed
-            cost) the block is cut at the first position whose estimated conditional acceptance drops below
-            the target. For AR and MTP drafters (one forward per position, and a position only pays off if
-            everything before it is accepted too) drafting stops when the running product of conditional
-            estimates - the probability that the next position actually contributes a token - falls below the
-            target. Lower values keep longer drafts; higher values truncate more aggressively. Ignored for
-            n-gram drafting.
+            Used with dynamic_draft_tokens and a draft model: target cumulative acceptance probability
+            for drafted positions, evaluated against an online mapping from drafter confidence scores
+            to observed conditional acceptance rates. Scale-free and portable across model pairs. A
+            drafted position only yields a token if every position before it is accepted too, so
+            drafting stops (AR, sequential MTP) or the drafted block is truncated before verification
+            (DFlash, block MTP) where the running product of conditional estimates falls below the
+            target. Defaults to 0.25 for block drafters (fixed drafting cost, only marginal target
+            verify cost per kept position) and 0.4 for sequential drafters (one drafter forward per
+            position). Lower values keep longer drafts; higher values truncate more aggressively.
+            Ignored for n-gram drafting.
 
         :param record_draft_stats:
             Append (position, window, accepted) per verification round to job.draft_stats, for analysis.
@@ -554,6 +556,9 @@ class Generator:
         self.draft_calibrator = None
         self._draft_conf_round = None
         if self.dynamic_draft and self.draft_model is not None:
+            if draft_confidence is None:
+                is_block = self.dflash_draft or self.draft_model.caps.get("block_draft", False)
+                draft_confidence = 0.25 if is_block else 0.4
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
         # Optional continual-MTP observer (exllamav3.training.ContinualMTP.attach_generator).
@@ -570,10 +575,11 @@ class Generator:
             # target's head and the subset mirrors it
             own = getattr(self.draft_model, "sparse_head_linear", None)
             lm = own() if own is not None else model.modules[model.logit_layer_idx]
+            vocab_size = getattr(model.config, "unpadded_vocab_size", None) or model.config.vocab_size
             self.sparse_head = lm.make_sparse_head(
                 sparse_draft_head,
-                model.config.vocab_size,
-                profile_path = token_stats_path(model.config.directory, model.config.vocab_size),
+                vocab_size,
+                profile_path = token_stats_path(model.config.directory, vocab_size),
                 embedding = model.modules[0] if self.mtp_draft else None,
             )
             self.sparse_head.benchmark()
@@ -1505,16 +1511,14 @@ class Generator:
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             draft_conf = params.get("draft_conf")
             if block:
-                # The block is drafted already: cut the verified part at the first position whose confidence
-                # falls below the calibrated threshold, taking the longest cut across rows, and keep the
-                # whole block with its scores for labelling (as iterate_draftmodel_dflash_gen)
+                # The block is drafted already: cut the verified part where the running product of
+                # estimated conditional acceptance probabilities falls below the target, taking the
+                # longest cut across rows, and keep the whole block with its scores for labelling
+                # (as iterate_draftmodel_dflash_gen)
                 window = new_ids.shape[-1]
                 if cal is not None and draft_conf is not None:
                     conf = draft_conf.float().cpu()
-                    below = conf < cal.threshold()
-                    first_below = below.int().argmax(dim = 1)
-                    cuts = torch.where(below.any(dim = 1), first_below, torch.full_like(first_below, window))
-                    window = int(cuts.max().item())
+                    window = max(cal.reach_cut(row) for row in conf.tolist())
                     self._draft_conf_round = {"ids": new_ids.cpu(), "conf": conf, "window": window}
                     if window == 0:
                         return None
@@ -1621,20 +1625,19 @@ class Generator:
         # Crop out the first token after sampling to keep batch contiguous for lm_head
         new_ids = new_ids[:, 1:]
 
-        # Confidence-calibrated truncation: cut the batch window at the first position whose
-        # drafter confidence falls below the calibrated threshold, taking the longest cut across
-        # rows (jobs wanting less just reject earlier). The full block and
-        # its scores are kept so iterate_gen can label the verified positions afterwards
+        # Confidence-calibrated truncation: every verified position costs the target a row (on a MoE
+        # target, the experts that row alone routes to), and it only pays off if everything before it
+        # is accepted. Cut the batch window where the running product of estimated conditional
+        # acceptance probabilities falls below the target, taking the longest cut across rows (jobs
+        # wanting less just reject earlier). The full block and its scores are kept so iterate_gen
+        # can label the verified positions afterwards (including position 0 via the bonus token when
+        # w_used == 0)
         draft_conf = params.get("draft_conf")
         if self.draft_calibrator is not None and draft_conf is not None:
             conf = draft_conf[:batch_size, 1:].float().cpu()
             ids_full = new_ids[:batch_size, :].cpu()
-            thr = self.draft_calibrator.threshold()
-            below = conf[:, :window] < thr
-            any_below = below.any(dim = 1)
-            first_below = below.int().argmax(dim = 1)
-            cuts = torch.where(any_below, first_below, torch.full_like(first_below, window))
-            w_used = int(cuts.max().item())
+            cal = self.draft_calibrator
+            w_used = max(cal.reach_cut(row) for row in conf[:, :window].tolist())
             self._draft_conf_round = {"ids": ids_full, "conf": conf, "window": w_used}
             if w_used == 0:
                 return None

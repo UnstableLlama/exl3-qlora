@@ -266,9 +266,6 @@ def main():
     # -- ordinary exllamav3 serving setup (nothing realtime-specific yet) --
     config = Config.from_directory(args.model)
     model = Model.from_config(config)
-    cache = Cache(model, max_num_tokens=args.cache_size)
-    model.load(progressbar=True)
-    tokenizer = Tokenizer.from_config(config)
     draft_model, draft_cache = None, None
     if args.mtp:
         if "mtp" not in config.model_classes:
@@ -279,7 +276,16 @@ def main():
             n_ovr = load_baked_mtp(config, args.mtp_overlay)
             print(f" -- loaded baked MTP overlay ({n_ovr} tensors): {args.mtp_overlay}")
         draft_model = Model.from_config(config, component="mtp")
-        draft_cache = Cache(draft_model, max_num_tokens=args.cache_size)
+    # R3-41: resolve MTP draft width BEFORE sizing trunk Cache(..., max_history=...)
+    # so recurrent / hybrid models can rewind speculative draft tokens cleanly.
+    max_history = (draft_model.caps.get("default_draft_size", 4)
+                   if draft_model is not None else 0)
+    cache = Cache(model, max_num_tokens=args.cache_size, max_history=max_history)
+    model.load(progressbar=True)
+    tokenizer = Tokenizer.from_config(config)
+    if draft_model is not None:
+        draft_cache = Cache(draft_model, max_num_tokens=args.cache_size,
+                            max_history=max_history)
         draft_model.load(progressbar=True)
     generator = Generator(model=model, cache=cache, tokenizer=tokenizer,
                           draft_model=draft_model, draft_cache=draft_cache)
@@ -428,7 +434,7 @@ def main():
             return generator.generate(
                 prompt=prompt, max_new_tokens=args.max_new_tokens,
                 stop_conditions=stop, completion_only=True, add_bos=False,
-                embeddings=embeds)
+                encode_special_tokens=True, embeddings=embeds)
 
     def ingest(samples, **kw):
         """rt.ingest, with a refused sample (image parts without --vision,

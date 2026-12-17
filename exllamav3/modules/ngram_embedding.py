@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from typing_extensions import override
 import torch
 from ..model.config import Config
@@ -90,6 +91,8 @@ class NGramEmbedding(Module):
         self.head_vocab_sizes = None
         self.layer_multipliers = None
         self.codebook = None
+        self.tp_ram = (False, False)    # (held in RAM, locked) as requested at load; forwarded by tp_export
+        self.tp_cache_mb = 0
         self._disjoint_heads = False
 
         self.caps.update({"prefer_cpu": True})
@@ -217,11 +220,41 @@ class NGramEmbedding(Module):
         stream_from_disk = self.stream_from_disk
         if stream_from_disk is None:
             stream_from_disk = infer_params.ngram_stream_from_disk if infer_params is not None else True
+        cache_mb = (
+            infer_params.ngram_cache_mb if infer_params is not None
+            else max(0, int(os.environ.get("EXL3_NGRAM_CACHE_MB") or ("256" if os.name == "nt" else "0")))
+        )
+        loading_for_tp = getattr(self.config, "loading_for_tp", False)
+        self.tp_ram = (not stream_from_disk or lock, lock)
+        self.tp_cache_mb = cache_mb if (stream_from_disk and not lock) else 0
+        if self.tp_ram[0] and loading_for_tp:
+            # Loading only to export for TP: the rank that imports the module reads the table into its own
+            # RAM (tp_export), a copy here would be read and dropped again
+            stream_from_disk, lock = True, False
         table.open(stc, stream_from_disk and not lock, allow_bf16 = not quantized,
                    what = f"n-gram table {self.key} held in RAM (--ngram_ram)", lock = lock)
         self._set_table(table, quantized)
         if self.scale is not None:
             self.scale.open(stc, stream_from_disk and not lock, lock = lock)
+        if not loading_for_tp and stream_from_disk and not lock and cache_mb > 0:
+            self._enable_ram_cache(cache_mb)
+
+    def _enable_ram_cache(self, cache_mb: int):
+        if cache_mb <= 0 or self.table is None or not self.table.on_disk:
+            return
+        budget = int(cache_mb) * 1024 * 1024
+        if self.scale is not None and self.scale.on_disk:
+            # Split the total budget proportionally across the value and scale tables so both get
+            # matching row capacity and combined RAM stays within cache_mb
+            tb = self.table.num_rows * self.table.stores[0].row_bytes
+            sb = self.scale.num_rows * self.scale.stores[0].row_bytes
+            total = tb + sb
+            if total > 0:
+                scale_budget = max(0, int(budget * sb // total))
+                self.table.enable_cache(budget_bytes = budget - scale_budget)
+                self.scale.enable_cache(budget_bytes = scale_budget)
+                return
+        self.table.enable_cache(budget_bytes = budget)
 
     def _set_table(self, table: RowTable, quantized: bool):
         self.table = table
@@ -259,10 +292,11 @@ class NGramEmbedding(Module):
 
     def tp_export(self, plan, producer):
         """
-        Tensor-parallel: every rank streams rows from disk through its own handles (a per-rank
-        RAM copy of a table this size is not an option, and the gather is a few hundred rows per
-        forward), so the export carries the table's location plus the small hashing/dequant
-        parameters.
+        Tensor-parallel: the export carries the table's location plus the small hashing/dequant
+        parameters. The rank that imports the module streams rows from disk through its own
+        handles, or, if the load asked for the table in RAM (--ngram_ram / --ngram_lock), reads it
+        into its own RAM (and locks it), so the load-time option also applies under TP. The main
+        process keeps only the handles in that case (Config.loading_for_tp).
         """
         assert self.table is not None, "Cannot export module for TP before loading."
         return {
@@ -278,6 +312,9 @@ class NGramEmbedding(Module):
                 "fp8_rows": self.fp8_rows,
             },
             "table": self.table.export(self.config.stc),
+            "ram": self.tp_ram[0],
+            "lock": self.tp_ram[1],
+            "cache_mb": self.tp_cache_mb,
             # DeepSeek-V4.1: FP8 rows with an E8M0 scale table beside them, streamed the same way
             "scale": self.scale.export(self.config.stc) if self.scale is not None else None,
             "quantized": self.K is not None,
@@ -294,8 +331,12 @@ class NGramEmbedding(Module):
         device = local_context["device"]
         module = NGramEmbedding(config = None, **exported["kwargs"], stream_from_disk = True)
         module.device = device
-        module._set_table(RowTable.from_export(exported["table"]), exported["quantized"])
-        module.scale = RowTable.from_export(exported["scale"]) if exported.get("scale") is not None else None
+        ram, lock = exported.get("ram", False), exported.get("lock", False)
+        cache_mb = exported.get("cache_mb", 0)
+        module._set_table(RowTable.from_export(exported["table"], ram, lock), exported["quantized"])
+        module.scale = RowTable.from_export(exported["scale"], ram, lock) if exported.get("scale") is not None else None
+        if not (ram or lock) and cache_mb > 0:
+            module._enable_ram_cache(cache_mb)
         module.head_offsets = consumer.recv(exported["head_offsets"], cuda = False).long().contiguous()
         module.head_vocab_sizes = consumer.recv(exported["head_vocab_sizes"], cuda = False).long().contiguous()
         module.layer_multipliers = consumer.recv(exported["layer_multipliers"], cuda = False).long().contiguous()

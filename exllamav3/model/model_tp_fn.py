@@ -11,6 +11,7 @@ from functools import lru_cache
 from .model_tp_backend import TPBackendNCCL, TPBackendNative, TPBackendNull
 from ..tokenizer.mm_embedding import recv_embeddings
 from ..util import log_tp, set_t0
+from ..modules.hyperconnections import hc_flush
 
 _no_fwd_barrier = os.environ.get("EXL3_TP_NO_FWD_BARRIER", "1") != "0"
 _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
@@ -277,6 +278,13 @@ def mp_model_forward(
     if not _no_fwd_barrier and not warmup:
         backend.fwd_barrier()
 
+    # Execute any deferred GDN/Mamba recurrent-state rewinds queued since the previous forward pass
+    rewinds = params.pop("_tp_rewinds", None)
+    if rewinds:
+        from ..modules.gated_delta_net import mp_cache_recurrent_rewind
+        for rw in rewinds:
+            mp_cache_recurrent_rewind(local_context, *rw)
+
     modules = local_context["modules"] if single_idx is None else [local_context["modules"][single_idx]]
     consumer = local_context["inf_consumer"]
 
@@ -317,24 +325,65 @@ def mp_model_forward(
     if stream_hash:
         local_context["_hash_passes"] = local_context.get("_hash_passes", 0) + 1
 
+    from ..modules.transformer import TransformerBlock
+    n_mods = len(modules)
     for idx, module in enumerate(modules):
         logits_layer = module.caps.get("logits_output")
         if logits_layer and (num := params.get("last_tokens_only")):
             x = x[..., -num:, :].contiguous()
         if prefill:
             params["prefill"] = (idx == last_kv_module_idx)
+        nxt = modules[idx + 1] if idx + 1 < n_mods else None
+        patched = "forward" in module.__dict__
+        # Fold a block's final MLP residual add (and eligible direct all_reduce) into the next block's
+        # input RMSNorm, matching forward_ls. Disabled under stream_hash so per-block digests stay exact
+        params["resid_defer"] = (
+            not stream_hash and
+            not patched and
+            not (prefill and idx == last_kv_module_idx) and
+            type(module) is TransformerBlock and
+            type(nxt) is TransformerBlock and
+            nxt.device == module.device and
+            "forward" not in nxt.__dict__
+        )
         x = module.prepare_for_device(x, params)
+        if patched:
+            pending = params.pop("resid_pending", None)
+            pending_ar = params.pop("resid_pending_ar", None)
+            if pending is not None:
+                if pending_ar is not None:
+                    backend.all_reduce(pending, pending_ar)
+                x += pending
+            if "hc_pending" in params:
+                hc_flush(params)
         x = module.forward(x, params)
         if stream_hash and x is not None:
+            hc_flush(params)
             import hashlib
             h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
             print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
         if prefill and idx == last_kv_module_idx:
+            params.pop("resid_defer", None)
+            pending = params.pop("resid_pending", None)
+            pending_ar = params.pop("resid_pending_ar", None)
+            if pending is not None:
+                if pending_ar is not None:
+                    backend.all_reduce(pending, pending_ar)
+                x += pending
+            hc_flush(params)
             backend.end_cpu_reduce_jobs()
             params.pop("_gr_export_next", None)
             del params["prefill"]
             return None
 
+    params.pop("resid_defer", None)
+    pending = params.pop("resid_pending", None)
+    pending_ar = params.pop("resid_pending_ar", None)
+    if pending is not None:
+        if pending_ar is not None:
+            backend.all_reduce(pending, pending_ar)
+        x += pending
+    hc_flush(params)
     backend.end_cpu_reduce_jobs()
     params.pop("_gr_export_next", None)
     return x
@@ -354,7 +403,7 @@ def mp_model_forward_embedding(
 
 def mp_model_forward_lm_head_argmax(
     local_context: dict,
-    shared_input: dict,
+    shared_input,
     params: dict,
     offset: int,
     gather_devices: list[int] | None,
@@ -366,7 +415,16 @@ def mp_model_forward_lm_head_argmax(
     output_device = local_context["output_device"]
     backend = local_context["backend"]
 
-    x = consumer.recv(shared_input)
+    if isinstance(shared_input, torch.Tensor):
+        x = shared_input.contiguous()
+        if gather_devices is not None:
+            backend.broadcast(x, output_device)
+    elif isinstance(shared_input, tuple):
+        shape, dtype = shared_input
+        x = torch.empty(shape, dtype = dtype, device = device)
+        backend.broadcast(x, output_device)
+    else:
+        x = consumer.recv(shared_input)
 
     if offset >= 0:
         module = local_context["logits_module"]
@@ -389,29 +447,23 @@ def mp_model_forward_lm_head_argmax(
     if gather_devices is None:
         return v, i
 
-    v_dim = 1 if offset >= 0 else 0
-    i_dim = 1 if offset >= 0 else 0
-    vp = torch.empty(*v.shape, v_dim, dtype = v.dtype, device = v.device)
-    ip = torch.empty(*i.shape, i_dim, dtype = i.dtype, device = i.device)
+    # Pack (float32 logit bits, int32 token id) into one int32 pair so both cross in a single gather_small
+    pair_dim = 2 if offset >= 0 else 0
+    pair = torch.empty(*v.shape, pair_dim, dtype = torch.int32, device = device)
     if offset >= 0:
-        vp[..., 0] = v
-        ip[..., 0] = i
+        pair[..., 0] = v.float().view(torch.int32)
+        pair[..., 1] = i.to(torch.int32)
 
     if device == output_device:
-        out_v_shape = list(vp.shape)
-        out_i_shape = list(ip.shape)
-        out_v_shape[-1] = sum(ldims)
-        out_i_shape[-1] = sum(ldims)
-        out_v = torch.empty(*out_v_shape, dtype = vp.dtype, device = vp.device)
-        out_i = torch.empty(*out_i_shape, dtype = ip.dtype, device = ip.device)
+        out_shape = list(pair.shape)
+        out_shape[-1] = sum(ldims)
+        out_pair = torch.empty(*out_shape, dtype = torch.int32, device = device)
     else:
-        out_v = None
-        out_i = None
+        out_pair = None
 
-    backend.gather_small(vp, out_v, gather_devices, output_device, ldims)
-    backend.gather_small(ip, out_i, gather_devices, output_device, ldims)
+    backend.gather_small(pair, out_pair, gather_devices, output_device, ldims)
 
-    return (out_v, out_i) if device == output_device else None
+    return (out_pair, v.dtype) if device == output_device else None
 
 
 def mp_model_forward_lm_head_topk(
@@ -532,6 +584,10 @@ def mp_rotate_cache_pages(
     for cache in cache_tensors:
         buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
         ext.cache_rotate(cache, all_rotations, buffer)
+    for module in kv_modules:
+        layer = module.tp_cache_lookup[cache_id]
+        if hasattr(layer, "pages_rewritten"):
+            layer.pages_rewritten()
 
 
 # CPU page cache in TP mode. The main process owns the page table, the slot table and the eviction policy but
@@ -642,6 +698,11 @@ def mp_cpu_cache_fetch(local_context: dict, cache_ids: list[int], slot: int, pag
     buffers = pool.get(slot)        # a slot promoted from disk has not been stored into on this rank yet
     for buffer, tensor in zip(buffers, mp_cpu_cache_tensors(local_context, cache_ids)):
         tensor[page_index].copy_(buffer, non_blocking = True)
+    for cache_id in cache_ids:
+        for module in local_context["kv_modules"]:
+            layer = module.tp_cache_lookup[cache_id]
+            if hasattr(layer, "pages_rewritten"):
+                layer.pages_rewritten(page_index)
     pool.note_copies(slot)
 
 
@@ -941,7 +1002,16 @@ class PseudoParentConn:
             log_tp(self.device, f"Pseudoprocess worker quit message")
         else:
             fn, args = msg
-            self.result = fn(self.local_context, *args)
+            # Behave like the child workers' dispatch loop: run in inference mode (the caller can be a thread outside
+            # it, e.g. generator.enqueue() -> disk cache prefetch -> tp_dispatch_all() flushing pending recurrent
+            # rewinds, and the cache state tensors are inference tensors), and hand an exception back as the result
+            # instead of raising it here. The caller then still collects the replies of the child workers for the same
+            # command before the error surfaces in tp_worker_result(), so the pipes stay in step
+            try:
+                with torch.inference_mode():
+                    self.result = fn(self.local_context, *args)
+            except Exception as e:
+                self.result = e
 
 
     def poll(self, timeout):

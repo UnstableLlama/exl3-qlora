@@ -20,7 +20,8 @@ void hc_mix
     at::Tensor partials,
     at::Tensor post,
     at::Tensor comb,
-    at::Tensor collapsed
+    at::Tensor collapsed,
+    bool transpose_comb = true
 );
 
 void hc_mix_nocomb
@@ -74,7 +75,8 @@ void hc_mix_fused
     const c10::optional<at::Tensor>& norm_y,
     double norm_eps,
     double norm_bias,
-    double norm_scale
+    double norm_scale,
+    bool transpose_comb = true
 );
 
 void hc_head
@@ -120,7 +122,7 @@ int gr_mix_tiled_slices(int R, int D, int Mpad);
 
 void gr_mix_tiled
 (
-    const at::Tensor& streams,
+    at::Tensor streams,
     const at::Tensor& w,
     const at::Tensor& proj_i8,
     const at::Tensor& proj_sb,
@@ -134,5 +136,7 @@ void gr_mix_tiled
     at::Tensor t_i8,
     at::Tensor t_s,
     c10::optional<at::Tensor> post,
-    at::Tensor mixed
+    at::Tensor mixed,
+    const c10::optional<at::Tensor>& y_prev = c10::nullopt,
+    const c10::optional<at::Tensor>& post_prev = c10::nullopt
 );

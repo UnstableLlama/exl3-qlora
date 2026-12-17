@@ -354,6 +354,46 @@ def test_seed_stream_layer_and_tick_decorrelated():
     print("[quant_aware] seed stream PASSED")
 
 
+def test_phase6_qa_frozen_trunk_tick_and_immutable_recompute():
+    """R2-21: pin_qa_tick freezes the noise realization across recompute even if
+    qa_state['tick'] advances, and frozen-trunk MTP forward still advances tick."""
+    dl, _ = _wrapper(in_f=16, out_f=12, r=3, alpha=3.0, seed=11)
+    net = _net([dl])
+    configure_quant_aware(net, "noise", scale=1.0, seed=7, verbose=False)
+    net._qa_state["tick"] = 5
+    with _qa.pin_qa_tick(net._qa_state, 5):
+        w_t5 = dl._weight_closure_qa()()
+        # Even if global tick advances before checkpoint recompute runs, pinned tick stays 5!
+        net._qa_state["tick"] = 99
+        w_t5_recompute = dl._weight_closure_qa()()
+    assert torch.equal(w_t5, w_t5_recompute)
+    # Outside the pin, global tick 99 produces a different noise draw
+    w_t99 = dl._weight_closure_qa()()
+    assert not torch.equal(w_t5, w_t99)
+
+    # Frozen-trunk MTP forward() advances qa_state['tick'] BEFORE no_grad trunk!
+    net_mtp = _nl.NativeLlamaQLoRA.__new__(_nl.NativeLlamaQLoRA)
+    nn.Module.__init__(net_mtp)
+    net_mtp._qa_state = {"tick": 0, "seed": 7}
+    net_mtp._adapters_off = False
+    net_mtp.mtp = object()
+    net_mtp.trunk_trainable = lambda: False
+    seen = {}
+    def _fake_trunk(input_ids, *args, qa_tick=None):
+        seen["trunk_grad"] = torch.is_grad_enabled()
+        seen["qa_tick"] = qa_tick
+        seen["active_tick"] = net_mtp._qa_state.get("active_tick")
+        return torch.zeros(1, 2, 4), {"qa_tick": qa_tick}
+    net_mtp._forward_trunk = _fake_trunk
+    net_mtp._forward_mtp = lambda ids, ctx: torch.zeros(1, 2, 4)
+    net_mtp.train()
+    net_mtp.forward(torch.zeros(1, 2, dtype=torch.long), mtp=True)
+    assert seen["trunk_grad"] is False
+    assert net_mtp._qa_state["tick"] == 1 and seen["qa_tick"] == 1 and seen["active_tick"] == 1
+    assert "active_tick" not in net_mtp._qa_state
+    print("[quant_aware] Phase 6 frozen-trunk QA tick & immutable recompute pin PASSED")
+
+
 if __name__ == "__main__":
     run_timed([
         test_heuristic_sigma,

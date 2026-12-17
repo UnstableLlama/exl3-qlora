@@ -429,8 +429,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         export = bool(params.get("export_draft_conf"))
         if self.loaded_tp:
-            state = self.tp_producer.send(state)
-            ids, conf = self.tp_dispatch_lm_head_argmax((state, {}), return_max = True)
+            ids, conf = self.tp_dispatch_lm_head_argmax(state, return_max = True)
             if export:
                 params["draft_conf"] = conf
             return ids
@@ -489,11 +488,25 @@ class Model(Model_TPMixin, Model_LSMixin):
             return y
 
 
+    def _shutdown_idle_moe_cpu_host(self):
+        hosts = getattr(self.config, "moe_cpu_hosts", None)
+        if not hosts:
+            return
+        comp = getattr(self, "component", "text")
+        host = hosts.get(comp)
+        if host is not None and host.live_layers == 0:
+            try:
+                host.shutdown()
+            finally:
+                hosts.pop(comp, None)
+
+
     def unload(self):
         if self.pipeline is not None:
             self.pipeline.flush()
         for module in self.modules:
             module.unload()
+        self._shutdown_idle_moe_cpu_host()
         # The loader's open slab blocks must not outlive the tensors sliced from them
         self.config.stc.release_arena()
         self.active_devices = []
@@ -661,20 +674,6 @@ class Model(Model_TPMixin, Model_LSMixin):
         if freeze:
             gc.freeze()
         try:
-            # Route CPU-offloaded MoE layers to this component's own worker and budget (an MTP head
-            # shares the config but loads after the main model's worker has already started)
-            self.config.infer_params.moe_cpu_component = getattr(self, "component", "text")
-
-            # CPU-offloaded experts: start the worker process now, so its own startup (the
-            # interpreter, torch, the checkpoint index) overlaps the first modules' loading
-            # instead of holding up the first offloaded layer. It idles if no layer ends up
-            # offloaded; unload shuts it down either way
-            from ..modules.block_sparse_mlp_cpu import cpu_budget
-            cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
-            if cpu_layers or cpu_split:
-                from .moe_cpu_host import MoeCpuHost
-                MoeCpuHost.for_config(self.config)._spawn()
-
             assert not (bool(reserve_per_device) and bool(use_per_device)), \
                 "Cannot specify both memory usage and memory reserve."
 
@@ -682,12 +681,35 @@ class Model(Model_TPMixin, Model_LSMixin):
             assert max_output_size >= 1, "max_output_size must be positive"
             assert max_output_factor >= 1, "max_output_factor must be positive"
 
-            # Load to single device
             if device is not None:
+                device = torch.device(device)
                 assert not bool(reserve_per_device) and not bool(use_per_device), \
                     "Cannot specify reserve_per_device or use_per_device when loading to single device."
                 assert not tensor_p, \
                     "Cannot use tensor_p when loading to single device."
+
+            # Route CPU-offloaded MoE layers to this component's own worker and budget (an MTP head
+            # shares the config but loads after the main model's worker has already started)
+            self.config.infer_params.moe_cpu_component = getattr(self, "component", "text")
+
+            # CPU-offloaded experts: start the worker process now, so its own startup (the
+            # interpreter, torch, the checkpoint index) overlaps the first modules' loading
+            # instead of holding up the first offloaded layer. Skip components and load modes
+            # that cannot offload any layer; if all MoE layers still prove ineligible or the
+            # load aborts before any layer registers, the finally block shuts it down
+            from ..modules.block_sparse_mlp_cpu import BlockSparseMLP_CPU, cpu_budget
+            cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
+            if (
+                (cpu_layers or cpu_split)
+                and not tensor_p
+                and (device is None or torch.device(device).type == "cuda")
+                and any(isinstance(m, BlockSparseMLP_CPU) for m in self)
+            ):
+                from .moe_cpu_host import MoeCpuHost
+                MoeCpuHost.for_config(self.config)._spawn()
+
+            # Load to single device
+            if device is not None:
                 self._load_single(progressbar, device, self.config, self.modules, verbose, attached)
                 self.output_device = self.modules[-1].device
 
@@ -727,6 +749,11 @@ class Model(Model_TPMixin, Model_LSMixin):
 
                 # Split load
                 if not tensor_p:
+                    verifier_fn = getattr(draft_model, "verifier_params_for", None) if draft_model else None
+                    verifier_params = (
+                        verifier_fn(self) if verifier_fn is not None
+                        else (draft_model.draft_verifier_params if draft_model else {})
+                    )
                     yield from self._load_autosplit(
                         progressbar,
                         reserve_per_device,
@@ -743,9 +770,10 @@ class Model(Model_TPMixin, Model_LSMixin):
                         max_batch_size,
                         self.cache_weakrefs,
                         autosplit_no_forward,
-                        draft_model.draft_verifier_params.get("export_state_layers") if draft_model else None,
+                        verifier_params.get("export_state_layers"),
                         attached,
                         attn_device,
+                        verifier_params.get("export_state_norm_keys"),
                     )
                     self.output_device = self.modules[-1].device
 
@@ -815,6 +843,7 @@ class Model(Model_TPMixin, Model_LSMixin):
                 draft_model.output_device = draft_model.modules[-1].device
                 draft_model._mark_caches_initialized()
         finally:
+            self._shutdown_idle_moe_cpu_host()
             if freeze:
                 gc.unfreeze()
 

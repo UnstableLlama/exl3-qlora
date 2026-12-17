@@ -5,7 +5,7 @@ import os
 import torch
 import torch.nn.functional as F
 from .module import Module
-from .linear import Linear, has_runtime_lora
+from .linear import Linear, has_runtime_lora, lora_epoch
 from .rmsnorm import RMSNorm
 from .ngram_embedding import NGramEmbedding
 from .row_table import PREFETCH_MIN_TOKENS
@@ -51,6 +51,11 @@ class PLELayerState:
     the dilated-conv state (trailing normed gated values) and the carried token-id context for
     the n-gram hashing (eos-filled at sequence start).
     """
+
+    # The window shifts in place, so only the tokens a pass parked in its trailing history columns
+    # can be undone. A job-level state sharing this cache with position-derived layer states (V4.1
+    # on the DSA cache) must not offer in-place rollback beyond them -- see DSV4State
+    rollback_needs_history = True
 
     def __init__(
         self,
@@ -329,6 +334,8 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._lora_epoch = -1
+        self._lora_any = False
 
     @override
     def load(self, device: torch.device, **kwargs):
@@ -357,6 +364,8 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._lora_epoch = -1
+        self._lora_any = False
         self.branch_scales = None
 
     @override
@@ -538,8 +547,11 @@ class PLELayer(Module):
             emb = self.head_norm.forward(emb.view(bsz, seq, heads, -1), params, out_dtype = torch.half).flatten(-2)
         # The fused ext paths read the projection weights directly, so an adapter in the
         # projections' runtime LoRA slots (a trained --targets ple_key_proj / ple_value_proj) takes
-        # the op-by-op reference, whose Linear.forward applies it
-        adapted = has_runtime_lora(self.key_proj, self.value_proj, self.kv_proj)
+        # the op-by-op reference, whose Linear.forward applies it (epoch-cached)
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_epoch = lora_epoch.value
+            self._lora_any = has_runtime_lora(self.key_proj, self.value_proj, self.kv_proj)
+        adapted = self._lora_any
         if self.key_proj is not None and self.conv_kernel_size and not adapted \
                 and self.key_proj.quant_type == "fp16" and self.value_proj.quant_type == "fp16" \
                 and streams.dtype == torch.float and streams.is_contiguous() \

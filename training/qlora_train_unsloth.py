@@ -734,10 +734,18 @@ def _run_main():
             step_sup += int((ll != -100).sum())
             step_tot += int(aa.sum())
         if ddp:
-            for p in params:
-                if p.grad is not None:
-                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-                    p.grad /= world_size
+            # Global per-param usage bitmap (R2-07/R2-08): avoid NCCL mismatch on
+            # partially-routed MoE experts while keeping globally-unused experts grad=None.
+            used = torch.tensor([1 if p.grad is not None else 0 for p in params],
+                                dtype=torch.int32, device=device)
+            dist.all_reduce(used, op=dist.ReduceOp.MAX)
+            for p, u in zip(params, used.tolist()):
+                if not u:
+                    continue
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                p.grad /= world_size
         gnorm = torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm
                                                or float("inf")).item()
         opt.step()
@@ -775,7 +783,13 @@ def _run_main():
                 if v2 is not None:
                     parts.append(f"{eval2_label} {v2:.4f}")
                 print(f"    [eval] step {step}: " + " | ".join(parts))
-            if vl is not None and vl < best_val:
+            is_new_best = vl is not None and vl < best_val
+            if ddp:
+                bf = torch.tensor([1 if (is_main and is_new_best) else 0],
+                                  dtype=torch.int32, device=device)
+                dist.broadcast(bf, src=0)
+                is_new_best = bool(bf.item())
+            if is_new_best:
                 best_val = vl
                 best_val_step = step
                 if args.save_best:

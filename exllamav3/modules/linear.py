@@ -923,7 +923,8 @@ class Linear(Module):
 
         if self.pre_scale != 1.0:
             x *= self.pre_scale
-        if self.softcap != 0.0:
+        # head_raw_logits: a drafter that applies its own softcap rule to the head's output (DFlash2)
+        if self.softcap != 0.0 and not (params and params.get("head_raw_logits")):
             ext.softcap(x, x, self.softcap)
         if self.post_scale != 1.0:
             x *= self.post_scale
@@ -964,11 +965,13 @@ class Linear(Module):
             k_w, n_w = self.inner.weight.shape
         else:
             k_w, n_w = self.in_features, self.out_features
+        dev = torch.device(self.device) if self.device is not None else None
         ok = (
             bool(pairs) and bc is not None and _lora_graph_enable and self.lora_full_weight is None and
             all(
                 a.dtype == torch.half and b.dtype == torch.half and
                 a.dim() == 2 and b.dim() == 2 and
+                (dev is None or (a.device == dev and b.device == dev)) and
                 a.shape[1] == k_w and a.shape[0] == b.shape[0] and b.shape[1] == n_w
                 for a, b in pairs
             )
@@ -991,20 +994,28 @@ class Linear(Module):
     def apply_lora(self, lora_input: torch.Tensor, x: torch.Tensor):
         flat = lora_input.view(-1, lora_input.shape[-1])
         xf = x.view(-1, x.shape[-1])
+        k_in = flat.shape[1]
+        n_out = xf.shape[1]
         for lora, a in self.lora_a_tensors.items():
             b = self.lora_b_tensors.get(lora)
             if b is not None:
-                if flat.dtype == a.dtype and xf.dtype == b.dtype:
+                # Handle padded adapter weights over trimmed outputs (trim_padded_out) or
+                # unpadded inputs cleanly without copying in the aligned common case
+                a_ = a if a.shape[1] == k_in else a[:, :k_in]
+                f_ = flat if a.shape[1] >= k_in else flat[:, :a.shape[1]]
+                b_ = b if b.shape[1] == n_out else b[:, :n_out]
+                x_ = xf if b.shape[1] >= n_out else xf[:, :b.shape[1]]
+                if f_.dtype == a_.dtype and x_.dtype == b_.dtype:
                     # Fused in-place accumulate: x += (x @ a.T) @ b, no
                     # materialized delta or dtype-cast kernels (a is stored
                     # [r, in]; the transposed view is free). This runs per
                     # adapted Linear on every decode step, so launch count
                     # matters more than anything else here.
-                    xf.addmm_(flat @ a.T, b)
+                    x_.addmm_(f_ @ a_.T, b_)
                 else:
-                    lora_in = flat.to(a.dtype)
-                    delta = lora_in @ a.T @ b
-                    xf += delta.to(xf.dtype)
+                    lora_in = f_.to(a_.dtype)
+                    delta = lora_in @ a_.T @ b_
+                    x_ += delta.to(x_.dtype)
 
 
     def quant_format_id(self):

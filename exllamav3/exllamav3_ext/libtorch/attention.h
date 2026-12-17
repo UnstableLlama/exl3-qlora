@@ -111,6 +111,7 @@ struct BC_Attention
     int qkv_num_src = 0;
     int qkv_n_div = 0;           // slices of unequal width: a width dividing all of them
     bool qkv_has_rel = false;    // the relative-state projection rides in the bundle (target 4)
+    bool qkv_has_qsa = false;    // the QSA indexer qk projection rides in the bundle (target 5)
 
     // Head norms, fused into the RoPE kernel
     c10::optional<at::Tensor> q_norm;
@@ -160,6 +161,22 @@ struct BC_Attention
     int qsa_cr = 0;              // compress ratio P (tokens per block)
     at::Tensor qsa_raw_plane;    // flat (pages * page_size, D_i) fp16
     at::Tensor qsa_pool_plane;   // flat (pages * page_size / P, D_i) fp16
+
+    // VRAM block cache of an offloaded QSA layer (set_hot): cache_k / cache_v (and scales) alias
+    // host memory; attention kernels read the VRAM hot pool (page_size = compress_ratio) through
+    // hot_vbt rebuilt each step by claim / fill / map (qsa_hot.py)
+    bool hot = false;
+    at::Tensor hot_k;
+    at::Tensor hot_v;
+    c10::optional<at::Tensor> hot_k_scales;
+    c10::optional<at::Tensor> hot_v_scales;
+    at::Tensor hot_slot_of;
+    at::Tensor hot_owner;
+    at::Tensor hot_stamp;
+    at::Tensor hot_claim;
+    at::Tensor hot_state;
+    at::Tensor hot_misses;
+    at::Tensor hot_vbt;
 
     // Head clips (set_head_clip)
     bool clip = false;
@@ -230,10 +247,18 @@ struct BC_Attention
         at::Tensor qsa_arr;      // batched (bsz > 1): (2, MAX_BSZ) i32 per-job [q_pos0, T_pool]
         std::shared_ptr<TritonKernel> k_qsa_stage, k_qsa_raw_append, k_qsa_pool_update,
             k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine;
+        bool qsa_fused_prep = false;
+        int qsa_prep_gy = 0;
         int qsa_fewq_gy = 0;
         int qsa_splits = 0;
         int qsa_split_len = 0;
         int qsa_programs = 0;
+
+        // Hot block cache stages (hot == true)
+        std::shared_ptr<TritonKernel> k_hot_claim, k_hot_fill, k_hot_map;
+        int hot_gx = 0;
+        int hot_gy = 0;
+        int hot_fill_programs = 0;
 
         // Inkling2-family statics (configure_slot_extras)
         at::Tensor kvc;          // (2, R, kvh * hd) K/V after their convolutions (k4 / v4 then view these)
@@ -321,6 +346,21 @@ struct BC_Attention
         int compress_ratio,
         at::Tensor raw_plane,
         at::Tensor pool_plane
+    );
+
+    void set_hot
+    (
+        at::Tensor hot_k,
+        at::Tensor hot_v,
+        c10::optional<at::Tensor> hot_k_scales,
+        c10::optional<at::Tensor> hot_v_scales,
+        at::Tensor slot_of,
+        at::Tensor owner,
+        at::Tensor stamp,
+        at::Tensor claim,
+        at::Tensor state,
+        at::Tensor misses,
+        at::Tensor vbt
     );
 
     void set_head_clip
@@ -411,6 +451,19 @@ struct BC_Attention
         c10::optional<at::Tensor> dsa_arr = c10::nullopt
     );
 
+    void configure_slot_hot
+    (
+        int bsz,
+        int q_len,
+        int regime,
+        std::shared_ptr<TritonKernel> k_claim,
+        std::shared_ptr<TritonKernel> k_fill,
+        std::shared_ptr<TritonKernel> k_map,
+        int gx,
+        int gy,
+        int fill_programs
+    );
+
     // Attaches the Inkling2-family statics to an already-configured slot, each for its armed stage group
     void configure_slot_extras
     (
@@ -468,6 +521,16 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_state,
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
+        Graph* graph
+    );
+
+    void hot_stages
+    (
+        Slot& s,
+        const at::Tensor& cache_seqlens,
+        const at::Tensor& block_table,
+        void* pool_idx,
+        cudaStream_t stream,
         Graph* graph
     );
 

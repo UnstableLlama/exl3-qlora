@@ -837,7 +837,13 @@ class SlidingAttention(Module):
         self._lora_qkvg = has_runtime_lora(self.q_proj, self.k_proj, self.v_proj, self.g_proj)
         self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
         self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
-        self._lora_bc = lora_graphed(self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj)
+        self._lora_bc = (
+            lora_graphed(
+                self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
+                getattr(self.rel_bias, "proj", None),
+            ) and
+            not has_runtime_lora(self.sink_proj)
+        )
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         if isinstance(x, tuple):

@@ -300,6 +300,9 @@ def sample_completions_exact(
                 softcap = getattr(net, "final_softcap", 0.0)
                 if softcap:
                     logits = softcap * torch.tanh(logits / softcap)
+                v_lim = net.logical_vocab_size() if hasattr(net, "logical_vocab_size") else None
+                if v_lim is not None and v_lim < logits.shape[-1]:
+                    logits = logits[:, :v_lim]
                 logits = apply_sampling_filters(logits, temperature, top_k, top_p)
                 nxt = torch.multinomial(logits.softmax(dim=-1), 1,
                                         generator=generator).squeeze(-1).to(device)

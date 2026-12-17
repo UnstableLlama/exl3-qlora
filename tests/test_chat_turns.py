@@ -310,6 +310,99 @@ def test_encode_completion():
     print("encode_completion: OK")
 
 
+def test_phase3_data_and_packing_invariants():
+    """R2-06/R3-01,02 (batch iterators), R3-03 (text-only content parts & vision
+    cache keys), R3-07 (span markers + uppercase), R3-09 (packed n_real attn)."""
+    import pytest, re, random, torch
+
+    # R3-03: extract_turns flattens text-only content-parts lists cleanly
+    turns = ct.extract_turns([
+        {"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "text", "text": "world"}]},
+        {"role": "assistant", "content": "hi"},
+    ])
+    assert turns == [{"role": "user", "content": "hello world"}, {"role": "assistant", "content": "hi"}]
+
+    # Extract pure helpers from qlora_train_native.py without importing CUDA exllamav3
+    src = open(os.path.join(_ROOT, "training", "qlora_train_native.py")).read()
+    ns = {"random": random, "re": re, "torch": torch}
+    for start_tok, end_tok in [
+        ("_SPAN_MARKER_TAG_RE = ", "def _build_multi_turn_example("),
+        ("def pack_examples(", "def default_stop_conditions("),
+    ]:
+        lo, hi = src.index(start_tok), src.index(end_tok)
+        exec(src[lo:hi], ns)
+
+    # R2-06 / R3-01,02: fail fast on undersized dataset, advancing RNG, no dropped tails, no wrap duplicates
+    with pytest.raises(ValueError):
+        ns["make_batch_iterator"]([0, 1], batch_size=4)
+    it = ns["make_batch_iterator"](list(range(5)), batch_size=3, seed=7)
+    seen = []
+    for _ in range(10):
+        b = next(it)
+        assert len(b) == 3 and len(set(b)) == 3, f"duplicate or short batch: {b}"
+        seen.extend(b)
+    # 30 items drawn across 5 examples -> every example appears exactly 6 times!
+    assert all(seen.count(i) == 6 for i in range(5)), f"uneven counts: {seen}"
+    # DDP balance equalizes shard lengths and fails fast when < world_size * batch
+    with pytest.raises(ValueError):
+        ns["balance_for_ddp"]([0, 1, 2], world_size=2, batch_size=2)
+    bal = ns["balance_for_ddp"](list(range(5)), world_size=2, batch_size=2)
+    assert len(bal) == 6 and len(bal[0::2]) == len(bal[1::2]) == 3
+
+    # R3-07: uppercase preserves lowercase <unmask>/<mask> tags
+    up = ns["_upper_preserving_span_markers"]("say <unmask>hello</unmask> <mask>world</mask>", "both")
+    assert up == "SAY <unmask>HELLO</unmask> <mask>WORLD</mask>"
+
+    # R3-09 / R2-29: packed blocks track n_real so trailing pads get attn == 0
+    ex_list = [{"input_ids": [1, 2, 3], "labels": [-100, 2, 3]},
+               {"input_ids": [4, 5], "labels": [-100, 5]}]
+    blocks = ns["pack_examples"](ex_list, seq_len=8, pad_id=0, algo="bfd")
+    assert len(blocks) == 1 and blocks[0]["n_real"] == 5
+    _, _, attn, _, _ = ns["collate"](blocks, pad_id=0)
+    assert attn[0].tolist() == [1, 1, 1, 1, 1, 0, 0, 0]
+
+    # R3-03: vision cache key isolation across splits and inline digests
+    # Stub exllamav3.training.vision directly so top-level exllamav3 C++ extension never loads
+    import importlib.util as _ilu, types as _types
+    saved_mods = {k: sys.modules.get(k) for k in ("exllamav3", "exllamav3.training", "exllamav3.training.vision")}
+    try:
+        v_stub = _types.ModuleType("exllamav3.training.vision")
+        v_stub.IMAGE_SLOT = -1
+        v_stub.ImageFeatures = object
+        v_stub.build_mm_batch = lambda *a, **kw: None
+        v_stub.mrope_position_ids = lambda *a, **kw: None
+        if "exllamav3" not in sys.modules:
+            sys.modules["exllamav3"] = _types.ModuleType("exllamav3")
+        if "exllamav3.training" not in sys.modules:
+            sys.modules["exllamav3.training"] = _types.ModuleType("exllamav3.training")
+        sys.modules["exllamav3.training.vision"] = v_stub
+        spec = _ilu.spec_from_file_location("vd_test", os.path.join(_ROOT, "training", "vision_data.py"))
+        vmod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(vmod)
+    finally:
+        for k, prev in saved_mods.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+    vd = vmod.VisionData(encoder=None, tokenizer=None, placeholder_id=0, mrope=False)
+    ds_a = [{"messages": [{"role": "user", "content": [{"type": "image", "image": b"AAA"}]}]}]
+    ds_b = [{"messages": [{"role": "user", "content": [{"type": "image", "image": b"BBB"}]}]}]
+    ra = vd.resolver("ds", ds_a, split="train")
+    rb = vd.resolver("ds", ds_b, split="val")
+    _, refs_a = vd.prepare(ra, ds_a[0], 0, ds_a[0]["messages"])
+    _, refs_b = vd.prepare(rb, ds_b[0], 0, ds_b[0]["messages"])
+    assert refs_a[0].key != refs_b[0].key
+    # Inline objects (row_fetch=None) hash by content, never collide
+    _, r_in1 = vd.flatten([{"role": "user", "content": [{"type": "image", "image": b"IMG1"}]}])
+    _, r_in2 = vd.flatten([{"role": "user", "content": [{"type": "image", "image": b"IMG2"}]}])
+    assert r_in1[0].key != r_in2[0].key
+    # Text-only content-parts list flattened with refs=[]
+    flat_msgs, refs_txt = vd.prepare(ra, {}, 0, [{"role": "user", "content": [{"type": "text", "text": "only text"}]}])
+    assert refs_txt == [] and flat_msgs[0]["content"] == "only text"
+    print("phase 3 data, packing & vision invariants: OK")
+
+
 if __name__ == "__main__":
     test_extract_turns()
     test_single_turn_shape()
