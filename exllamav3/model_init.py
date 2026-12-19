@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from . import Model, Config, Cache, Tokenizer
+from .model.lora import LoRA
 from .loader import SafetensorsCollection, VariantSafetensorsCollection
 import torch
 from .cache import CacheLayer_fp16, CacheLayer_quant
@@ -89,6 +90,8 @@ def add_args(
     parser.add_argument("-nw", "--no_warmup", action = "store_true", help = "Skip the post-load warmup (kernel compilation, GEMM autotuning and graph workspaces are then paid on the first requests instead)")
 
     parser.add_argument("-layer_map", "--layer_map", type = str, help = "RYS layer map as a list of ints or (inclusive) ranges, example: 0..15,11..31 (repeats layers 11 through 15 once)", default = None)
+    parser.add_argument("-lora", "--lora", action = "append", default = None, help = "Path to PEFT LoRA adapter directory (may be specified multiple times to stack adapters; layer-split mode only)")
+    parser.add_argument("-lora_scale", "--lora_scale", type = float, default = 1.0, help = "Additional scaling factor applied to --lora adapter(s) on top of alpha/r (default: 1.0)")
 
 
     if add_sampling_args:
@@ -119,7 +122,7 @@ def add_args(
     if cache:
         parser.add_argument("-cs", "--cache_size", type = int, help = f"Total cache size in tokens, default: {default_cache_size}", default = default_cache_size)
         parser.add_argument("-cq", "--cache_quant", type = str, help = "Use quantized cache. Specify either kv_bits or k_bits,v_bits pair")
-        parser.add_argument("-csl", "--cache_sysmem_layers", type = int, help = "Offload the K/V pools of the first N eligible sparse attention layers (QSA, DSA CSA) to pinned system RAM (0 = disabled, default; large value e.g. 999 or -1 = all eligible layers)", default = None)
+        parser.add_argument("-csl", "--cache_sysmem_layers", type = int, help = "Offload the K/V pools of the first N eligible sparse attention layers (QSA, DSA CSA, sparse MLA) to pinned system RAM (0 = disabled, default; large value e.g. 999 or -1 = all eligible layers)", default = None)
         parser.add_argument("-rs32", "--recurrent_state_fp32", action = "store_true", help = "Store the recurrent state of GatedDeltaNet/KDA layers in fp32 instead of the default fp16 (twice the state pool and checkpoints; the scans compute in fp32 either way). Mamba2 layers always use fp32")
         parser.add_argument("-cca", "--cache_compand_a", type = float, help = "Compand a value for simulated cache, default: 0.0", default = 0.0)
         parser.add_argument("-ccs", "--cpu_cache_size", type = float, help = f"CPU second-tier cache size, in GB, default: {default_cpu_cache_size}", default = default_cpu_cache_size)
@@ -136,7 +139,7 @@ def add_args(
         parser.add_argument("-ngram_corpus", "--ngram_corpus", type = str, help = "Frozen SAM corpus file for n-gram drafting (requires --ngram_match_min > 0)", default = None)
         parser.add_argument("-dds", "--dynamic_draft", action = "store_true", help = "Dynamically adapt draft length to acceptance rate (num_draft_tokens acts as ceiling)")
         parser.add_argument("-sdh", "--sparse_draft_head", type = int, default = 0, help = "Draft through a dynamic sparse LM head of this many vocabulary columns (MTP/DFlash drafting; 0 = full head)")
-        parser.add_argument("-dc", "--draft_confidence", type = float, help = "Confidence target for dynamic draft truncation (default: 0.25 for block drafters, 0.4 for sequential drafters)", default = None)
+        parser.add_argument("-dc", "--draft_confidence", type = float, help = "Confidence target for dynamic draft truncation (default: 0.25 for block/MTP drafters, 0.4 for standalone sequential draft models)", default = None)
         parser.add_argument("-dmcl", "--draft_moe_cpu_layers", type = int, help = "Experimental: like --moe_cpu_offload, but for the draft model (or MTP head)", default = 0)
         parser.add_argument("-dmcs", "--draft_moe_cpu_split", type = int, help = "Experimental: like --moe_cpu_split, but for the draft model (or MTP head), counted against its own number of routed experts per layer. Mutually exclusive with --draft_moe_cpu_layers", default = 0)
 
@@ -298,11 +301,13 @@ def init(
     ) if draft_model_dir else None
 
     # Cache
+    solospec_extra = 1 if (draft_model and draft_model.caps.get("solospec_draft")) else 0
+    ndt_arg = vars(args).get("num_draft_tokens") or 0
     max_history = max(
         min_draft_len or 0,
-        draft_model.caps.get("default_draft_size", 4) if draft_model else 0,
-        vars(args).get("num_draft_tokens") or 0,
-        4 if (vars(args).get("ngram_match_min") and not vars(args).get("num_draft_tokens")) else 0,
+        (draft_model.caps.get("default_draft_size", 4) + solospec_extra) if draft_model else 0,
+        (ndt_arg + solospec_extra) if ndt_arg else 0,
+        4 if (vars(args).get("ngram_match_min") and not ndt_arg) else 0,
         vars(args).get("hybrid_draft_tokens") or 0,
     )
     if "cache_size" in vars(args):
@@ -405,6 +410,10 @@ def init(
         printp(not quiet, f" -- Loading {draft_model_dir} with the target model")
     elif draft_model_dir:
         printp(not quiet, f" -- Loading {draft_model_dir}")
+        before_res = (
+            [torch.cuda.memory_reserved(i) for i in range(torch.cuda.device_count())]
+            if split is not None else None
+        )
         draft_model.load(
             use_per_device = split,
             progressbar = progress,
@@ -414,6 +423,16 @@ def init(
             max_chunk_size = args.chunk_size,
             **kwargs
         )
+        if split is not None:
+            # Subtract what the draft model already holds on each device so -gs budgets the
+            # combined draft + target footprint (set_memory_fraction_use adds current reserved
+            # memory on top of each load's budget)
+            torch.cuda.empty_cache()
+            split = [
+                max(0.0, s - max(0, torch.cuda.memory_reserved(i) - before_res[i]) / (1024 ** 3))
+                if s > 0 and i < len(before_res) else s
+                for i, s in enumerate(split)
+            ]
 
     # Load model
     printp(not quiet, f" -- Loading {args.model_dir}")
@@ -432,6 +451,16 @@ def init(
         draft_model = draft_model,
         **kwargs
     )
+
+    # Load LoRA adapter(s) before warmup so warmup allocates LoRA scratch and captures adapted graphs
+    lora_dirs = getattr(args, "lora", None)
+    if lora_dirs:
+        if isinstance(lora_dirs, str):
+            lora_dirs = [lora_dirs]
+        lora_scale = getattr(args, "lora_scale", 1.0)
+        for lora_dir in lora_dirs:
+            printp(not quiet, f" -- Loading LoRA: {lora_dir}")
+            LoRA.from_directory(model, lora_dir, lora_scaling = lora_scale)
 
     # Warmup (before any generator is attached to the cache)
     if not getattr(args, "no_warmup", False):

@@ -7,6 +7,7 @@ from ..constants import PAGE_SIZE
 import numpy as np
 from .pagetable import Sequence, cache_salt_hash, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
 from .filter import Filter
+import math
 import random
 import time
 from ..ext import exllamav3_ext as ext
@@ -102,7 +103,8 @@ class Job:
             In the event that the job is too large to fit in the cache at any given moment but there are
             smaller jobs pending that would fit, those smaller jobs are started instead. This number
             specifies the maximum number of times a job can be skipped over in favor of a smaller job before it
-            stalls the queue. After this, the job is guaranteed to be the next job started.
+            stalls the queue. After this, the job is guaranteed to be the next job started. None allows
+            unlimited skips.
 
         :param sampler:
             Sampler
@@ -1333,6 +1335,7 @@ class Job:
             input_ids = new_input,
             max_new_tokens = self.max_new_tokens - last_completed_tokens,
             min_new_tokens = max(self.min_new_tokens - last_completed_tokens, 0),
+            max_skips = self.max_skips,
             sampler = self.sampler,
             decode_special_tokens = self.decode_special_tokens,
             return_top_tokens = self.return_top_tokens,
@@ -1631,12 +1634,15 @@ class Job:
                 if self.generator.mtp_draft and prefill_end == len(seq.sequence_ids) - 1:
                     best_match = min(best_match, prefill_ids.shape[-1] - 1)
 
+                if best_match_page:
+                    caches = [c for c in (self.generator.cache, self.generator.draft_cache) if c is not None]
+                    best_match -= best_match % math.lcm(*(c.copy_align() for c in caches))
+
                 if best_match_page and best_match > 1:
                     # The page may be another job's, with its chunk still in flight
                     self.pipeline_flush()
                     page = seq.allocated_pages[p0]
-                    for c in [self.generator.cache] if not self.generator.draft_model else \
-                            [self.generator.cache, self.generator.draft_cache]:
+                    for c in caches:
                         c.copy_page(
                             c,
                             best_match_page.page_index,
@@ -1845,6 +1851,8 @@ class Job:
         prefill_ids may run past prefill_end (atomic multimodal prefill), in which case the draft side's recurrent
         state is brought back to prefill_end afterwards, as prefill does for the target side.
         """
+        if self.generator.solospec_draft:
+            return
         if self.generator.dflash_draft:
             self.generator.draft_model.update_kv_from_target(
                 target_hidden = params.get("export_states"),
@@ -1858,6 +1866,10 @@ class Job:
             )
         elif self.generator.draft_model:
             if self.generator.mtp_draft:
+                # After the first decode this is a recurrent target replay. A private MTP cache
+                # isn't recurrent: its prefix is intact, including the input to retry.
+                if self.time_first_token is not None and not self.generator.draft_model.caps.get("draft_uses_target_cache"):
+                    return
                 target_hidden = params.get("export_states")[-1]
                 self.mtp_last_aux = [s[:, -1:].clone() for s in params["export_states"][:-1]]
                 carry_hidden = seq.mtp_carry_hidden

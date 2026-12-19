@@ -547,12 +547,13 @@ class MLAttention(Module):
 
 
     def _lora_refresh(self):
-        # Runtime LoRA on any projection the decode graph binds (see forward), recomputed only
-        # when an adapter was attached or detached (lora_epoch)
+        # Runtime LoRA on any projection the decode graph binds, recomputed on lora_epoch
         self._lora_epoch = lora_epoch.value
-        self._lora_any = has_runtime_lora(self.q_proj, self.q_a_proj,
-                                          self.kv_a_proj_with_mqa, self.o_proj,
-                                          self.idx_wq_b, self.idx_wk, self.idx_weights)
+        self._lora_any = has_runtime_lora(
+            self.q_proj, self.q_a_proj, self.kv_a_proj_with_mqa, self.o_proj,
+            self.idx_wq_b, self.idx_wk, self.idx_weights,
+            self.head_gate, self.out_gate,
+        )
 
     @override
     def forward(
@@ -570,6 +571,7 @@ class MLAttention(Module):
 
         if self._lora_epoch != lora_epoch.value:
             self._lora_refresh()
+
         bsz, seqlen, _ = x.shape
         # The gates act per head, so they need every head on this device. Under TP the layer runs whole on one rank
         # (allocation max_devices = 1) and the result is broadcast from it (tp_owner)
@@ -1007,7 +1009,7 @@ class MLAttention(Module):
     def _attend(self, x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
                 append, qc = None, host_seqlens = None, idx_layer = None,
                 pos_override = None, pre_dsa_indices = None, sub_chunked = False,
-                out_sel_sink = None, ring = None):
+                out_sel_sink = None, ring = None, stage_host: bool = False):
         """Projections, absorption, attention and o_proj, shared by the cached and cache-less
         paths. `append` writes the new latent/rope rows into the supplied page tensors.
         `idx_layer` is the cache layer holding the paged indexer-key plane (full-indexer layers
@@ -1113,6 +1115,7 @@ class MLAttention(Module):
         # A selection the graph path already made for this step (it declined after the module
         # had updated the indexer planes) is taken as it is
         pre = params.pop("mla_selection", None)
+        params.pop("mla_shared_history", None)
         k_len = 0
         if pre is not None:
             indices, k_len = pre
@@ -1140,6 +1143,7 @@ class MLAttention(Module):
             o_lat = self._attend_sparse(
                 q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, indices, qc,
                 pool_len = max(host_seqlens) + seqlen, k_len = k_len,
+                stage_host = stage_host,
             )
             del q_lat, q_pe
             o = mla_unfold(o_lat, self.w_uv_flat, self.v_head_dim)
@@ -1149,6 +1153,24 @@ class MLAttention(Module):
 
         if use_mha:
             return self._mha_form(q, q_pe, ckv_cache, kpe_cache, block_table, host_seqlens, bsz, seqlen, qc, params)
+
+        if stage_host and seqlen > 1:
+            # Dense absorbed sysmem path with multiple query rows: stage active pages once in VRAM
+            # so split/tiled attention kernels do not re-read pinned host memory over PCIe
+            if host_seqlens is None:
+                host_seqlens = _host_seqlens(params, cache_seqlens)
+            page_size = ckv_cache.shape[1]
+            max_pages = max(1, (max(host_seqlens) + seqlen + page_size - 1) // page_size)
+            bt_act = block_table[:, :max_pages]
+            uniq_p, inv = torch.unique(bt_act.reshape(-1), return_inverse = True)
+            uniq_p_l = uniq_p.clamp_min(0).long()
+            ckv_cache = ckv_cache.index_select(0, uniq_p_l)
+            if self.qk_rope_head_dim > 0:
+                kpe_cache = kpe_cache.index_select(0, uniq_p_l)
+            if qc is not None:
+                qc = (qc[0].index_select(0, uniq_p_l), qc[1])
+            block_table = torch.zeros_like(block_table)
+            block_table[:, :max_pages] = inv.view_as(bt_act)
 
         kernel = mla_attn_triton_decode if seqlen <= MAX_DECODE_QLEN else mla_attn_triton_prefill
         extra = {}
@@ -1325,7 +1347,8 @@ class MLAttention(Module):
 
 
     def _attend_sparse(self, q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache,
-                       block_table, indices, qc, pool_len = 0, k_len = 0):
+                       block_table, indices, qc, pool_len = 0, k_len = 0,
+                       stage_host: bool = False):
         """Gathered attention over the top-k selected latent rows, returning the head-major latent
         output (H, R, D_c) for the caller's unfold (V3.2-on-MLA form of
         dsa_attn: no window, no sinks, V is the latent). The chunk's own rows are already in
@@ -1354,6 +1377,7 @@ class MLAttention(Module):
             qc = qc,   # packed latent pages read online (scales, bits), or staged for prefill
             pool_len = pool_len,   # entries the selection can reference (context, not pool)
             sinks = self.sinks,
+            stage_host = stage_host,
         )
         return o_lat
 
@@ -1383,18 +1407,11 @@ class MLAttention(Module):
 
         # Graph-captured C++ path for the whole decode block (projections through o_proj as one
         # replayed CUDA graph). Falls back to the dispatch path for unsupported configurations,
-        # including per-step declines (missing shared selection).
-        # The graph binds the projections' base trellis (inner.bc) and never sees a runtime
-        # LoRA, so fall back to the dispatch path -- which routes through Linear.forward -- while
-        # one is loaded (_lora_refresh, recomputed when an adapter is attached or detached).
-        # q_a_proj/q_b_proj here are DeepSeek's architectural low-rank
-        # factorization, not adapters. NOTE: kv_b_proj is absorbed into w_uk_flat on every path,
-        # so an adapter on it is not applied at all -- not a training target. The DSA indexer
-        # projections (idx_wq_b/idx_wk/idx_weights) are likewise bound into the graph.
+        # including per-step declines (missing shared selection)
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
             params.get("causal", True) and params.get("inv_freq") is None and
-            not self._lora_any
+            not (self._lora_any and params.get("use_lora", True))
         ):
             y = self.bc_mla_step(x, params, layer, block_table, cache_seqlens)
             if y is not None:
@@ -1480,6 +1497,7 @@ class MLAttention(Module):
                     pre_dsa_indices = pre_dsa_sub,
                     sub_chunked = True,
                     out_sel_sink = sel_sink,
+                    stage_host = bool(getattr(layer, "sysmem", False)),
                 )
                 if out is None:
                     out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
@@ -1532,6 +1550,7 @@ class MLAttention(Module):
             qc = qc,
             host_seqlens = host_seqlens,
             idx_layer = layer if self.idx_plane_dim else None,
+            stage_host = bool(getattr(layer, "sysmem", False)),
         )
 
 
@@ -1539,7 +1558,7 @@ class MLAttention(Module):
         """Graph-captured decode block, or None when the module/cache-layer pair is not
         supported (caller falls back to the dispatch path). `selection` overrides the module's
         own (window rings)."""
-        if self._lora_any:
+        if self._lora_any and params.get("use_lora", True):
             return None
         key = ("bcm", id(layer))
         bcm = self.dispatch_cache.get(key)
@@ -1578,6 +1597,7 @@ class MLAttention(Module):
         y = bcm.step(x, params, cache_seqlens, block_table, position, positions, position_ids)
         if y is not None or selection is not None:
             params.pop("mla_selection", None)
+            params.pop("mla_shared_history", None)
         return y
 
 
@@ -1599,7 +1619,7 @@ class MLAttention(Module):
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
             params.get("causal", True) and params.get("inv_freq") is None and
-            not self._lora_any
+            not (self._lora_any and params.get("use_lora", True))
         ):
             # A decode step always fits the ring in one piece
             _, _, drops, keeps, ring_seqlens, sel = pieces[0]

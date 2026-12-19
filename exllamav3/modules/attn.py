@@ -724,7 +724,7 @@ class Attention(Module):
         # detached (lora_epoch): the sliced q/k/v bundle carries no adapter and the pairwise
         # bundles add the q/g and k/v deltas themselves (project_qkv); the graphed decode path
         # needs every adapter handed to the C++ linears (lora_graphed syncs them) and none on
-        # kv_proj (decode_flash_attn_nc)
+        # kv_proj / sink_proj
         self._lora_epoch = lora_epoch.value
         self._lora_qkvg = has_runtime_lora(self.q_proj, self.k_proj, self.v_proj, self.g_proj)
         self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
@@ -752,16 +752,14 @@ class Attention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
-        # The fused mgemm paths bypass Linear.forward, which is what applies a
-        # runtime LoRA. Rather than fall back to the (much slower) per-linear
-        # path, the low-rank delta is added onto the mgemm output below.
-        # MultiLinear is only built for bias/softcap/scale-free pairs, so the
-        # LoRA delta is the only epilogue Linear.forward would have applied.
-        # The sliced Q/K/V(/G) bundle (project_qkv_sliced) carries no such
-        # delta, so while a runtime LoRA is loaded decode takes the pairwise
-        # bundles below instead (same fused speed as before the bundle existed).
+        use_lora = params.get("use_lora", True)
+
+        # The fused mgemm paths bypass Linear.forward, which applies a runtime LoRA.
+        # The sliced Q/K/V(/G) bundle carries no LoRA epilogue, so while an adapter is
+        # active decode falls through to the pairwise bundles below, which add the delta
+        # onto their output directly.
         if (
-            self.multi_qkv is not None and bsz * q_len <= 32 and not self._lora_qkvg
+            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
         ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
@@ -813,10 +811,7 @@ class Attention(Module):
                 1, None, None)
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
-            if self._lora_qg:
-                # LoRA adapters are sized to the unpadded activation width, so
-                # strip the zero-extension the fused path added (no-op slice
-                # for aligned models)
+            if use_lora and self._lora_qg:
                 xf = x.view(bsz * q_len, -1)
                 if xf.shape[-1] != dim:
                     xf = xf[:, :dim].contiguous()
@@ -856,7 +851,7 @@ class Attention(Module):
                 1, None, None)
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
-            if self._lora_kv:
+            if use_lora and self._lora_kv:
                 xf = x.view(bsz * q_len, -1)
                 if xf.shape[-1] != dim:
                     xf = xf[:, :dim].contiguous()
@@ -1148,7 +1143,7 @@ class Attention(Module):
         return bca.step(
             x, cache_seqlens, block_table, position, positions, position_ids, inv_freq,
             causal = params.get("causal", True), host_seqlens = host_seqlens,
-            xk = xk, xv = xv, **extras
+            xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras
         )
 
 
@@ -1307,7 +1302,7 @@ class Attention(Module):
         if (
             _bc_attn_enable and non_causal_spans is None and
             (self.memt is None or params.get("memt_commit") is None) and
-            _bc_slot_ok(bsz, seqlen) and self._lora_bc
+            _bc_slot_ok(bsz, seqlen) and (self._lora_bc or not params.get("use_lora", True))
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
                                   host_seqlens = qsa_seqlens_cpu)

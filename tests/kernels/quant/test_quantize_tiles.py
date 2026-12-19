@@ -11,6 +11,8 @@ quantize_tiles (the Viterbi trellis quantizer) and ext.decode, for every K and c
   does not, both is rejected; the encoder and the stored marker follow the same selection
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -132,6 +134,61 @@ def test_quantize_lut_stream_reuse(device):
         assert torch.equal(idx, other_idx)
 
 
+@pytest.mark.parametrize("cb", CODEBOOKS, ids = CB_IDS)
+@pytest.mark.parametrize("K", range(1, 9))
+@torch.inference_mode()
+def test_grouped_integer(device, cb, K, monkeypatch):
+    """Compare ties, sentinel handling and partial waves with the original dense/generic defaults."""
+    if torch.version.hip:
+        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx1201":
+            pytest.skip("gfx1201 specialization")
+        ref_env = "0" if K == 6 or (K == 7 and cb[0] == 2) else "1"
+    else:
+        if torch.cuda.get_device_properties(device).major < 8:
+            pytest.skip("CUDA sm_80+ specialization")
+        ref_env = "0" if K == 6 else "1"
+    torch.manual_seed(867)
+    x = torch.randn((513, 256), device = device)
+    x[0] = 0
+    x[1:8].round_()
+    x[127:131, 128:] = x[127:131, :128]
+    x[-2] *= 1e-5
+    x[252] = float("nan")
+    x[253, 127] = float("inf")
+    x[254, 128] = float("nan")
+    x[255, 255] = -float("inf")
+    x[256] = 65504.0
+    params = args(K, cb[0])
+    try:
+        monkeypatch.setenv("EXL3_QT_OPTIMIZED", ref_env)
+        get_temp_buffers.cache_clear()
+        values, indices = quantize_tiles(x, params)
+        monkeypatch.delenv("EXL3_QT_OPTIMIZED")
+        get_temp_buffers.cache_clear()
+        other, ids = quantize_tiles(x, params)
+        assert torch.equal(values, other) and torch.equal(indices, ids)
+        for n in (1, 17, 32, 33, 64, 129):
+            subset, sub_ids = quantize_tiles(x[:n], params)
+            assert torch.equal(values[:n], subset) and torch.equal(indices[:n], sub_ids)
+
+        if cb[0] == 2:
+            # Use exactly one tile of history. A short-aligned view need not be word-aligned.
+            stride = 4096 if K <= 3 else 2048 if K == 4 else 65536 >> K
+            pad = 4 if K == 1 else 2
+            buf = torch.full((256 * stride + 2 * pad,), 0xA5, dtype = torch.uint8, device = device)
+            history = buf[pad:-pad]
+            costs = torch.empty(1, dtype = torch.half, device = device)
+            y = torch.empty_like(x[:33])
+            idx = torch.empty_like(indices[:33])
+            ext.quantize_tiles(x[:33], y, idx, costs, history, K, False, True)
+            assert torch.equal(y, values[:33]) and torch.equal(idx, indices[:33])
+            assert (buf[:pad] == 0xA5).all() and (buf[-pad:] == 0xA5).all()
+            with pytest.raises(RuntimeError, match = "scratch must hold at least one tile"):
+                ext.quantize_tiles(x[:33], y, idx, costs, history[:-1], K, False, True)
+    finally:
+        get_temp_buffers.cache_clear()
+
+
 @torch.inference_mode()
 def test_quantize_rejects_empty_history(device):
     x = torch.randn(1, 256, device = device)
@@ -139,6 +196,24 @@ def test_quantize_rejects_empty_history(device):
     with pytest.raises(RuntimeError, match = "scratch must hold at least one tile"):
         ext.quantize_tiles(x, torch.empty_like(x), torch.empty_like(x, dtype = torch.short),
                            costs, edges[:0], 4, False, True)
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("K, sms, wave, expected", [
+    (1, 32, 64, 64),
+    (3, 160, 320, 256),
+    (6, 32, 32, 32),
+    (7, 96, 384, 384),
+    (8, 96, 1152, 768),
+])
+def test_generic_scratch_capacity(monkeypatch, K, sms, wave, expected):
+    props = SimpleNamespace(multi_processor_count = sms)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(ext, "quantize_tiles_scratch", lambda *args: (False, wave))
+    # Inspect sizes without allocating several GiB or caching the simulated device.
+    costs, history = get_temp_buffers.__wrapped__(torch.device("meta", 0), K)
+    assert costs.shape == (expected, 2, 65536 >> K)
+    assert history.shape == (expected, 256, 65536 >> K)
 
 
 @pytest.mark.parametrize("K", range(1, 9))

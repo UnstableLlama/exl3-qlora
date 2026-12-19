@@ -62,6 +62,7 @@ struct BC_BlockSparseMLP
     bool act_silu_oai;
     bool act_relu2;     // non-gated relu2 (NemotronH): no gate projections, act on up alone
     bool act_softcap;   // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+    bool act_clamped_relu2; // NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
     float act_limit2;
     bool gated;         // derived: false when the gates vector is empty
     std::shared_ptr<BC_GatedMLP> shared_experts;
@@ -189,7 +190,8 @@ struct BC_BlockSparseMLP
         bool _act_relu2 = false,
         bool _sh_coop = false,
         bool _act_softcap = false,
-        float _act_limit2 = 0.0f
+        float _act_limit2 = 0.0f,
+        bool _act_clamped_relu2 = false
     );
 
     cudaEvent_t launch_shared_expert
@@ -197,7 +199,8 @@ struct BC_BlockSparseMLP
         const at::Tensor& y,
         int num_tokens,
         c10::optional<at::Tensor>& sh_o,
-        bool allow_aux_stream
+        bool allow_aux_stream,
+        bool use_lora = true
     );
 
     void run_bszN_impl
@@ -214,7 +217,8 @@ struct BC_BlockSparseMLP
         const at::Tensor& y,
         at::Tensor& selected_experts,
         at::Tensor& routing_weights,
-        bool allow_aux_stream = true
+        bool allow_aux_stream = true,
+        bool use_lora = true
     );
 
     // Router of the fused decode path (set_router): with it, run_bszN_routed is the whole layer for a
@@ -249,7 +253,8 @@ struct BC_BlockSparseMLP
         const at::Tensor& y,
         at::Tensor scores,
         at::Tensor& selected_experts,
-        at::Tensor& routing_weights
+        at::Tensor& routing_weights,
+        bool use_lora = true
     );
 
     void run_single_expert_gr
@@ -275,3 +280,21 @@ struct BC_BlockSparseMLP
         at::Tensor& out
     );
 };
+
+void moe_capture_experts
+(
+    const at::Tensor& x,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& ups,
+    const std::vector<std::shared_ptr<BC_LinearFP16>>& gates,
+    int act_id,
+    float act_limit,
+    float act_limit2,
+    bool interm_fp32,
+    const std::vector<c10::optional<at::Tensor>>& down_H,
+    const std::vector<c10::optional<at::Tensor>>& down_inf_nan,
+    at::Tensor down_bad_rows,
+    const c10::optional<at::Tensor>& tok_all,
+    const std::vector<int64_t>& r_counts,
+    const c10::optional<at::Tensor>& g_routed,
+    const c10::optional<at::Tensor>& u_routed
+);

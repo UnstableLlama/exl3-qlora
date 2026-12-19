@@ -545,13 +545,13 @@ class PLELayer(Module):
         if self.head_norm is not None:
             heads = self.ple_embedding.num_heads
             emb = self.head_norm.forward(emb.view(bsz, seq, heads, -1), params, out_dtype = torch.half).flatten(-2)
-        # The fused ext paths read the projection weights directly, so an adapter in the
-        # projections' runtime LoRA slots (a trained --targets ple_key_proj / ple_value_proj) takes
-        # the op-by-op reference, whose Linear.forward applies it (epoch-cached)
+        # The fused ext paths read the projection weights directly, so while a runtime LoRA is
+        # attached to key_proj / value_proj / kv_proj, take the op-by-op reference whose
+        # Linear.forward applies it (epoch-cached)
         if self._lora_epoch != lora_epoch.value:
             self._lora_epoch = lora_epoch.value
             self._lora_any = has_runtime_lora(self.key_proj, self.value_proj, self.kv_proj)
-        adapted = self._lora_any
+        adapted = self._lora_any and params.get("use_lora", True)
         if self.key_proj is not None and self.conv_kernel_size and not adapted \
                 and self.key_proj.quant_type == "fp16" and self.value_proj.quant_type == "fp16" \
                 and streams.dtype == torch.float and streams.is_contiguous() \

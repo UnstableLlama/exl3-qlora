@@ -1,5 +1,6 @@
 from __future__ import annotations
 from functools import cached_property
+import weakref
 from typing_extensions import override
 import os
 import torch
@@ -41,17 +42,23 @@ _lora_graph_enable = os.environ.get("EXL3_LORA_GRAPH", "1") != "0"
 
 class _RuntimeLoRAEpoch:
     """
-    Counter bumped on every runtime LoRA attach or detach (``model.lora.LoRA``, the trainer's
-    ``set_runtime_lora`` / ``clear_runtime_lora``, ``Linear.unload``, ``Linear.load``). The decode
-    modules keep their adapter routing decisions (which fused path may run, which projections
-    carry a delta, see ``has_runtime_lora`` / ``lora_graphed``) and recompute them only when
-    ``value`` moved, so supporting runtime adapters costs one integer compare per block per token
-    rather than a walk over every projection.
+    Counter bumped on every runtime LoRA attach or detach (``model.lora.LoRA``, ``Linear.unload``).
+    Decode modules keep their adapter routing decisions (which fused path may run, which projections
+    carry a delta, see ``has_runtime_lora``) and recompute them only when ``value`` moved, so
+    supporting runtime adapters costs one integer compare per block per token rather than a walk
+    over every projection.
     """
-    __slots__ = ("value",)
+    __slots__ = ("value", "_hooks")
 
     def __init__(self):
         self.value = 0
+        self._hooks: list[weakref.ref] = []
+
+    def add_hook(self, fn):
+        """Register a weak callback invoked whenever ``bump_runtime_lora_epoch`` runs
+        so modules holding derived adapter caches can release VRAM immediately on unload."""
+        ref = weakref.WeakMethod(fn) if hasattr(fn, "__self__") else weakref.ref(fn)
+        self._hooks.append(ref)
 
 
 lora_epoch = _RuntimeLoRAEpoch()
@@ -63,17 +70,25 @@ def runtime_lora_epoch() -> int:
 
 def bump_runtime_lora_epoch():
     lora_epoch.value += 1
+    if lora_epoch._hooks:
+        alive = []
+        for ref in lora_epoch._hooks:
+            fn = ref()
+            if fn is not None:
+                alive.append(ref)
+                fn()
+        lora_epoch._hooks = alive
 
 
 def has_runtime_lora(*linears) -> bool:
     """
     True when any of the given Linear modules currently carries a runtime LoRA
     (tensors registered by ``model.lora.LoRA``). The fused multi-linear decode
-    kernels (``exl3_mgemm``) read the trellis storage directly and never see
-    these tensors, so a fused branch over modules for which this returns True
-    must add the low-rank delta itself or fall back to the per-linear
-    ``Linear.forward`` path, or the adapter is silently dropped. ``None``
-    entries are allowed (optional projections like g_proj).
+    kernels (``exl3_mgemm``) and C++ decode graphs read weights directly and
+    bypass ``Linear.forward``, so a fused branch over modules for which this
+    returns True must add the low-rank delta itself or fall back to the
+    per-linear path, or the adapter is silently dropped. ``None`` entries are
+    allowed (optional projections like g_proj).
     """
     return any(l is not None and l.lora_a_tensors for l in linears)
 
@@ -81,12 +96,12 @@ def has_runtime_lora(*linears) -> bool:
 def lora_graphed(*linears) -> bool:
     """
     True when every given Linear (``None`` allowed) either carries no runtime LoRA
-    or has handed it to its ``BC_LinearEXL3`` (:meth:`Linear.lora_sync`), so a
-    graph-captured decode block that runs ``lora_gr`` after each of these
-    projections applies the adapters itself. False sends the caller to the
-    unfused path. The hand-off is lazy: the adapter dicts are written directly
-    by ``LoRA`` / the trainer, so the first call after a change does the sync
-    (and the captured graphs re-record through the graph structure epoch).
+    or has handed it to its ``BC_LinearEXL3`` / ``BC_LinearFP16`` (:meth:`Linear.lora_sync`),
+    so a graph-captured decode block that runs ``lora_gr`` after each of these
+    projections applies the adapters itself. False sends the caller to the unfused
+    path. The hand-off is lazy: the adapter dicts are written directly by ``LoRA``,
+    so the first call after a change does the sync (and the captured graphs re-record
+    through the graph structure epoch).
     """
     for l in linears:
         if l is not None and not l.lora_sync():
@@ -170,8 +185,8 @@ class Linear(Module):
         # an adapter's modules_to_save (e.g. native QLoRA --train-head). When set, it
         # supersedes the quantized base matmul for this Linear. Default None -> no-op.
         self.lora_full_weight = None
-        # The adapter tensors last handed to the C++ BC_LinearEXL3 (lora_sync), and whether that
-        # hand-off covers everything attached (so graphed decode paths may run)
+        # The adapter tensors last handed to the C++ BC_LinearEXL3 / BC_LinearFP16 (lora_sync),
+        # and whether that hand-off covers everything attached (so graphed decode paths may run)
         self._lora_graph_src = ()
         self._lora_graphed = True
         # Optional frequency-selected column subset for drafting (see modules/sparse_head.py); the
@@ -390,17 +405,22 @@ class Linear(Module):
             self.quant_type = "fp16"
             return True
 
-        # NVFP4 / MXFP8 batch tensor (Inkling2): experts on the first dim of {fkey}, with a block scale grid
-        # {fkey}_scale along the input dim. NVFP4 (uint8 e2m1 nibble pairs, an fp8 scale per 16 values) also
-        # carries a per-expert factor {fkey}_amax / {fkey}_outer_scale_denominator; MXFP8 (fp8 values) has an
-        # E8M0 scale per 32 values. Rows of a fused gate/up tensor alternate (finterleaved)
-        elif self.fkey and self.fidx is not None and self.config.stc.has_tensor(self.fkey + "_scale"):
+        # NVFP4 / MXFP8 / MXFP4 batch tensor (Inkling2 / NemoChonk): experts on the first dim of {fkey},
+        # with a block scale grid ({fkey}_scale, or {fkey[:-7]}_scale when fkey ends with "_weight") along
+        # the input dim. NVFP4 (uint8 e2m1 nibble pairs, an fp8 scale per 16 values) also carries a
+        # per-expert factor {fkey}_amax / {fkey}_outer_scale_denominator; MXFP4/MXFP8 have an E8M0 scale
+        # per 32 values. Rows of a fused gate/up tensor alternate (finterleaved)
+        elif self.fkey and self.fidx is not None and (
+            self.config.stc.has_tensor(self.fkey + "_scale") or
+            (self.fkey.endswith("_weight") and self.config.stc.has_tensor(self.fkey[:-7] + "_scale"))
+        ):
 
             assert self.ftranspose_after_load, \
                 f"Block-scaled batch tensor for {self.key} requires ftranspose_after_load"
             stc = self.config.stc
+            scale_key = self.fkey + "_scale" if stc.has_tensor(self.fkey + "_scale") else self.fkey[:-7] + "_scale"
             w = stc.get_tensor(self.fkey, self.device, no_defer = True, fidx = self.fidx)
-            scale = stc.get_tensor(self.fkey + "_scale", self.device, no_defer = True, fidx = self.fidx)
+            scale = stc.get_tensor(scale_key, self.device, no_defer = True, fidx = self.fidx)
             if self.frange is not None:
                 n = self.frange[1] - self.frange[0]
                 if self.finterleaved:
@@ -705,7 +725,6 @@ class Linear(Module):
             inner.bc = ext.BC_LinearEXL3(
                 inner.trellis, inner.suh, inner.svh, inner.K, inner.bias,
                 inner.mcg, inner.mul1, g_tensor_cache.get(*inner.bsz1_xh_args))
-            # A fresh C++ handle carries no runtime LoRA; let lora_sync hand it over again
             self._lora_graph_src = ()
             bump_runtime_lora_epoch()
 
@@ -718,9 +737,9 @@ class Linear(Module):
         self.sparse_head = None
         self.lora_a_tensors.clear()
         self.lora_b_tensors.clear()
-        bump_runtime_lora_epoch()
         self._lora_graph_src = ()
         self._lora_graphed = True
+        bump_runtime_lora_epoch()
 
 
     @override
@@ -818,46 +837,58 @@ class Linear(Module):
         }
 
 
-    def capture_H(self, x: torch.Tensor, params: dict):
+    def capture_H(self, x: torch.Tensor, params: dict, bad_rows_out: torch.Tensor | None = None):
         if self.qmap not in params["capture"]:
             params["capture"][self.qmap] = self.init_H_data(True)
 
-        params["capture"][self.qmap]["num_total"] += x.numel()
-        ext.count_inf_nan(x, params["capture"][self.qmap]["inf_nan"])
+        hd = params["capture"][self.qmap]
+        hd["num_total"] += x.numel()
 
-        if params["capture"][self.qmap]["first_key"] == self.key:
-            rows = np.prod(x.shape[:-1])
-            dim = x.shape[-1]
-            x = x.reshape((rows, dim))
+        if hd["first_key"] != self.key:
+            ext.count_inf_nan(x, hd["inf_nan"])
+            return
 
-            # fp16 activation overflow (+-inf) would poison entire rows/columns of H through the
-            # accumulation, and no diagonal damping can repair non-finite entries afterwards.
-            # Drop the affected rows; the inf_nan counter above still reports them
+        rows = int(np.prod(x.shape[:-1]))
+        dim = x.shape[-1]
+        x = x.reshape((rows, dim))
+
+        # fp16 activation overflow (+-inf) would poison entire rows/columns of H through the
+        # accumulation, and no diagonal damping can repair non-finite entries afterwards.
+        # Count inf/nan and mark finite rows in one pass; accumulate_ masks bad rows in-kernel
+        # (no host sync or copy when bad_rows_out defers the count update)
+        if x.dtype in (torch.half, torch.float):
+            x = x if x.is_contiguous() else x.contiguous()
+            finite = torch.empty((rows,), dtype = torch.uint8, device = x.device)
+            bad = bad_rows_out if bad_rows_out is not None else torch.zeros((1,), dtype = torch.long, device = x.device)
+            ext.count_inf_nan_rows(x, hd["inf_nan"], finite, bad, False)
+        else:
+            ext.count_inf_nan(x, hd["inf_nan"])
             finite = torch.isfinite(x).all(dim = 1)
-            row_w = params.get("capture_row_w")
-            if not finite.all():
-                x = x[finite]
-                rows = x.shape[0]
-                if row_w is not None:
-                    row_w = row_w[finite]
+            bad = None
 
-            accumulate_(params["capture"][self.qmap]["H"], x)
-            params["capture"][self.qmap]["count"] += rows
+        row_w = params.get("capture_row_w")
+        accumulate_(hd["H"], x, row_mask = finite)
+        if bad_rows_out is not None:
+            if bad is None:
+                bad_rows_out.add_(rows - finite.sum())
+        else:
+            bad_n = int(bad.item()) if bad is not None else int((~finite).sum().item())
+            hd["count"] += rows - bad_n
 
-            # Row-weighted Hessian alongside the plain one (affinity-weighted expert Hessians, see
-            # conversion/moe_affinity.py), combined with it before quantization. The weights are an
-            # expert's routing weights, so most rows are zero and only the routed ones accumulate
-            if row_w is not None:
-                hd = params["capture"][self.qmap]
-                if "H_aff" not in hd:
-                    hd["H_aff"] = torch.zeros_like(hd["H"])
-                    hd["aff_sum"] = torch.zeros((), dtype = torch.float, device = hd["H"].device)
-                row_w = row_w.to(torch.float).clamp_min(0)
-                routed = row_w.nonzero().flatten()
-                if routed.numel():
-                    xw = x[routed] * row_w[routed].sqrt().unsqueeze(1).to(x.dtype)
-                    accumulate_(hd["H_aff"], xw)
-                    hd["aff_sum"] += row_w.sum()
+        # Row-weighted Hessian alongside the plain one (affinity-weighted expert Hessians, see
+        # conversion/moe_affinity.py), combined with it before quantization. The weights are an
+        # expert's routing weights, so most rows are zero and only the routed ones accumulate
+        if row_w is not None:
+            if "H_aff" not in hd:
+                hd["H_aff"] = torch.zeros_like(hd["H"])
+                hd["aff_sum"] = torch.zeros((), dtype = torch.float, device = hd["H"].device)
+            f_bool = finite if finite.dtype == torch.bool else (finite != 0)
+            row_w = torch.where(f_bool, row_w.to(torch.float).clamp_min(0), row_w.new_zeros((), dtype = torch.float))
+            routed = row_w.nonzero().flatten()
+            if routed.numel():
+                xw = x[routed] * row_w[routed].sqrt().unsqueeze(1).to(x.dtype)
+                accumulate_(hd["H_aff"], xw)
+                hd["aff_sum"] += row_w.sum()
 
 
     @override
@@ -891,7 +922,7 @@ class Linear(Module):
             if pass_qmaps is None or self.qmap in pass_qmaps:
                 self.capture_H(x, params)
 
-        if self.lora_a_tensors:
+        if self.lora_a_tensors and params.get("use_lora", True):
             lora_input = x
         else:
             lora_input = None
@@ -933,21 +964,19 @@ class Linear(Module):
 
     def lora_sync(self) -> bool:
         """
-        Hand the runtime LoRA currently attached (``lora_a_tensors`` / ``lora_b_tensors``) to
-        the C++ linear, which the graph-captured decode blocks (BC_Attention, BC_GatedMLP,
-        BC_MLP, BC_GatedDeltaNetSplit) run ``lora_gr`` on after this projection's GEMM, or detach it
-        when the dicts were emptied. A is stored ``[r, in]`` (PEFT's orientation, what the
-        kernels read) and B ``[r, out]``, so a single adapter is handed over as is and several
-        are stacked along the rank dim (B carries the scale, so ``x @ [A1; A2].T @ [B1; B2]`` is
-        their sum). Only does work when the
-        attached tensors changed; a change also drops every captured graph (graph structure
-        epoch) so they re-record with or without the LoRA nodes.
+        Hand the currently attached runtime LoRA(s) to the C++ ``BC_LinearEXL3`` / ``BC_LinearFP16``
+        so graph-captured decode paths add the low-rank deltas inside their graphs, or clear them
+        when the dicts were emptied. A is stored ``[r, in]`` (PEFT's orientation, what the kernels
+        read) and B ``[r, out]``, so a single adapter is handed over as is and several are stacked
+        along the rank dim (B carries the scale, so ``x @ [A1; A2].T @ [B1; B2]`` is their sum).
+        Only does work when the attached tensors changed; a change also drops every captured graph
+        (graph structure epoch) so they re-record with or without the LoRA nodes.
 
-        Returns True when the graphed paths may run: nothing attached, or everything attached
-        is in the C++ object (``BC_LinearEXL3`` or, for unquantized layers such as the GDN b/a
-        and headwise-gate projections, ``BC_LinearFP16``). False (a ``lora_full_weight``
-        override, a shape or dtype the kernels don't take, ``EXL3_LORA_GRAPH=0``) means the
-        module must take the unfused path, where ``Linear.forward`` applies the adapter.
+        Returns True when the graphed paths may run: nothing attached, or everything attached is in
+        the C++ object (``BC_LinearEXL3`` or, for unquantized layers such as the GDN b/a and
+        headwise-gate projections, ``BC_LinearFP16``). False (a ``lora_full_weight`` override, a
+        shape or dtype the kernels don't take, ``EXL3_LORA_GRAPH=0``) means the module must take the unfused path, where
+        ``Linear.forward`` applies the adapter.
         """
         if not self.lora_a_tensors and self.lora_full_weight is None and not self._lora_graph_src:
             return True   # nothing attached, nothing handed off (the common case)
@@ -1008,9 +1037,7 @@ class Linear(Module):
                 if f_.dtype == a_.dtype and x_.dtype == b_.dtype:
                     # Fused in-place accumulate: x += (x @ a.T) @ b, no
                     # materialized delta or dtype-cast kernels (a is stored
-                    # [r, in]; the transposed view is free). This runs per
-                    # adapted Linear on every decode step, so launch count
-                    # matters more than anything else here.
+                    # [r, in]; the transposed view is free).
                     x_.addmm_(f_ @ a_.T, b_)
                 else:
                     lora_in = f_.to(a_.dtype)

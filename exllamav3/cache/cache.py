@@ -1,6 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
+import math
 import os
 from typing import Type
 import torch
@@ -132,6 +133,10 @@ class CacheLayer(ABC):
         """Tensors persisted for completed full pages in CPU/disk prefix cache tiers."""
         return self.get_tensors()
 
+    def copy_align(self) -> int:
+        """Token multiple a partial page copy has to end on."""
+        return 1
+
     @abstractmethod
     def storage_size(self):
         pass
@@ -203,10 +208,10 @@ class Cache:
             If layer_type == CacheLayer_quant, bits per element of the quantized values tensor
 
         :param sysmem:
-            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools) to pinned host RAM
-            accessed via zero-copy device views (pinned_cuda_view), keeping only the compact indexer
-            planes in VRAM. Defaults to EXL3_SPARSE_KV_SYSMEM=1 (False if unset). Setting sysmem=False
-            disables offload even if an environment variable is set
+            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools, sparse indexed MLA
+            caches) to pinned host RAM accessed via zero-copy device views (pinned_cuda_view), keeping
+            only the compact indexer planes in VRAM. Defaults to EXL3_SPARSE_KV_SYSMEM=1 (False if
+            unset). Setting sysmem=False disables offload even if an environment variable is set
 
         :param sysmem_num_layers:
             Maximum number of eligible sparse layers to offload to pinned host RAM (first N layers;
@@ -395,6 +400,10 @@ class Cache:
         """
         instance = instance or 0
         return self.layers[idx, instance].update_kv_direct(cache_seqlens, block_table, k, v, length)
+
+
+    def copy_align(self) -> int:
+        return math.lcm(*(layer.copy_align() for layer in self.layers.values()))
 
 
     def copy_page(

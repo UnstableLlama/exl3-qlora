@@ -10,8 +10,8 @@ from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
-from dataclasses import dataclass
-from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
+from dataclasses import dataclass, replace
+from .mlp import MLP, GatedMLP, capture_out_sensitivity, capture_out_sensitivity_batched, MAX_BSZN
 from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
@@ -82,7 +82,7 @@ _moe_shared_coop = os.environ.get("EXL3_MOE_SHARED_COOP", "1") != "0"
 # launches instead of two per expert projection (_ExpertLoRABank). EXL3_MOE_LORA_BANK=0 keeps the
 # per-expert loop everywhere. Above LORA_BANK_MAX_ASN assignments (prefill) the loop runs as before;
 # up to LORA_BANK_GATHER_ASN the stacks are gathered per assignment, beyond that every row is
-# projected against all experts and masked (the cheaper of the two at each size on a 3090)
+# projected against all experts and masked (for num_experts <= 128)
 _moe_lora_bank = os.environ.get("EXL3_MOE_LORA_BANK", "1") != "0"
 LORA_BANK_MAX_ASN = int(os.environ.get("EXL3_MOE_LORA_BANK_MAX", "256"))
 LORA_BANK_GATHER_ASN = 64
@@ -113,8 +113,8 @@ class _ExpertLoRABank:
                     key = k
                 if k is not key or k not in l.lora_b_tensors:
                     return None
-        stacks = {}
-        for name, linears in groups.items():
+        # Validate all groups before stacking or mutating any Linear's adapter dicts
+        for linears in groups.values():
             a0, b0 = linears[0].lora_a_tensors[key], linears[0].lora_b_tensors[key]
             for l in linears:
                 a, b = l.lora_a_tensors[key], l.lora_b_tensors[key]
@@ -124,11 +124,17 @@ class _ExpertLoRABank:
                     a.shape[1] != l.in_features or b.shape[1] < l.out_features_unpadded
                 ):
                     return None
+        stacks = {}
+        for name, linears in groups.items():
             sa = torch.stack([l.lora_a_tensors[key] for l in linears])
             sb = torch.stack([l.lora_b_tensors[key] for l in linears])
             for i, l in enumerate(linears):
                 l.lora_a_tensors[key] = sa[i]
                 l.lora_b_tensors[key] = sb[i]
+                # Refresh any per-linear graph binding (_lora_graph_src / BC_LoRA) onto the
+                # contiguous stack views so the original per-expert allocations are freed immediately
+                if getattr(l, "_lora_graph_src", None):
+                    l.lora_sync()
             stacks[name] = (sa, sb)
         return _ExpertLoRABank(stacks)
 
@@ -255,6 +261,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         shared_experts_post_norm: RMSNorm | LayerNorm | None = None,
         router_pre_norm: RMSNorm | LayerNorm | None = None,
         routed_pre_norm: RMSNorm | LayerNorm | None = None,
+        routed_latent_norm: RMSNorm | LayerNorm | None = None,
         routed_post_norm: RMSNorm | LayerNorm | None = None,
         gates: list[Linear | Module] = None,
         ups: list[Linear | Module] = None,
@@ -517,13 +524,26 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         else:
             # Gateless relu2 rides the gated fast paths via relu(u) * u = relu2(u): the act call
             # sites pass (u, u, a) and the fused MoE kernel's MOE_ACT_RELU2_NOGATE synthesizes
-            # the gate lane from u
-            self.activation_fn_call = ext.relu_mul if activation_fn == "relu2" else None
-            self.activation_fn_idx = 2 if activation_fn == "relu2" else -1
+            # the gate lane from u. Gateless clamped_relu2 uses ext.clamped_relu2_mul (unary on
+            # first arg) and MOE_ACT_CLAMPED_RELU2_NOGATE (6).
+            if activation_fn == "relu2":
+                self.activation_fn_call = ext.relu_mul
+                self.activation_fn_idx = 2
+            elif activation_fn == "clamped_relu2":
+                if not self.act_limit:
+                    self.act_limit = 16.0
+                self.activation_fn_call = ext.clamped_relu2_mul
+                self.activation_fn_idx = 6
+            else:
+                self.activation_fn_call = None
+                self.activation_fn_idx = -1
             match activation_fn:
                 case "silu": self.gateless_act = F.silu
                 case "gelu": self.gateless_act = lambda x: F.gelu(x, approximate = "tanh")
                 case "relu2": self.gateless_act = lambda x: torch.square(F.relu(x))
+                case "clamped_relu2":
+                    c = float(act_limit) if act_limit else 16.0
+                    self.gateless_act = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
                 case _:
                     raise ValueError(f"Unknown gateless activation function {activation_fn}")
 
@@ -535,6 +555,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.multi_down = None
 
         self.routing_cfg = None
+        self._router_lora_cfg = None
         self.experts_cfg = None
 
         # Persistent broadcast targets for TP ranks without the router (see forward)
@@ -568,10 +589,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.shared_experts_post_norm = shared_experts_post_norm
         self.router_pre_norm = router_pre_norm
         self.routed_pre_norm = routed_pre_norm
+        self.routed_latent_norm = routed_latent_norm
         self.routed_post_norm = routed_post_norm
         self.register_submodule(self.shared_experts_post_norm)
         self.register_submodule(self.router_pre_norm)
         self.register_submodule(self.routed_pre_norm)
+        self.register_submodule(self.routed_latent_norm)
         self.register_submodule(self.routed_post_norm)
 
         self.bc = None
@@ -579,7 +602,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
         self._lora_epoch = -1
         self._experts_lora = self._sh_fused_lora = self._shared_gate_lora = False
+        self._router_lora_cfg = None
         self._lora_bank = None
+        self._lora_hook_registered = False
         self.bc_routable = None     # see _bc_route_arm
         self.fused_mode_buffers = None
         self.mtile_ok = False
@@ -622,13 +647,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             print(f" !! Warning, partially quantized block-sparse MLP layer: {self.key}")
         self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0)
 
+        # MultiLinear stores one bitrate and codebook per projection, so both must match across its experts.
+        uniform_k = self.is_quantized and all(
+            len({(l.inner.K, l.inner.mcg, l.inner.mul1) for l in group}) <= 1
+            for group in (self.gates, self.ups, self.downs)
+        )
+
         # The quantized fast paths (mgemm/BC/fused kernels) don't yet support per-expert biases,
-        # activations other than silu/gelu (or gateless relu2), or trimmed (padded) down
+        # activations other than silu/gelu (or gateless relu2/clamped_relu2), or trimmed (padded) down
         # projections; configurations with any of those run every batch size through the dense
         # per-expert path, which handles all of them (gpt-oss)
         self.support_quant_paths = (
-            self.is_quantized and
-            (self.activation_fn in ("silu", "gelu", "swiglu_softcap") if self.gated else self.activation_fn == "relu2") and
+            uniform_k and
+            (self.activation_fn in ("silu", "gelu", "swiglu_softcap") if self.gated
+             else self.activation_fn in ("relu2", "clamped_relu2")) and
             all(l.inner.bias is None for l in self.gates + self.ups + self.downs) and
             all(not l.trim_padded_out or l.out_features == l.out_features_unpadded for l in self.downs)
         )
@@ -641,9 +673,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             has = [l.inner.bias is not None for l in ls]
             return all(has) or not any(has)
         self.support_bc_bszn = (
-            self.is_quantized and
+            uniform_k and
             (self.activation_fn in ("silu", "gelu", "swiglu_oai", "swiglu_softcap") if self.gated
-             else self.activation_fn == "relu2") and
+             else self.activation_fn in ("relu2", "clamped_relu2")) and
             _uniform_bias(self.gates) and _uniform_bias(self.ups) and _uniform_bias(self.downs) and
             not self.config.infer_params.no_reconstruct
         )
@@ -839,6 +871,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 sh_coop = self.shared_coop_ok(),
                 act_softcap = self.activation_fn == "swiglu_softcap",
                 act_limit2 = self.act_limit2,
+                act_clamped_relu2 = self.activation_fn == "clamped_relu2",
             )
 
             # Larger buffers for fused path, if supported. Wide row tiles (32 / 64 rows, separate
@@ -1160,7 +1193,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.cpu_unload()
         self.bc = None
         self.bc_routable = None
-        self._lora_bank = None
         self.fused_mode_buffers = None
         self.batch_recon = None
         if self.multi_gate is not None:
@@ -1173,6 +1205,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self.multi_down.unload()
             self.multi_down = None
         self.routing_cfg = None
+        self._router_lora_cfg = None
         self.experts_cfg = None
         self.e_score_correction_bias = None
         self.e_score_bias_vl = None
@@ -1180,12 +1213,46 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.per_expert_scale = None
         self.bcast_sel_bsz1 = None
         self.bcast_weights_bsz1 = None
+        self._lora_bank = None
         super().unload()
 
 
+    def _lora_clear_cache(self):
+        self._router_lora_cfg = None
+        self._lora_bank = None
+
+    def _build_router_lora_cfg(self):
+        rg = self.routing_gate
+        if rg is None or self.routing_cfg is None or not has_runtime_lora(rg):
+            return None
+        base = self.routing_cfg.gate_tensor
+        h, e = base.shape
+        eff = base.float().clone()
+        perm = getattr(self, "_split_perm", None)
+        perm_t = torch.tensor(perm, device = eff.device) if perm is not None else None
+        for lora, a in rg.lora_a_tensors.items():
+            b = rg.lora_b_tensors.get(lora)
+            if b is None:
+                continue
+            # A is [r, in], B is [r, out]; delta [h, e] matches gate_tensor [hidden, num_experts]
+            a_ = a[:, :h] if a.shape[1] >= h else F.pad(a, (0, h - a.shape[1]))
+            b_ = b[:, :e] if b.shape[1] >= e else F.pad(b, (0, e - b.shape[1]))
+            delta = a_.to(eff.device, torch.float32).T @ b_.to(eff.device, torch.float32)
+            if perm_t is not None:
+                delta = delta[:, perm_t]
+            eff += delta
+        return replace(
+            self.routing_cfg,
+            gate_tensor = eff.to(base.dtype).contiguous(),
+            gate_tensor_t = None,
+            gate_i8 = None,
+            gate_sb = None,
+            gate_tensor_f32 = None,
+        )
+
     def _lora_refresh(self):
-        # Runtime LoRA routing for this layer (see the notes in forward), recomputed only when
-        # an adapter was attached or detached (lora_epoch)
+        # Runtime LoRA routing for this layer, recomputed only when an adapter was attached or
+        # detached (lora_epoch)
         self._lora_epoch = lora_epoch.value
         self._experts_lora = has_runtime_lora(*self.gates, *self.ups, *self.downs)
         # Stacked adapter for the batched decode path (None: no adapter, or one the bank doesn't take)
@@ -1202,6 +1269,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                              *self.shared_experts.downs) or
             self._shared_gate_lora
         )
+        self._router_lora_cfg = self._build_router_lora_cfg()
+        if (self._router_lora_cfg is not None or self._lora_bank is not None) and not self._lora_hook_registered:
+            lora_epoch.add_hook(self._lora_clear_cache)
+            self._lora_hook_registered = True
 
     def _lora_bank_forward(self, y, params, order, es, token_sorted, weight_sorted, counts, num_ex, final_hidden_states):
         """Routed experts with a runtime LoRA, every assignment of the layer at once. Same math as the
@@ -1321,16 +1392,21 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
         eshape = x.shape[:-1] + (self.expert_size,)
 
+        # Refresh runtime-LoRA routing state once per epoch change
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
+        use_lora = params.get("use_lora", True)
+        experts_lora = use_lora and self._experts_lora
+        sh_fused_lora = use_lora and self._sh_fused_lora
+        router_lora_cfg = self._router_lora_cfg if use_lora else None
+
         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
-        # (a runtime LoRA on the experts takes the paths below, as for the bszN kernels there)
         if bsz <= self._bszn_max() and self.bc_routable is not False:
             if self.bc_routable is None:
                 self.bc_routable = self._bc_route_arm()
-            if self._lora_epoch != lora_epoch.value:
-                self._lora_refresh()
             if (
                 self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
-                not self._experts_lora and not self._sh_fused_lora and
+                not experts_lora and not sh_fused_lora and router_lora_cfg is None and
                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
                      params.get("tp_warmup") or "capture_sens" in params)
             ):
@@ -1339,7 +1415,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     logits, sel, w = cfg.router_logits_bsz1, cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
                 else:
                     logits, sel, w = _routing_buffers(cfg, bsz, y.device)
-                self.bc.run_bszN_routed(y, logits, sel, w)
+                if use_lora:
+                    self.bc.run_bszN_routed(y, logits, sel, w)
+                else:
+                    self.bc.run_bszN_routed(y, logits, sel, w, False)
                 out = self.experts_cfg.out_bszn[:bsz].view(eshape)
                 return out if out_dtype is None else out.to(out_dtype)
 
@@ -1347,9 +1426,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # can override the f_threshold-based routing below (bsz>=f_threshold would otherwise
         # always fall through to the exl3_moe/dense path first, capping this tier's reach at
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
-        # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run as
-        # a one-expert fused launch, or through BC_GatedMLP's own multi-row graph (see mlp.py)
-        # while they carry a runtime LoRA, ahead of the kernel
+        # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
+        # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
         bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
 
         # Routing
@@ -1358,8 +1436,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         else:
             z = y
 
+        routing_cfg = router_lora_cfg or self.routing_cfg
         if self.routing_gate is not None:
-            selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
+            selected_experts, routing_weights = self.routing_fn(bsz, routing_cfg, z, params)
             if params.get("activate_all_experts") and "capture_qmaps" in params:
                 selected_experts, routing_weights = \
                     self.capture_pass_experts(selected_experts, routing_weights, params["capture_qmaps"])
@@ -1392,7 +1471,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             need_sens = "capture_sens" in params and self.gated
             if need_sens or aff is not None:
                 sel, w = self.routing_fn(
-                    bsz, self.routing_cfg, z, {k: v for k, v in params.items() if k != "activate_all_experts"})
+                    bsz, routing_cfg, z, {k: v for k, v in params.items() if k != "activate_all_experts"})
                 routed_w = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
                 routed_w.scatter_(1, sel, w.float())
                 if need_sens:
@@ -1434,31 +1513,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             if check:
                 _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
 
-        # Runtime-LoRA guards: every fused expert path (exl3_moe, the batched reconstruct
-        # tier, the BC single-expert kernels and the bszN decode kernels) reads the expert
-        # trellis weights directly and never sees a runtime LoRA. When one is loaded on any
-        # routed expert projection, force the branch below that can take the per-expert
-        # torch path. The bszN kernels may also embed the shared experts (bc_sh_exp): a LoRA on
-        # the shared projections is handed to their BC_LinearEXL3 (lora_graphed) and applied by
-        # the shared BC_GatedMLP graph, which BC_BlockSparseMLP::run_bszN runs in place of its
-        # one-expert fused launch while one is attached; an adapter the graph can't take, or one
-        # on the shared gate (projected from the raw weight inside the routed launch), skips the
-        # kernels -- the torch/fused branch then runs the routed experts as usual and the shared
-        # experts through their own (guarded) forwards afterwards.
-        # NOTE: routing reads routing_gate.inner.weight directly on all paths; a LoRA
-        # on the router is not supported (and not used by training).
-        # (recomputed only when an adapter changes: this is 3 x num_experts modules)
-        if self._lora_epoch != lora_epoch.value:
-            self._lora_refresh()
-        experts_lora = self._experts_lora
-        sh_fused_lora = self._sh_fused_lora
+        # Runtime-LoRA guards (experts_lora / sh_fused_lora computed above, gated by use_lora)
 
         # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
         # share to the worker now so it computes concurrently with the GPU expert paths below
         # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum.
-        # The worker computes from its own CPU copy of the base expert weights (the offloaded
-        # GPU expert modules are never loaded), so a runtime LoRA on routed experts cannot be
-        # applied there and has no fallback -- reject loudly rather than silently bypass.
+        # Offloaded GPU expert modules are never resident on GPU, so reject routed-expert LoRA
+        # loudly rather than silently bypassing it.
         cpu_partial = None
         cpu_pending = None
         if self.cpu_split_first is not None:
@@ -1485,9 +1546,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             final_hidden_states = torch.zeros(eshape, dtype = torch.float, device = y.device)
 
         # Torch/C++/fused path
-        # (experts_lora / sh_fused_lora: this is the only branch with a per-expert torch path,
-        # and the bszN kernels below would embed the shared experts and gate, so both LoRA
-        # cases land here regardless of bsz)
         elif (
             (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
             self.config.infer_params.no_reconstruct or experts_lora or sh_fused_lora or
@@ -1556,8 +1614,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 A = flat_expert_local.shape[0]
                 pre_gpu_cnt = getattr(self, "_split_prefill_gpu_counts", None)
                 self._split_prefill_gpu_counts = None
-                # (experts_lora: the fused kernel and the batched reconstruct tier read the base
-                # trellis only; take the per-expert loop so the torch path can apply the adapter)
                 fused_ok = self.fused_mode_buffers is not None and not experts_lora
                 if pre_gpu_cnt is not None and len(pre_gpu_cnt) == E + 1:
                     import numpy as np
@@ -1915,9 +1971,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # inside the kernel. Expert-range shards (CPU split, TP) produce a partial sum here:
         # out-of-range picks are masked inside the kernel and contribute exact zeros. Every
         # quantized configuration that reaches this point has self.bc (it is built whenever the
-        # quantized paths apply), so this is the last tier. Never reached with a runtime LoRA on
-        # the routed experts or the shared gate, nor with one on the shared experts that their
-        # graph declined (see the branch above); one it accepted is applied inside that graph
+        # quantized paths apply), so this is the last tier
         else:
             assert bszn_eligible and not experts_lora and not sh_fused_lora
             # On ROCm with a pending CPU-split handoff, keep the shared expert on main_stream
@@ -1925,9 +1979,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             # contend with hipStreamWaitValue64 and slow CPU-split decode (issue #706), while
             # pure-GPU decode keeps the aux-stream overlap.
             if torch.version.hip and cpu_pending is not None:
-                self.bc.run_bszN(y, selected_experts, routing_weights, False)
-            else:
+                if use_lora:
+                    self.bc.run_bszN(y, selected_experts, routing_weights, False)
+                else:
+                    self.bc.run_bszN(y, selected_experts, routing_weights, False, False)
+            elif use_lora:
                 self.bc.run_bszN(y, selected_experts, routing_weights)
+            else:
+                self.bc.run_bszN(y, selected_experts, routing_weights, True, False)
             final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
             bc_sh_exp = self.bc_sh_exp
 
@@ -1950,6 +2009,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 final_hidden_states, cpu_partial, cpu_pending, eshape
             )
 
+        # Latent MoE: optional RMSNorm on the routed latent sum before projecting back to residual width
+        latent_reduced = False
+        routed_latent_norm = getattr(self, "routed_latent_norm", None)
+        if routed_latent_norm is not None:
+            if self.tp_reduce:
+                self.tp_collect(
+                    params["backend"],
+                    final_hidden_states,
+                    self.intermediate_size > 0 and self.num_local_experts > 0,
+                )
+                latent_reduced = True
+            final_hidden_states = routed_latent_norm.forward(final_hidden_states, params, out_dtype = torch.half)
+
         # Latent MoE: project the routed sum back to the residual width (linear, so under TP
         # each rank's partial sum projects on its own ahead of the reduction)
         if self.latent_out is not None:
@@ -1960,10 +2032,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # norms (Gemma4 MoE), after which every rank holds identical complete tensors and the
         # final reduction is skipped
         pre_norm_reduce = self.tp_reduce and (
+            latent_reduced or
             self.routed_post_norm is not None or
             (self.shared_experts is not None and self.shared_experts_post_norm is not None and not bc_sh_exp)
         )
-        if pre_norm_reduce:
+        if pre_norm_reduce and not latent_reduced:
             self.tp_collect(
                 params["backend"],
                 final_hidden_states,
@@ -1994,9 +2067,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     xs = x2[:, r0:r1]
                     ys = self.shared_experts.forward(xs, params)
                     if self.shared_gate:
-                        # add_sigmoid_gate_proj projects against the raw gate weight, skipping
-                        # any runtime LoRA on the shared gate -- take the forward path then
-                        if r1 - r0 > 32 or self._shared_gate_lora:
+                        if r1 - r0 > 32 or (use_lora and self._shared_gate_lora):
                             zs = self.shared_gate.forward(xs, params)
                             ext.add_sigmoid_gate(ys, zs, fhs2[:, r0:r1])
                         else:
@@ -2013,9 +2084,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 if self.shared_experts_post_norm:
                     y = self.shared_experts_post_norm.forward(y, params)
                 if self.shared_gate:
-                    # add_sigmoid_gate_proj projects against the raw gate weight, skipping
-                    # any runtime LoRA on the shared gate -- take the forward path then
-                    if bsz > 32 or self._shared_gate_lora:
+                    if bsz > 32 or (use_lora and self._shared_gate_lora):
                         z = self.shared_gate.forward(x, params)
                         ext.add_sigmoid_gate(y, z, final_hidden_states)
                     else:
@@ -2046,30 +2115,166 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         the down matmul, the routing weighting and the scatter-add.
         """
         x = y if y.dtype == torch.half else y.half()
-        for e in selected_experts[0].tolist():
-            u = self.ups[e].forward(x, params)
-            g = self.gates[e].forward(x, params)
-            if sens_weights is not None:
-                sw = sens_weights[:, e]
-                routed = sw.nonzero().flatten()
-                if routed.numel():
-                    capture_out_sensitivity(
-                        params["capture_sens"], self.gates[e], self.ups[e], self.downs[e],
-                        g[routed], u[routed], self.activation_fn, self.act_limit, sw[routed], self.act_limit2
-                    )
-            a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
-            self.activation_fn_call(g, u, a, self.act_limit)
-            if a.shape[-1] < self.downs[e].in_features:
-                a = torch.nn.functional.pad(a, (0, self.downs[e].in_features - a.shape[-1]))
-            pass_qmaps = params.get("capture_qmaps")
-            down = self.downs[e]
-            if down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps):
-                if aff_w is not None:
-                    params["capture_row_w"] = aff_w[:, e]
-                try:
-                    down.capture_H(a, params)
-                finally:
-                    params.pop("capture_row_w", None)
+        experts = selected_experts[0].tolist()
+        cap = params["capture"]
+        pass_qmaps = params.get("capture_qmaps")
+
+        # Deduplicate input capture_H across experts sharing the same qmap (typically all ups/gates
+        # share one input qmap and receive the exact same x): call capture_H once per (qmap, width)
+        # instead of 2*E redundant count_inf_nan launches, while still running real Linear.forward
+        groups = {}
+        for e in experts:
+            for l in (self.ups[e], self.gates[e]):
+                if l.out_features and l.qmap and (pass_qmaps is None or l.qmap in pass_qmaps):
+                    groups.setdefault((l.qmap, l.in_features), []).append(l)
+        for (qmap, in_f), ls in groups.items():
+            x_in = x if x.shape[-1] >= in_f else F.pad(x, (0, in_f - x.shape[-1]))
+            if qmap not in cap:
+                cap[qmap] = ls[0].init_H_data(True)
+            d = cap[qmap]
+            first_key = d["first_key"]
+            first = next((l for l in ls if l.key == first_key), ls[0])
+            before = d["inf_nan"].clone()
+            first.capture_H(x_in, params)
+            rest = len(ls) - 1
+            if rest:
+                delta = d["inf_nan"] - before
+                d["num_total"] += x_in.numel() * rest
+                d["inf_nan"] += delta * rest
+        no_cap_params = {k: v for k, v in params.items() if k != "capture"}
+
+        # Pre-extract routed (expert, token) pairs once across all experts (1 sync instead of E)
+        # so output sensitivity runs a single batched gated_act_slopes over only the routed rows
+        sens = params.get("capture_sens") if sens_weights is not None else None
+        r_counts = None
+        tok_all = exp_all = w_all = g_routed = u_routed = None
+        if sens is not None and len(experts):
+            sw_sel = sens_weights if (len(experts) == sens_weights.shape[1] and
+                                      experts == list(range(len(experts)))) else sens_weights[:, experts]
+            nz = sw_sel.t().nonzero()
+            if nz.numel():
+                exp_all = nz[:, 0]
+                tok_all = nz[:, 1]
+                w_all = sw_sel[tok_all, exp_all]
+                r_counts = torch.bincount(exp_all, minlength = len(experts)).tolist()
+
+        # Defer per-expert non-finite row count sync to one .tolist() after the loop
+        down_bad = torch.zeros((len(experts),), dtype = torch.long, device = x.device)
+        down_slots = []
+        T = x.shape[0]
+        use_cpp = self._can_capture_cpp(x, experts, aff_w)
+        if use_cpp:
+            from .quant.fp16 import LinearFP16  # noqa: F401
+            act_id = {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}[self.activation_fn]
+            interm_n = self.ups[experts[0]].out_features
+            interm_fp32 = self.interm_dtype == torch.float
+            xc = x if x.is_contiguous() else x.contiguous()
+            ups_bc = [self.ups[e].inner.bc for e in experts]
+            gates_bc = [self.gates[e].inner.bc for e in experts]
+            down_H = []
+            down_inf = []
+            for j, e in enumerate(experts):
+                down = self.downs[e]
+                if down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps):
+                    if down.qmap not in cap:
+                        cap[down.qmap] = down.init_H_data(True)
+                    hd = cap[down.qmap]
+                    hd["num_total"] += T * down.in_features
+                    down_inf.append(hd["inf_nan"])
+                    if hd["first_key"] == down.key:
+                        down_H.append(hd["H"])
+                        down_slots.append((j, down.qmap))
+                    else:
+                        down_H.append(None)
+                else:
+                    down_inf.append(None)
+                    down_H.append(None)
+            if r_counts is not None:
+                total_r = tok_all.shape[0]
+                dt = torch.float if interm_fp32 else torch.half
+                g_routed = torch.empty((total_r, interm_n), dtype = dt, device = xc.device)
+                u_routed = torch.empty((total_r, interm_n), dtype = dt, device = xc.device)
+            ext.moe_capture_experts(
+                xc, ups_bc, gates_bc, act_id, float(self.act_limit), float(self.act_limit2), interm_fp32,
+                down_H, down_inf, down_bad, tok_all, r_counts or [], g_routed, u_routed,
+            )
+        else:
+            r_off = 0
+            for j, e in enumerate(experts):
+                u = self.ups[e].forward(x, no_cap_params)
+                g = self.gates[e].forward(x, no_cap_params)
+                if r_counts is not None:
+                    cnt = r_counts[j]
+                    if cnt:
+                        if g_routed is None:
+                            total_r = tok_all.shape[0]
+                            g_routed = torch.empty((total_r, g.shape[-1]), dtype = g.dtype, device = g.device)
+                            u_routed = torch.empty((total_r, u.shape[-1]), dtype = u.dtype, device = u.device)
+                        rt = tok_all[r_off : r_off + cnt]
+                        torch.index_select(g, 0, rt, out = g_routed[r_off : r_off + cnt])
+                        torch.index_select(u, 0, rt, out = u_routed[r_off : r_off + cnt])
+                        r_off += cnt
+                a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                self.activation_fn_call(g, u, a, self.act_limit)
+                if a.shape[-1] < self.downs[e].in_features:
+                    a = F.pad(a, (0, self.downs[e].in_features - a.shape[-1]))
+                down = self.downs[e]
+                if down.qmap and (pass_qmaps is None or down.qmap in pass_qmaps):
+                    if aff_w is not None:
+                        params["capture_row_w"] = aff_w[:, e]
+                    try:
+                        down.capture_H(a, params, bad_rows_out = down_bad[j : j + 1])
+                    finally:
+                        params.pop("capture_row_w", None)
+                    if cap[down.qmap]["first_key"] == down.key:
+                        down_slots.append((j, down.qmap))
+
+        if down_slots:
+            bad_list = down_bad.tolist()
+            for j, qmap in down_slots:
+                c = T - bad_list[j]
+                if c:
+                    cap[qmap]["count"] += c
+
+        if g_routed is not None:
+            capture_out_sensitivity_batched(
+                sens,
+                [self.gates[e] for e in experts],
+                [self.ups[e] for e in experts],
+                [self.downs[e] for e in experts],
+                g_routed, u_routed, exp_all, r_counts,
+                self.activation_fn, self.act_limit, w_all, self.act_limit2,
+            )
+
+
+    def _can_capture_cpp(self, x, experts, aff_w) -> bool:
+        """True when ext.moe_capture_experts runs the exact same BC_LinearFP16 + C++ activation +
+        down Hessian capture without Python inner-loop overhead (zero weight duplication)."""
+        if aff_w is not None or not experts or x.dim() != 2 or x.dtype != torch.half:
+            return False
+        if self.activation_fn not in ("silu", "gelu", "relu2", "swiglu_oai", "swiglu_softcap"):
+            return False
+        if self.interm_dtype not in (torch.half, torch.float):
+            return False
+        from .quant.fp16 import LinearFP16
+        interm_n = self.ups[experts[0]].out_features
+        if interm_n <= 0 or interm_n > 4096:
+            return False
+        in_f = x.shape[-1]
+        for e in experts:
+            u, g, d = self.ups[e], self.gates[e], self.downs[e]
+            if u.out_features != interm_n or g.out_features != interm_n or d.in_features != interm_n:
+                return False
+            for l in (u, g):
+                inn = l.inner
+                if (type(inn) is not LinearFP16 or inn._pinned_store is not None or
+                    inn.weight.device != x.device or inn.weight.dtype != torch.half or
+                    l.in_features != in_f or l.lora_a_tensors or
+                    l.pre_scale != 1.0 or l.softcap != 0.0 or l.post_scale != 1.0 or
+                    (l.out_dtype or torch.half) != self.interm_dtype or
+                    (l.trim_padded_out and l.out_features != l.out_features_unpadded)):
+                    return False
+        return True
 
 
     @override
@@ -2228,6 +2433,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             "shared_experts_post_norm": _export(self.shared_experts_post_norm),
             "router_pre_norm": _export(self.router_pre_norm),
             "routed_pre_norm": _export(self.routed_pre_norm),
+            "routed_latent_norm": _export(self.routed_latent_norm),
             "routed_post_norm": _export(self.routed_post_norm),
             "device": self.device,
         }
@@ -2321,6 +2527,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             shared_experts_post_norm = _import("shared_experts_post_norm"),
             router_pre_norm = _import("router_pre_norm"),
             routed_pre_norm = _import("routed_pre_norm"),
+            routed_latent_norm = _import("routed_latent_norm"),
             routed_post_norm = _import("routed_post_norm"),
         )
 

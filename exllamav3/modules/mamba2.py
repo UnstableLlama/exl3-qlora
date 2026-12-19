@@ -300,6 +300,9 @@ class Mamba2(Module):
     def unload(self):
         self.bc = None
         self.bc_k_in = None
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
         self.bc_n_in = None
         self.bc_n_out = None
         self.bc_padded_in = False
@@ -368,8 +371,7 @@ class Mamba2(Module):
 
     def _lora_refresh(self):
         # The decode graph binds the in/o projections' base weights and never sees a runtime
-        # LoRA: fall back to the torch path while one is attached (recomputed only when an
-        # adapter was attached or detached, lora_epoch)
+        # LoRA: fall back to the torch path while one is attached (recomputed on lora_epoch)
         self._lora_epoch = lora_epoch.value
         self._lora_any = has_runtime_lora(self.in_proj, self.o_proj)
 
@@ -389,6 +391,7 @@ class Mamba2(Module):
 
         if self._lora_epoch != lora_epoch.value:
             self._lora_refresh()
+
         bsz, seqlen, _ = x.shape
         save_history = params.get("recurrent_history", False)
         # Token-by-token speculative pass (recurrent draft models), see GatedDeltaNet.forward
@@ -434,16 +437,13 @@ class Mamba2(Module):
         # Fused C++ path for decode, generalized over (bsz, seqlen) up to (_BC_MAX_BSZ,
         # _BC_MAX_QLEN) and over save_history (needed for MTP draft/verify). Runs the entire
         # layer in one call, replayed through an internal CUDA graph per (bsz, seqlen, history)
-        # shape from the third invocation of that shape on. The graph reads the in/out
-        # projection trellis weights directly and never sees a runtime LoRA, so fall back to
-        # the python path while one is loaded (guard per call: the graph is cached and a LoRA
-        # can be attached/detached after build)
+        # shape from the third invocation of that shape on
         if (
             self.bc is not None and save_state and
             recurrent_slots is not None and
             x.dtype == torch.float16 and x.is_contiguous() and
             1 <= bsz <= _BC_MAX_BSZ and 1 <= seqlen <= _BC_MAX_QLEN and
-            not spec_step and not self._lora_any
+            not spec_step and not (self._lora_any and params.get("use_lora", True))
         ):
             stage_key = id(rsl) if save_history else 0
             if self.bc.needs_configure(bsz, seqlen, save_history, stage_key):

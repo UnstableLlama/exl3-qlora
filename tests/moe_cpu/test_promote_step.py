@@ -221,3 +221,35 @@ def test_promo_drain_waits_on_every_device_stream():
     host._promo = {i: dict(stream = SimpleNamespace(synchronize = lambda i = i: waited.append(i))) for i in (0, 1)}
     host.promo_drain()
     assert waited == [0, 1]
+
+
+def test_prefill_decide_skips_hist_decay_and_snapshot(device):
+    """Prefill-size passes (rows >= stream_min_rows) leave _split_hist and ps.prev untouched."""
+    ip = SimpleNamespace()
+    modules = [_split_module(ip, device) for _ in range(3)]
+    with torch.inference_mode():
+        ps = bsc._split_promote_land(ip, modules)
+        before = [m._split_hist.clone() for m in modules]
+        bsc._split_promote_decide(ps, 64)
+        torch.cuda.synchronize(device)
+    for i, m in enumerate(modules):
+        assert torch.equal(m._split_hist, before[i])
+    assert ps.snap_ev == {}
+    assert not ps.prev.any()
+
+
+@pytest.mark.nogpu
+def test_prefill_swap_tick_does_not_count_decode_steps(monkeypatch):
+    """Prefill-size passes leave decode step/swap counters untouched while still landing transfers."""
+    calls = _record_steps(monkeypatch)
+    ip = InferParams()
+    layers = _text_layers(ip)
+    layers[0]._split_submit_rows = 64
+    BlockSparseMLP_CPU._split_swap_tick(layers[0])
+    assert layers[0]._swap_tick_count == 0
+    assert layers[0]._split_step_count == 0
+    assert calls == ["land"]
+    layers[0]._split_submit_rows = 1
+    BlockSparseMLP_CPU._split_swap_tick(layers[0])
+    assert layers[0]._swap_tick_count == 1
+    assert layers[0]._split_step_count == 1

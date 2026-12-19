@@ -140,6 +140,13 @@ Set to `0` to run every prefill mix through the deterministic tiled kernel and t
 residual update in its own launch. Tensor-parallel ranks take the deterministic path whatever the
 setting.
 
+### `EXL3_GR_CUDA` (default: `1`)
+
+Native `sm_80+` CUDA tensor-core path for non-TP `GatedResidual` mixes in the `R = 9..256` range
+(`hc_mix.cu`: `gr_mix_norm_apply`, `gr_mix_silu_post`, `gr_mix_gate_upx`), reading `upx_h` directly
+without the per-call transpose used by `gr_mix_triton`. Set to `0` to fall back to the Triton path
+for A/B testing.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
@@ -251,30 +258,44 @@ Union-grouped sparse prefill for QSA layers. Consecutive query rows are processe
 blocks any row of a group selected are loaded from the K/V cache once and masked per
 (query, block), which gives the same result as attending row by row. Applies to single-sequence
 prefill chunks of 256 rows or more whose compression ratio and head dimension are powers of two
-in the supported range. Set to `0` to disable.
+in the supported range. Quantized caches dequantize to FP16 once per chunk and run the FP16 union
+kernel (see `EXL3_QSA_DEQUANT_TOKENS`). Set to `0` to disable.
+
+### `EXL3_QSA_DEQUANT_TOKENS` (default: `131072`)
+
+Transient VRAM budget, in tokens, of the FP16 K/V that a quantized QSA cache's union sparse
+prefill dequantizes once instead of dequantizing each selected block every time a row group loads
+it. Sequences fitting within the budget dequantize every page of their window once; longer
+sequences dequantize only the selected blocks in budget-sized slabs of query rows. At the default
+`131072`, peak transient VRAM is up to ~256 MiB per device on Qwen3.8 / Qwen4 (2 KiB/token). Lower
+to tighten VRAM headroom, or set to `0` to fall back to online per-group dequantization with no
+FP16 staging buffer.
 
 ### `EXL3_SPARSE_KV_SYSMEM` (default: `0`)
 
 Offload the large K/V pools of eligible sparse attention layers — QSA layers (`k`/`v` or quantized
-`qk`/`qv`/`sk`/`sv`, plus `raw_k`) and fine-grained DSA CSA layers (`compress_rate <= 16`:
-`pool_c`/`pool_q`/`pool_s` and `pool_r`) — to page-locked host RAM exposed via zero-copy device
-views (`pinned_cuda_view`), leaving only the compact indexer planes (`pooled` / `pool_idx`) and
-coarse HCA pools in VRAM. Decode kernels (including the graphed `BC_Attention` and
-`BC_DSV4Attention` paths) read the selected tokens directly over PCIe; multi-query prefill chunks
-stage only the unique referenced blocks/entries once into transient VRAM so GPU L2 bypass does not
-re-read them across query groups. Each offloaded layer is backed by a `PinnedArena` that checks
-`MemAvailable` against `EXL3_HOST_MEM_RESERVE_MB` before mapping and refuses cleanly rather than
-triggering an OS OOM. Equivalent to `Cache(..., sysmem=True)` (an explicit `sysmem` or
-`sysmem_num_layers` argument on `Cache`, or `-csl` / `--cache_sysmem_layers` via `model_init`,
-overrides this variable). Ignored on dense / non-sparse cache layers.
+`qk`/`qv`/`sk`/`sv`, plus `raw_k`), fine-grained DSA CSA layers (`compress_rate <= 16`:
+`pool_c`/`pool_q`/`pool_s` and `pool_r`), and sparse indexed MLA layers (`k`/`qk`+`sk`, `v`, plus
+raw `k_idx` when `k_pool` is present) — to page-locked host RAM exposed via zero-copy device views
+(`pinned_cuda_view`), leaving only the compact indexer planes (`pooled` / `pool_idx` / `k_pool`,
+or `k_idx` when `k_pool` is absent) and coarse HCA pools in VRAM. Decode kernels (including the
+graphed `BC_Attention`, `BC_DSV4Attention`, and `BC_MLAttention` paths) read the selected tokens
+directly over PCIe; multi-query prefill chunks stage only the unique referenced entries or active
+pages once into transient VRAM so GPU L2 bypass does not re-read them across query groups. Each
+offloaded layer is backed by a `PinnedArena` that checks `MemAvailable` against
+`EXL3_HOST_MEM_RESERVE_MB` before mapping and refuses cleanly rather than triggering an OS OOM.
+Equivalent to `Cache(..., sysmem=True)` (an explicit `sysmem` or `sysmem_num_layers` argument on
+`Cache`, or `-csl` / `--cache_sysmem_layers` via `model_init`, overrides this variable). Ignored on
+dense / non-sparse cache layers.
 
 ### `EXL3_SPARSE_KV_SYSMEM_LAYERS` (default: unset)
 
-Integer cap on how many eligible sparse layers (first N, skipping dense and DSA HCA layers) to
-offload to pinned system RAM: `0` disables, `-1` offloads all eligible layers, and a positive value
-`N` enables sysmem offload for up to `N` layers without needing `EXL3_SPARSE_KV_SYSMEM=1`. When set,
-takes precedence over `EXL3_SPARSE_KV_SYSMEM`; overridden by `Cache(..., sysmem=False)` or an
-explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`) argument.
+Integer cap on how many eligible sparse layers (first N, skipping dense MLA/attention and DSA HCA
+layers) to offload to pinned system RAM: `0` disables, `-1` offloads all eligible layers, and a
+positive value `N` enables sysmem offload for up to `N` layers without needing
+`EXL3_SPARSE_KV_SYSMEM=1`. When set, takes precedence over `EXL3_SPARSE_KV_SYSMEM`; overridden by
+`Cache(..., sysmem=False)` or an explicit `sysmem_num_layers` / `--cache_sysmem_layers` (`-csl`)
+argument.
 
 ### `EXL3_QSA_HOT_TOKENS` (default: auto)
 
@@ -479,6 +500,20 @@ Print every GEMM autotune candidate (shape, LDS, blocks per WGP before and after
 and synchronize after each probe and measurement launch, naming it first, so a launch that never
 completes is identified instead of hanging silently. Autotune-only; it does not affect tuned
 launches.
+
+## Runtime LoRA
+
+### `EXL3_LORA_GRAPH` (default: `1`)
+
+Apply attached runtime LoRA adapters (`LoRA.from_directory()`) inside the captured C++/CUDA decode graphs (`BC_Attention`, `BC_GatedDeltaNetSplit`, `BC_GatedMLP`, `BC_MLP`, and `BC_BlockSparseMLP` shared experts) via `BC_LoRA`. Keeps adapted decode on the graphed path with zero overhead when no adapter is attached. Set to `0` to force adapted modules onto the unfused per-linear Python path (useful as an A/B reference).
+
+### `EXL3_MOE_LORA_BANK` (default: `1`)
+
+Batch routed-expert runtime LoRA deltas in `BlockSparseMLP` for decode-sized batches by stacking a layer's uniform-shape expert `A`/`B` tensors into contiguous `[E, r, in]` / `[E, r, out]` views (`_ExpertLoRABank`). Up to 64 `(token, expert)` assignments (and always when `num_experts > 128`) it gathers active experts with `index_select` + `bmm`; above that up to `EXL3_MOE_LORA_BANK_MAX` it uses dense masked `addmm_`. Set to `0` to run the per-expert Python loop everywhere.
+
+### `EXL3_MOE_LORA_BANK_MAX` (default: `256`)
+
+Maximum total `(token, expert)` assignments per layer routed through `_ExpertLoRABank` before handing back to the per-expert loop (prefill-sized batches where each active expert already has enough rows for efficient GEMMs).
 
 ## Sampling
 
@@ -1070,7 +1105,7 @@ Enable GPU/CPU handoff profiling, for debug purposes.
 ### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`, ROCm: `0`)
 
 Use expandable segments for all Torch allocations. Opt out with a value of 0 or by explicitly
-setting `PYTORCH_CUDA_ALLOC_CONF`.
+setting `PYTORCH_ALLOC_CONF` or its CUDA alias `PYTORCH_CUDA_ALLOC_CONF`.
 
 On ROCm it is off unless set to `1`: where the driver cannot reserve virtual address ranges, every
 allocation after the first fails as out of memory. With `1` it is turned on like on CUDA, unless the
@@ -1419,7 +1454,16 @@ kernels are unaffected (compiled with asserts off).
 
 ### `EXL3_QT_OPTIMIZED`
 
+On ROCm gfx1201 and CUDA (sm_80+), leaving this variable unset enables the grouped kernels for
+256-weight integer tiles. Either override (`0` or `1`) bypasses them and selects one of the two
+original implementations.
+
 Forces the quantizer's dense trellis specializations (`quantize_tiles_optimized.cuh`) on (`1`) or
 off (`0`) regardless of the per-architecture dispatch (on for every K on sm_120; per K and codebook
 on Ada and Ampere where measured faster; the original kernels elsewhere). For experiments only: the
 choice also sizes the quantizer's scratch buffers.
+
+On ROCm gfx1201 the alternating half-integer quantizer uses a separate kernel by default.
+Setting this variable to either `0` or `1` selects the generic half-integer kernel. On CUDA
+(sm_80+), the shared-memory half-integer specialization is enabled by default and `0` selects
+the generic kernel.

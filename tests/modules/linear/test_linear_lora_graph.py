@@ -73,12 +73,14 @@ def test_run_lora_matches_reference(tmp_path, device, rows, out_fp32):
     bc.run_lora(x, y_lora)
     ref = y.float().view(-1, n) + delta_ref(x, a, b)
     err = rel_max_err(y_lora.view(-1, n), ref)
-    # fp16 output: one rounding of y + delta; fp32: accumulation order only
-    assert err <= (4e-3 if not out_fp32 else 1e-4), f"rows {rows}: rel max err {err:.2e}"
+    # Fused tensor-core path (m > 8 || r > 32) quantizes intermediate t to fp16 for m16n8k16 MMA;
+    # scalar path (m <= 8 && r <= 32) keeps fp32 t. Both stay well within 4e-3 relative max error.
+    tol = 4e-3 if (not out_fp32 or rows > 8 or r > 32) else 1e-4
+    assert err <= tol, f"rows {rows}: rel max err {err:.2e}"
     # The delta itself is what the kernels add, so it must also be visible against a zero base
     z = torch.zeros_like(y)
     bc.run_lora(x, z)
-    assert rel_max_err(z.view(-1, n), delta_ref(x, a, b)) <= (4e-3 if not out_fp32 else 1e-4)
+    assert rel_max_err(z.view(-1, n), delta_ref(x, a, b)) <= tol
 
     bc.set_lora(None, None)
     assert not bc.has_lora()
@@ -399,3 +401,199 @@ def test_lora_key_matching_and_rank_alpha_patterns(tmp_path, device):
     assert torch.allclose(mv.lora_b_tensors[lora].float(), torch.full((16, n), 8e-3, device = device), rtol = 2e-2)
     lora.unload()
     assert not mq.lora_a_tensors and not mv.lora_a_tensors
+
+
+@torch.inference_mode()
+def test_use_lora_toggle_without_graph_invalidation(tmp_path, device):
+    """Per-pass use_lora=False/True toggle on Linear, BC_GatedMLP, and BC_GatedDeltaNetSplit.
+
+    Verifies that:
+    - use_lora=False produces bit-exact base outputs while an adapter remains attached,
+    - use_lora=True applies the attached adapter,
+    - alternating use_lora=True and use_lora=False keeps both graphs captured independently
+      (including BC_GatedDeltaNetSplit when qkv_proj LoRA changes conv_fused between the two)."""
+    from exllamav3.ext import exllamav3_ext as ext
+    from exllamav3.modules.mlp import GatedMLP, MAX_BSZN
+
+    # 1. Linear.forward respects params["use_lora"]
+    k, n, r = 256, 256, 8
+    lin = build(tmp_path / "lin", device, k, n, seed = 71)
+    gen = generator(72)
+    a, b = adapter(k, n, r, gen, device)
+    x = (torch.randn((1, 2, k), generator = gen) * 0.5).half().to(device)
+    y_base = lin.forward(x, {}, out_dtype = torch.float)
+    owner = object()
+    lin.lora_a_tensors[owner], lin.lora_b_tensors[owner] = a, b
+    y_on = lin.forward(x, {"use_lora": True}, out_dtype = torch.float)
+    y_off = lin.forward(x, {"use_lora": False}, out_dtype = torch.float)
+    assert torch.equal(y_off, y_base)
+    assert not torch.equal(y_on, y_base)
+    assert rel_max_err((y_on - y_base).view(-1, n), delta_ref(x, a, b)) <= 2e-2
+
+    # 2. BC_GatedMLP alternating use_lora=True / use_lora=False
+    gate = build(tmp_path / "g", device, k, n, seed = 73)
+    up = build(tmp_path / "u", device, k, n, seed = 74)
+    down = build(tmp_path / "d", device, n, k, seed = 75)
+    guh = torch.empty((2, MAX_BSZN, k), dtype = torch.half, device = device)
+    gu = torch.empty((2, MAX_BSZN, n), dtype = torch.half, device = device)
+    act_buf = torch.empty((1, MAX_BSZN, n), dtype = torch.half, device = device)
+    down_xh = torch.empty((1, MAX_BSZN, n), dtype = torch.half, device = device)
+    bc_mlp = ext.BC_GatedMLP(
+        guh, gu, act_buf, down_xh, None, None, None, 0.0, False, False,
+        True, False, False, gate.inner.bc, up.inner.bc, down.inner.bc, 0.0,
+    )
+    xm = (torch.randn((1, 1, k), generator = gen) * 0.5).half().to(device)
+    ym_base = torch.empty((1, 1, k), dtype = torch.float, device = device)
+    for _ in range(3):
+        bc_mlp.run_bszN(xm, ym_base)
+
+    ag, bg = adapter(k, n, r, gen, device)
+    ad, bd = adapter(n, k, r, gen, device)
+    gate.inner.bc.set_lora(ag, bg)
+    down.inner.bc.set_lora(ad, bd)
+
+    ym_on_ref = torch.empty_like(ym_base)
+    for _ in range(3):
+        bc_mlp.run_bszN(xm, ym_on_ref, True)
+    assert not torch.allclose(ym_on_ref, ym_base, atol = 1e-4)
+
+    ym_tmp = torch.empty_like(ym_base)
+    for _ in range(4):
+        bc_mlp.run_bszN(xm, ym_tmp, False)
+        assert torch.equal(ym_tmp, ym_base), "BC_GatedMLP use_lora=False drifted from base"
+        bc_mlp.run_bszN(xm, ym_tmp, True)
+        assert torch.equal(ym_tmp, ym_on_ref), "BC_GatedMLP use_lora=True drifted after toggle"
+
+    # 3. BC_GatedDeltaNetSplit alternating use_lora=True / use_lora=False (incl. qkv_proj & o_proj)
+    hs, nk, nv, kd, vd = 256, 2, 2, 128, 128
+    qkv_dim = nk * kd * 2 + nv * vd
+    v_dim = nv * vd
+    qkv_m = build(tmp_path / "gdn_qkv", device, hs, qkv_dim, seed = 81)
+    z_m = build(tmp_path / "gdn_z", device, hs, v_dim, seed = 82)
+    o_m = build(tmp_path / "gdn_o", device, v_dim, hs, seed = 83)
+    w_b = (torch.randn(nv, hs, generator = gen) * 0.05).half().to(device)
+    w_a = (torch.randn(nv, hs, generator = gen) * 0.05).half().to(device)
+    b_bc = ext.BC_LinearFP16(w_b.T.contiguous(), None)
+    a_bc = ext.BC_LinearFP16(w_a.T.contiguous(), None)
+    ba_wt = torch.cat([w_b, w_a], dim = 0).contiguous()
+    norm_bc = ext.BC_GatedRMSNorm(torch.ones(vd, dtype = torch.float, device = device), 1e-6, 0.0, 1)
+    bc_gdn = ext.BC_GatedDeltaNetSplit(
+        qkv_m.inner.bc, z_m.inner.bc, o_m.inner.bc, ba_wt, None, b_bc, a_bc,
+        torch.zeros((nv,), dtype = torch.bfloat16, device = device),
+        torch.zeros((nv,), dtype = torch.float, device = device),
+        nk, nv, kd, vd,
+        torch.randn((qkv_dim, 4), generator = gen).bfloat16().to(device) * 0.1,
+        None, norm_bc, 1.0,
+    )
+    bsz, seq = 1, 1
+    bc_gdn.configure_slot(
+        bsz, seq, False,
+        torch.empty((bsz, seq, qkv_dim), dtype = torch.float, device = device),
+        torch.empty((bsz, seq, nv, vd), dtype = torch.float, device = device),
+        torch.empty((bsz, seq, 2 * nv), dtype = torch.float, device = device),
+        torch.empty((bsz, seq, nv), dtype = torch.bfloat16, device = device),
+        torch.empty((bsz, seq, nv), dtype = torch.float, device = device),
+        torch.empty((bsz, qkv_dim, seq), dtype = torch.bfloat16, device = device),
+        torch.empty((bsz, seq, qkv_dim), dtype = torch.bfloat16, device = device),
+        torch.empty((bsz, seq, nv, vd), dtype = torch.bfloat16, device = device),
+        torch.empty((bsz, seq, v_dim), dtype = torch.half, device = device),
+        torch.empty((bsz * seq, hs), dtype = torch.half, device = device),
+        torch.empty((bsz * seq, hs), dtype = torch.half, device = device),
+        torch.empty((bsz * seq, v_dim), dtype = torch.half, device = device),
+    )
+    xg = (torch.randn((bsz, seq, hs), generator = gen) * 0.5).half().to(device)
+    conv0 = torch.zeros((1, qkv_dim, 4), dtype = torch.bfloat16, device = device)
+    rec0 = torch.zeros((1, 1, nv, kd, vd), dtype = torch.float, device = device)
+    slots = torch.zeros((1,), dtype = torch.int32, device = device)
+
+    yg_base = torch.empty((bsz, seq, hs), dtype = torch.float, device = device)
+    for _ in range(3):
+        c, rs = conv0.clone(), rec0.clone()
+        bc_gdn.run_bszN(xg, yg_base, c, rs, slots, slots, False, None)
+
+    aqkv, bqkv = adapter(hs, qkv_dim, r, gen, device)
+    ao, bo = adapter(v_dim, hs, r, gen, device)
+    ab, bb = adapter(hs, nv, r, gen, device)
+    qkv_m.inner.bc.set_lora(aqkv, bqkv)
+    o_m.inner.bc.set_lora(ao, bo)
+    b_bc.set_lora(ab, bb)
+
+    yg_on_ref = torch.empty_like(yg_base)
+    for _ in range(3):
+        c, rs = conv0.clone(), rec0.clone()
+        bc_gdn.run_bszN(xg, yg_on_ref, c, rs, slots, slots, False, None, True)
+    assert not torch.allclose(yg_on_ref, yg_base, atol = 1e-4)
+
+    yg_tmp = torch.empty_like(yg_base)
+    for _ in range(4):
+        c, rs = conv0.clone(), rec0.clone()
+        bc_gdn.run_bszN(xg, yg_tmp, c, rs, slots, slots, False, None, False)
+        assert torch.equal(yg_tmp, yg_base), "BC_GatedDeltaNetSplit use_lora=False drifted from base"
+        c, rs = conv0.clone(), rec0.clone()
+        bc_gdn.run_bszN(xg, yg_tmp, c, rs, slots, slots, False, None, True)
+        assert torch.equal(yg_tmp, yg_on_ref), "BC_GatedDeltaNetSplit use_lora=True drifted after toggle"
+
+
+@pytest.mark.parametrize("r", [16, 64, 128, 192])
+@pytest.mark.parametrize("out_fp32", [False, True])
+@torch.inference_mode()
+def test_fused_mma_varying_rows_and_graph_patching(tmp_path, device, r, out_fp32):
+    """Exercise single-launch lora_fused_mma_kernel across ranks > 32, > 128, mixed scalar/fused
+    row sequences on the same BC_LoRA, and captured CUDA-graph replay with changing x/y pointers."""
+    from exllamav3.ext import exllamav3_ext as ext
+    from exllamav3.modules.mlp import MAX_BSZN
+
+    k, n = 1024, 512
+    module = build(tmp_path / "lin", device, k, n, seed = 91 + r)
+    bc = module.inner.bc
+    gen = generator(97 + r + int(out_fp32))
+    a, b = adapter(k, n, r, gen, device, std = 0.03)
+    bc.set_lora(a, b)
+
+    # Interleave scalar (m <= 8 when r <= 32) and fused (m > 8 or r > 32) on the same BC_LoRA
+    # to verify disjoint scratch & sense-reversing dirty-range clearing across varying m
+    for m in [32, 1, 16, 32, 4, 17, 128, 7, 32]:
+        x = (torch.randn((1, m, k), generator = gen) * 0.5).half().to(device)
+        y0 = (torch.randn((1, m, n), generator = gen) * 0.5).to(device = device, dtype = torch.float if out_fp32 else torch.half)
+        y = y0.clone()
+        bc.run_lora(x, y)
+        y_rep = y0.clone()
+        bc.run_lora(x, y_rep)
+        assert torch.equal(y, y_rep), f"non-deterministic fused LoRA output for r={r} m={m} out_fp32={out_fp32}"
+        ref = y0.float().view(-1, n) + delta_ref(x, a, b)
+        assert rel_max_err(y.view(-1, n), ref) <= 5e-3, f"r={r} m={m} out_fp32={out_fp32}"
+
+    # Verify captured CUDA-graph pointer patching (GP_lora_x & GP_lora_y on the single fused node)
+    # when distinct x and y buffers are passed on successive replays at m=16
+    if r == 64 and not out_fp32:
+        gate = build(tmp_path / "g", device, k, n, seed = 101)
+        up = build(tmp_path / "u", device, k, n, seed = 102)
+        down = build(tmp_path / "d", device, n, k, seed = 103)
+        guh = torch.empty((2, MAX_BSZN, k), dtype = torch.half, device = device)
+        gu = torch.empty((2, MAX_BSZN, n), dtype = torch.half, device = device)
+        act_buf = torch.empty((1, MAX_BSZN, n), dtype = torch.half, device = device)
+        down_xh = torch.empty((1, MAX_BSZN, n), dtype = torch.half, device = device)
+        bc_mlp = ext.BC_GatedMLP(
+            guh, gu, act_buf, down_xh, None, None, None, 0.0, False, False,
+            True, False, False, gate.inner.bc, up.inner.bc, down.inner.bc, 0.0,
+        )
+        ag, bg = adapter(k, n, r, gen, device, std = 0.02)
+        ad, bd = adapter(n, k, r, gen, device, std = 0.02)
+        gate.inner.bc.set_lora(ag, bg)
+        down.inner.bc.set_lora(ad, bd)
+
+        m = 16
+        # Warmup + capture + replay on buffer set 1, then replay on distinct buffer set 2
+        x1 = (torch.randn((1, m, k), generator = gen) * 0.5).half().to(device)
+        x2 = (torch.randn((1, m, k), generator = gen) * 0.5).half().to(device)
+        y1 = torch.empty((1, m, k), dtype = torch.float, device = device)
+        y2 = torch.empty((1, m, k), dtype = torch.float, device = device)
+        y2_ref = torch.empty((1, m, k), dtype = torch.float, device = device)
+
+        # Compute reference on x2 eagerly via base + LoRA by running warmup on x2 first
+        bc_mlp.run_bszN(x2, y2_ref, True)   # eager warmup run (captures on 2nd run)
+        bc_mlp.run_bszN(x1, y1, True)       # capture run on (x1, y1)
+        bc_mlp.run_bszN(x1, y1, True)       # replay 1 on (x1, y1)
+        bc_mlp.run_bszN(x2, y2, True)       # replay 2 patched to (x2, y2)!
+        assert rel_max_err(y2.view(-1, k), y2_ref.view(-1, k)) <= 5e-3, "Fused LoRA graph pointer patching mismatch"
+        assert not torch.allclose(y1, y2, atol = 1e-3), "Patched replay reused stale x1/y1 buffer"

@@ -340,19 +340,20 @@ class Model_LSMixin(ABC):
                         x_device = torch.device("cpu") if module.caps.get("prefer_cpu") or module.caps.get("x_cpu") else \
                             torch.device(active_devices[current_device_i])
 
-                        # Set VRAM limit if new device
+                        # Set VRAM limit if new device (skip devices already budgeted, e.g. attn_dev,
+                        # because set_memory_fraction_use adds current memory_reserved on top of use)
                         if load_device != torch.device("cpu") and load_device != prev_load_device:
                             prev_load_device = load_device
                             i = active_devices[current_device_i]
-                            if i not in touched_devices:
-                                touched_devices.append(i)
-                            i = active_devices[current_device_i]
-                            if reserve_per_device is not None:
-                                device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
-                            elif use_per_device is not None:
-                                device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
-                            else:
-                                raise RuntimeError("Logic error")
+                            if i not in device_budget:
+                                if i not in touched_devices:
+                                    touched_devices.append(i)
+                                if reserve_per_device is not None:
+                                    device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
+                                elif use_per_device is not None:
+                                    device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
+                                else:
+                                    raise RuntimeError("Logic error")
 
                         # (Re)create or backup hidden state (metadata)
                         if dummy_state is None:
@@ -374,7 +375,10 @@ class Model_LSMixin(ABC):
                                 config.stc.begin_deferred_load(arena = not pin)
                             module.load(load_device, max_chunk_size = max_chunk_size)
                             if defer:
-                                config.stc.end_deferred_load()
+                                # Keep the arena snapshot until the measuring forward and headroom
+                                # checks pass, so a post-load OOM rollback returns newly opened
+                                # 128 MiB slab blocks instead of pinning them on the spilled device
+                                config.stc.end_deferred_load(keep_snapshot = True)
                         if pin:
                             # Before the measuring forward, so the VRAM accounting reflects the
                             # pinned (host-resident) weights
@@ -410,14 +414,21 @@ class Model_LSMixin(ABC):
                                 ai = attn_dev.index
                                 transient = max(0, torch.cuda.max_memory_allocated(attn_dev) - attn_alloc_before)
                                 max_transient[ai] = max(max_transient.get(ai, 0), transient)
+                                alloc_now = torch.cuda.memory_allocated(attn_dev)
                                 free_now, _ = device_mem_info(attn_dev)
-                                reusable = free_now + torch.cuda.memory_reserved(attn_dev) - \
-                                    torch.cuda.memory_allocated(attn_dev)
-                                if torch.cuda.memory_allocated(attn_dev) + max_transient[ai] > device_budget[ai] or \
-                                    reusable < max_transient[ai] + autosplit_margin:
+                                reusable = free_now + torch.cuda.memory_reserved(attn_dev) - alloc_now
+                                if alloc_now + max_transient[ai] > device_budget[ai]:
+                                    budget_left = max(0, device_budget[ai] - alloc_now)
+                                    raise RuntimeError(
+                                        f"Insufficient VRAM budget on attention device cuda:{ai}: "
+                                        f"{budget_left >> 20} MiB of budget headroom left "
+                                        f"({alloc_now >> 20} / {device_budget[ai] >> 20} MiB allocated) "
+                                        f"for the largest transient measured on it ({max_transient[ai] >> 20} MiB)"
+                                    )
+                                if reusable < max_transient[ai] + autosplit_margin:
                                     raise RuntimeError(
                                         f"Insufficient VRAM on attention device cuda:{ai}: {reusable >> 20} MiB of "
-                                        f"headroom left for the largest transient measured on it "
+                                        f"physical headroom left for the largest transient measured on it "
                                         f"({max_transient[ai] >> 20} MiB) plus the {autosplit_margin >> 20} MiB margin"
                                     )
                             if measure:
@@ -495,9 +506,11 @@ class Model_LSMixin(ABC):
                         # Dereference extra dummy tensors
                         extra_dummy_out_states = None
 
-                        # We're good. For CPU-offloaded MoE layers, wait for the worker process
-                        # to finish loading this module's expert weights before advancing, so
-                        # load progress stays honest and rollbacks can't outrun the child
+                        # We're good. Commit the arena snapshot and, for CPU-offloaded MoE layers,
+                        # wait for the worker process to finish loading this module's expert weights
+                        # before advancing, so load progress stays honest and rollbacks can't outrun
+                        # the child
+                        config.stc.commit_deferred_load()
                         for h in getattr(config, "moe_cpu_hosts", {}).values():
                             h.commit_module(module.key)
                         fail = False
@@ -532,6 +545,12 @@ class Model_LSMixin(ABC):
                         for am in attached_modules.get(idx, ()):
                             am.config.stc.abort_deferred_load()
                             am.unload()
+                            if load_device.type == "cuda":
+                                am.config.stc.release_arena(load_device.index)
+                        if load_device.type == "cuda":
+                            # No further modules will allocate on load_device; drop its open-block
+                            # list so no slabs stay pinned beyond live weights on that device
+                            config.stc.release_arena(load_device.index)
                         dummy_state = None
                         # States the failed attempt exported belong to the module now retried elsewhere
                         if params.get("export_states"):
@@ -654,7 +673,13 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
-        x = self.run_section(x, params, 0, len(self.fwd_modules), False)
+        end = len(self.fwd_modules)
+        if params.get("skip_lm_head"):
+            for i in range(end - 1, -1, -1):
+                if self.fwd_modules[i][0].caps.get("logits_output"):
+                    end = i
+                    break
+        x = self.run_section(x, params, 0, end, False)
         hc_flush(params)
         params.pop("_gr_export_next", None)
         params.pop("resid_defer", None)

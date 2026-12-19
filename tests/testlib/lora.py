@@ -1,5 +1,5 @@
 """
-Synthetic PEFT adapters for runtime-LoRA tests and benchmarks: random lora_A / lora_B pairs over the linear
+Synthetic PEFT adapters for runtime-LoRA tests: random lora_A / lora_B pairs over the linear
 projections of a loaded model, written in the layout exllamav3.LoRA.from_directory reads
 (adapter_config.json + adapter_model.safetensors, base_model.model.<module key>.lora_{A,B}.weight).
 """

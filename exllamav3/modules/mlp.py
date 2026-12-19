@@ -137,6 +137,63 @@ def capture_out_sensitivity(
         acc["count"] += rows
 
 
+def capture_out_sensitivity_batched(
+    capture: dict,
+    gates: list,
+    ups: list,
+    downs: list,
+    g: torch.Tensor,
+    u: torch.Tensor,
+    expert_ids: torch.Tensor,
+    counts: list[int],
+    activation_fn: str,
+    act_limit: float,
+    weights: torch.Tensor,
+    act_limit2: float = 0.0,
+):
+    """
+    Batched equivalent of capture_out_sensitivity over only the routed rows of a group of experts:
+    g, u: (total_routed, n) concatenated routed outputs; expert_ids: (total_routed,) local slot
+    index in [0, len(gates)); counts: number of routed rows per slot; weights: (total_routed,)
+    routing weights. Runs gated_act_slopes once over only the routed rows and reduces per expert
+    with index_add_, preserving exact counts, accumulator schema, and never-routed omissions.
+    """
+    if g.numel() == 0:
+        return
+    n = g.shape[-1]
+    slopes = gated_act_slopes(activation_fn, g.reshape(-1, n), u.reshape(-1, n), act_limit, act_limit2)
+    if slopes is None:
+        return
+    num_e = len(gates)
+    w = weights.float().view(-1, 1)
+    dn_cache = {}
+    for linears, c in zip((ups, gates), slopes):
+        active = [(j, linears[j], counts[j]) for j in range(num_e)
+                  if counts[j] > 0 and linears[j] is not None and linears[j].qmap is not None]
+        if not active:
+            continue
+        c = torch.nan_to_num(c * w, nan = 0.0, posinf = 0.0, neginf = 0.0)
+        sums = torch.zeros((num_e, n), dtype = torch.double, device = g.device)
+        sums.index_add_(0, expert_ids, c.double().square())
+        dst_list = []
+        src_list = []
+        for j, linear, cnt in active:
+            acc = capture.get(linear.key)
+            if acc is None:
+                dn = dn_cache.get(j)
+                if dn is None:
+                    dn = dn_cache[j] = downs[j].inner.get_weight_tensor()[:n].float().square().sum(dim = 1).double().to(g.device)
+                acc = capture[linear.key] = {
+                    "sum": torch.zeros(n, dtype = torch.double, device = g.device),
+                    "count": 0,
+                    "down": dn,
+                }
+            dst_list.append(acc["sum"])
+            src_list.append(sums[j])
+            acc["count"] += cnt
+        torch._foreach_add_(dst_list, src_list)
+
+
 def merge_out_sensitivity(capture: dict, other: dict):
     """Fold the accumulators of another device's calibration shard into capture"""
     for key, acc in other.items():
@@ -173,6 +230,7 @@ class MLP(Module):
         qmap: str | None = None,
         out_dtype: torch.dtype = None,
         activation_fn: str = "silu",
+        act_limit: float = 0.0,
         intermediate_split_size: int | None = MAX_MLP_INTERMEDIATE,
         interm_dtype: torch.dtype = None,
         pad_to = 128,
@@ -189,6 +247,7 @@ class MLP(Module):
         self.out_dtype = out_dtype
         self.interm_dtype = interm_dtype
         self.activation_fn = activation_fn
+        self.act_limit = act_limit
         self.intermediate_size = intermediate_size
         self.intermediate_split_size = intermediate_split_size
         self.out_size = out_size or hidden_size
@@ -289,6 +348,9 @@ class MLP(Module):
             case "gelu_exact": self.activation_fn_call = F.gelu
             case "quick_gelu": self.activation_fn_call = lambda x: x * torch.sigmoid(1.702 * x)
             case "relu2": self.activation_fn_call = lambda x: torch.square(F.relu(x))
+            case "clamped_relu2":
+                c = float(act_limit) if act_limit else 16.0
+                self.activation_fn_call = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
             case "xielu": self.activation_fn_call = self.act_xielu
 
         self.tp_reduce = False
@@ -334,7 +396,7 @@ class MLP(Module):
         if (
             device != torch.device("cpu") and
             self.num_slices == 1 and
-            self.activation_fn in ("silu", "gelu", "relu2") and
+            self.activation_fn in ("silu", "gelu", "relu2", "clamped_relu2") and
             self.interm_dtype in (None, torch.half) and
             self.ups[0].quant_type == "exl3" and self.ups[0].inner.bc is not None and
             self.downs[0].quant_type == "exl3" and self.downs[0].inner.bc is not None
@@ -356,6 +418,7 @@ class MLP(Module):
             if down0.out_features != self.out_size:
                 yp = g_tensor_cache.get(device, (1, down0.out_features), self.out_dtype or torch.half, "mlp_yp")
 
+            bc_act_limit = (float(self.act_limit) if self.act_limit else 16.0) if self.activation_fn == "clamped_relu2" else 0.0
             self.bc = ext.BC_MLP(
                 xp = xp,
                 u = u,
@@ -366,9 +429,10 @@ class MLP(Module):
                 act_relu2 = self.activation_fn == "relu2",
                 up = up0.inner.bc,
                 down = down0.inner.bc,
-                act_limit = 0.0,
+                act_limit = bc_act_limit,
                 hidden_size = self.hidden_size,
                 out_size = self.out_size,
+                act_clamped_relu2 = self.activation_fn == "clamped_relu2",
             )
 
 
@@ -423,18 +487,17 @@ class MLP(Module):
     ) -> torch.Tensor:
 
         # Fused C++ path for single-token decode, replayed through an internal CUDA graph from
-        # the third invocation on. A runtime LoRA on up/down is handed to their BC_LinearEXL3
-        # and added inside the graph (_lora_refresh syncs it when an adapter is attached or
-        # detached; the cached graph re-records itself)
+        # the third invocation on
         if self._lora_epoch != lora_epoch.value:
             self._lora_refresh()
         bsz, q_len, _ = x.shape
+        use_lora = params.get("use_lora", True)
         if (
             self.bc is not None and bsz == 1 and q_len == 1 and
-            x.dtype == torch.float16 and x.is_contiguous() and self._lora_bc
+            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora)
         ):
             d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
-            self.bc.run_bsz1(x, d)
+            self.bc.run_bsz1(x, d, use_lora)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], d)
             return to2(d, out_dtype, self.out_dtype)
@@ -540,6 +603,7 @@ class MLP(Module):
                 "hidden_size": self.hidden_size,
                 "intermediate_size": self.intermediate_size,
                 "activation_fn": self.activation_fn,
+                "act_limit": self.act_limit,
                 "out_dtype": self.out_dtype,
                 "interm_dtype": self.interm_dtype,
                 "intermediate_split_size": self.intermediate_split_size,
@@ -976,15 +1040,15 @@ class GatedMLP(Module):
         bsz, q_len, dim = x.shape
         d = None
 
-        # Runtime LoRA routing: see _lora_refresh
-        gu_lora = self._lora_gu
+        use_lora = params.get("use_lora", True)
+        gu_lora = use_lora and self._lora_gu
 
         for s in r:
 
-            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and self._lora_bc:
+            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and (self._lora_bc or not use_lora):
                 d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                 xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                self.bc.run_bszN(xv, d.view(xv.shape))
+                self.bc.run_bszN(xv, d.view(xv.shape), use_lora)
 
             elif self.multi_gu[s] is None or bsz * q_len > 32:
                 g = self.gates[s].forward(x, params)

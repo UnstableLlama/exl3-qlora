@@ -167,16 +167,27 @@ class LoRA:
         if model.modules_dict is None:
             model.modules_dict = {m.key: m for m in model}
 
-        # Fallback suffix map keyed by ".layers.<rest>" -> unique Linear, so text-only PEFT
-        # adapters (model.layers.*) match VL checkpoints (model.language_model.layers.*) and
-        # vice versa when direct suffix matching misses.
+        # Fallback suffix map keyed by "layers.<rest>" -> unique Linear, restricted to text-backbone
+        # prefixes so text-only PEFT adapters (model.layers.*) match VL checkpoints
+        # (model.language_model.layers.*) and vice versa without ever cross-matching vision, audio,
+        # or MTP towers that also contain ".layers.".
+        _text_layer_prefixes = frozenset({"", "model", "language_model", "model.language_model"})
+
+        def _text_layers_suffix(path: str) -> str | None:
+            p = path[len("base_model.model."):] if path.startswith("base_model.model.") else path
+            if p.startswith("layers."):
+                return p
+            idx = p.find(".layers.")
+            if idx >= 0 and p[:idx] in _text_layer_prefixes:
+                return p[idx + 1:]
+            return None
+
         layers_suffix_map: dict[str, tuple[str, Linear] | None] = {}
         for mkey, mod in model.modules_dict.items():
             if not isinstance(mod, Linear):
                 continue
-            idx = mkey.find(".layers.")
-            if idx >= 0:
-                suf = mkey[idx + 1:]
+            suf = _text_layers_suffix(mkey)
+            if suf is not None:
                 layers_suffix_map[suf] = None if suf in layers_suffix_map else (mkey, mod)
 
         # Load per-linear LoRA weights, if present. Native QLoRA can also save
@@ -219,9 +230,9 @@ class LoRA:
                     break
 
             if target is None:
-                lidx = full_path.find(".layers.")
-                if lidx >= 0:
-                    match = layers_suffix_map.get(full_path[lidx + 1:])
+                suf = _text_layers_suffix(full_path)
+                if suf is not None:
+                    match = layers_suffix_map.get(suf)
                     if match is not None:
                         module_key, target = match
 
