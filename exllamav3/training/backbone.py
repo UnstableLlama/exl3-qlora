@@ -75,7 +75,9 @@ def _decoder_layout(model):
     hc = _is_expand_streams(mods[1]) if len(mods) > 1 else False
     # mHC layout (DeepSeek-V4 / GLM-5.3-Flash): the stream stack is collapsed
     # by a HyperHead module in front of an ordinary final RMSNorm + head.
-    mhc = hc and len(mods) > 3 and _is_hyper_head(mods[-3])
+    # Wide Residual layout (NemoChonk): the same shape with a write-less
+    # WideResidual readout in the HyperHead slot (``wide_readout``).
+    mhc = hc and len(mods) > 3 and (_is_hyper_head(mods[-3]) or _is_wide_readout(mods[-3]))
     if hc and not mhc:
         assert _is_gated_residual(mods[-2]) and not mods[-2].use_combine, \
             f"stream-stack decoder (ExpandStreams) without a final combine-less " \
@@ -248,6 +250,64 @@ def _is_hyper_head(module) -> bool:
     return isinstance(module, HyperHead)
 
 
+def is_wide_residual(module) -> bool:
+    """True for the NemoChonk ``WideResidual`` (static per-stream read / write /
+    retention gates; see ``wide_residual_spec``)."""
+    try:
+        from ..modules.hyperconnections import WideResidual
+    except ImportError:            # pragma: no cover
+        return False
+    return isinstance(module, WideResidual)
+
+
+def _is_wide_readout(module) -> bool:
+    return is_wide_residual(module) and not module.use_write
+
+
+def wide_readout(model):
+    """The write-less ``WideResidual`` that collapses a NemoChonk stream stack
+    in front of the final RMSNorm, or ``None`` on every other layout."""
+    mods, _, last = _decoder_layout(model)
+    m = mods[last + 1]
+    return m if _is_wide_readout(m) else None
+
+
+def wide_residual_spec(module) -> dict:
+    """
+    Plain-data description of one ``WideResidual`` for
+    ``training.hyperconnections.wide_read`` / ``wide_write``: the module's own
+    precomputed fp32 gates, laundered out of inference mode. ``alpha`` ``[H]``
+    is ``sigmoid(read_logit)``; a writing site also carries ``w`` ``[H]``
+    (``2 * sigmoid(write_logit)``) and ``gamma`` ``[H]`` (``1 - max_forget *
+    sigmoid(-retention_logit)``); both are ``None`` on a reader (the final
+    readout, the shortcut-MoE reader).
+    """
+    assert is_wide_residual(module), f"expected a WideResidual, got {type(module).__name__}"
+    assert module._alpha is not None, \
+        f"WideResidual {module.key}: not loaded (load the model first)"
+    H = int(module.hc_mult)
+    spec = {
+        "kind": "wide",
+        "key": module.key,
+        "hc_mult": H,
+        "alpha": _frozen_normal(module._alpha).view(H),
+        "w": None,
+        "gamma": None,
+    }
+    if module.use_write:
+        assert module._w is not None and module._gamma is not None
+        spec["w"] = _frozen_normal(module._w).view(H)
+        spec["gamma"] = _frozen_normal(module._gamma).view(H)
+    return spec
+
+
+def block_alt_site(block):
+    """The ``(alt_mlp_hc, alt_mlp_norm)`` modules of one block (NemoChonk
+    shortcut MoE: the routed experts and the router read the PRE-attention
+    stream stack through their own reader + norm), or ``(None, None)``."""
+    return getattr(block, "alt_mlp_hc", None), getattr(block, "alt_mlp_norm", None)
+
+
 def hyper_head(model):
     """The mHC ``HyperHead`` module of a stream-stack decoder (the module in
     front of the final RMSNorm), or ``None`` on every other layout."""
@@ -404,9 +464,59 @@ def hc_site_spec(module) -> dict:
     ``kind``: ``"gated"`` (``gated_residual_spec``) or ``"mhc"`` (``mhc_spec``)."""
     if is_gated_residual(module):
         return {"kind": "gated", **gated_residual_spec(module)}
+    if is_wide_residual(module):
+        assert module.use_write, f"{module.key}: a write-less WideResidual is not a block site"
+        return wide_residual_spec(module)
     assert is_hyper_connection(module), \
-        f"expected a GatedResidual or HyperConnection site, got {type(module).__name__}"
+        f"expected a GatedResidual, HyperConnection or WideResidual site, got {type(module).__name__}"
+    if is_identity_hc(module):
+        return identity_hc_spec(module)
     return mhc_spec(module)
+
+
+def is_identity_hc(module) -> bool:
+    """True for the comb-less ``HyperConnection`` (Hy4 Flash): no Sinkhorn
+    combine matrix, only per-stream pre / post gates over the stream stack."""
+    return is_hyper_connection(module) and not getattr(module, "comb", True)
+
+
+def identity_hc_spec(module) -> dict:
+    """
+    Plain-data description of one comb-less (identity) ``HyperConnection``
+    site (Hy4 Flash) for ``training.hyperconnections.identity_hc_mix`` /
+    ``identity_hc_apply`` -- the torch form of ``HyperConnection._mix_identity``
+    and the ``comb is None`` branch of ``apply_``. ``fn`` is ``[2H, H*d]`` (the
+    pre rows, then the post rows), ``base`` ``[2H]``, ``scale`` ``[2]``::
+
+        mix  = (flat @ fn^T) * rsqrt(mean(flat^2) + eps)
+        pre  = sigmoid(mix[..., :H] * scale[0] + base[:H]) + hc_eps
+        post = post_scale * sigmoid(mix[..., H:] * scale[1] + base[H:]) + post_eps
+        collapsed = pre_scale * sum_h pre[..., h] * streams[..., h, :]
+        streams'  = streams + post[..., h, None] * y
+    """
+    assert is_identity_hc(module), \
+        f"expected a comb-less HyperConnection, got {type(module).__name__}"
+    assert module.fn is not None and module.base is not None and module.scale is not None, \
+        f"HyperConnection {module.key}: not loaded (load the model first)"
+    H, d = int(module.hc_mult), int(module.hidden_size)
+    assert tuple(module.fn.shape) == (2 * H, H * d), \
+        f"HyperConnection {module.key}: identity fn shape {tuple(module.fn.shape)} != {(2 * H, H * d)}"
+    assert module.base.numel() == 2 * H and module.scale.numel() == 2, \
+        f"HyperConnection {module.key}: identity base/scale shape mismatch"
+    return {
+        "kind": "identity",
+        "key": module.key,
+        "hc_mult": H,
+        "hidden_size": d,
+        "eps": float(module.rms_eps),
+        "hc_eps": float(module.hc_eps),
+        "pre_scale": float(getattr(module, "pre_scale", 1.0)),
+        "post_scale": float(module.post_scale),
+        "post_eps": float(module.post_eps),
+        "fn": _frozen_normal(module.fn),
+        "base": _frozen_normal(module.base),
+        "scale": _frozen_normal(module.scale),
+    }
 
 
 def mhc_spec(module) -> dict:
@@ -419,8 +529,8 @@ def mhc_spec(module) -> dict:
     (the checkpoint's ``{key}_fn`` / ``_base`` / ``_scale``), laundered out of
     inference mode (``_frozen_normal``).
     """
-    assert is_hyper_connection(module), \
-        f"expected a HyperConnection, got {type(module).__name__}"
+    assert is_hyper_connection(module) and not is_identity_hc(module), \
+        f"expected a Sinkhorn-comb HyperConnection, got {type(module).__name__}"
     assert module.fn is not None and module.base is not None and module.scale is not None, \
         f"HyperConnection {module.key}: not loaded (load the model first)"
     H = int(module.hc_mult)
@@ -525,27 +635,48 @@ def ple_spec(module) -> dict:
     """
     assert _is_ple_layer(module), f"expected a PLELayer, got {type(module).__name__}"
     assert not getattr(module, "stub", False), "PLE stub (TP) has no weights"
-    assert module.conv_w is not None, \
-        f"PLELayer {module.key}: not loaded (load the model first)"
-    w = module.conv_w
-    if w.dim() == 2:
-        w = w.unsqueeze(1)
-    H, d = module.hc_mult, module.hidden_size
-    assert tuple(w.shape) == (H * d, 1, module.conv_kernel_size), \
-        f"PLELayer {module.key}: conv weight shape {tuple(w.shape)} != " \
-        f"({H * d}, 1, {module.conv_kernel_size})"
+    H, d = int(module.hc_mult), int(module.hidden_size)
+    kernel = int(module.conv_kernel_size)
+    if kernel:
+        assert module.conv_w is not None, \
+            f"PLELayer {module.key}: not loaded (load the model first)"
+        w = module.conv_w
+        if w.dim() == 2:
+            w = w.unsqueeze(1)
+        assert tuple(w.shape) == (H * d, 1, kernel), \
+            f"PLELayer {module.key}: conv weight shape {tuple(w.shape)} != ({H * d}, 1, {kernel})"
+    else:
+        # Conv-less layer (Hy4 Engram): the gated value is the whole delta.
+        w = None
+    # Hy4 Engram extras (all None on Qwen3.8-Flash-Next): a grouped RMSNorm on
+    # the looked-up rows per hash head, an RMSNorm on the value projection,
+    # per-stream learned multiples of the value added next to the gated one,
+    # and rows holding off_token_id left untouched.
+    head_norm = getattr(module, "head_norm", None)
+    branch = getattr(module, "branch_scales", None)
+    if branch is not None:
+        assert branch.numel() == H * d, \
+            f"PLELayer {module.key}: branch_scales ({branch.numel()}) != hc_mult * hidden_size"
+        branch = _frozen_normal(branch).view(H, d)
+    assert getattr(module, "kv_proj", None) is None, \
+        f"PLELayer {module.key}: fused kv projection is not supported"
     return {
         "key": module.key,
         "hc_mult": H,
         "hidden_size": d,
         "gate_scale": float(module.gate_scale),
         "dilation": int(module.conv_dilation),
-        "kernel": int(module.conv_kernel_size),
+        "kernel": kernel,
         "state_len": int(module.conv_state_len),
         "conv_w": _frozen_normal(w),
         "norm_key": norm_spec(module.norm_key),
         "norm_query": norm_spec(module.norm_query),
-        "norm_conv": norm_spec(module.norm_conv),
+        "norm_conv": norm_spec(getattr(module, "norm_conv", None)) if kernel else None,
+        "head_norm": norm_spec(head_norm),
+        "num_heads": int(module.ple_embedding.num_heads) if head_norm is not None else 0,
+        "value_norm": norm_spec(getattr(module, "value_norm", None)),
+        "branch_scales": branch,
+        "off_token_id": getattr(module, "off_token_id", None),
     }
 
 
@@ -683,6 +814,31 @@ def is_mla(attn) -> bool:
     return isinstance(attn, MLAttention)
 
 
+def is_hy4_mla(attn) -> bool:
+    """True for Hy4 Flash's gated MLA: a GPT-J RoPE slice on the q / k latent,
+    a learned per-head sink logit, an elementwise sigmoid output gate, and
+    either a causal sliding window or a DSA indexer (``hy_v4_flash.py``
+    ``make_attn``). A DeepSeek-V3 / GLM MLA with interleaved RoPE and none of
+    these stays on the plain MLA checks (and is rejected there)."""
+    if not is_mla(attn):
+        return False
+    settings = getattr(attn, "rope_settings", None)
+    style = getattr(getattr(settings, "rope_style", None), "name", None)
+    if style != "GPTJ" or int(getattr(attn, "qk_rope_head_dim", 0) or 0) <= 0:
+        return False
+    return (getattr(attn, "key_sinks", None) is not None
+            and getattr(attn, "key_out_gate", None) is not None
+            and (int(getattr(attn, "window", 0) or 0) > 0
+                 or getattr(attn, "indexer_mode", None) is not None))
+
+
+def mla_out_gate_linear(block):
+    """The Hy4 MLA elementwise output-gate ``Linear`` (``[hidden, H * v]``;
+    inference multiplies the flattened context by ``sigmoid(gate(x))`` before
+    ``o_proj`` -- ``MLAttention._out``), or ``None`` on every other MLA."""
+    return getattr(block.attn, "out_gate", None)
+
+
 def is_dsv4_attention(attn) -> bool:
     """True for exllamav3's ``DSV4Attention`` (DeepSeek-V4 hybrid sparse
     attention: sliding / CSA / HCA layers with gated-pool compressors, sinks,
@@ -746,6 +902,30 @@ def is_block_sparse_mlp(mlp) -> bool:
     return isinstance(mlp, BlockSparseMLP)
 
 
+# Activations of an UNGATED MLP (``act(up(x)) -> down``; NemoChonk dense FFN,
+# shared expert and routed experts) the native forward reproduces.
+_UNGATED_ACTIVATIONS = ("clamped_relu2",)
+
+
+def is_ungated_mlp(mlp) -> bool:
+    """True for a dense ``MLP`` (up -> act -> down, no gate projection) or a
+    ``BlockSparseMLP`` whose routed experts are ungated."""
+    from ..modules import MLP
+    if is_block_sparse_mlp(mlp):
+        return not bool(getattr(mlp, "gated", True))
+    return isinstance(mlp, MLP)
+
+
+def mlp_act_limit(mlp) -> float:
+    """The activation limit the native forward applies: the module's
+    ``act_limit``, with ``clamped_relu2``'s 16.0 default when unset (as
+    ``MLP.__init__`` and the inference kernels resolve it)."""
+    lim = float(getattr(mlp, "act_limit", 0.0) or 0.0)
+    if getattr(mlp, "activation_fn", None) == "clamped_relu2" and not lim:
+        lim = 16.0
+    return lim
+
+
 def _assert_moe_supported(key: str, mlp) -> None:
     """
     The differentiable MoE forward covers two router types. "std": the
@@ -767,11 +947,20 @@ def _assert_moe_supported(key: str, mlp) -> None:
     Everything else -- the grouped ds3 router and expert-parallel TP splits
     -- is rejected loudly here.
     """
-    from ..modules import GatedMLP
-    assert mlp.router_type in ("std", "dots", "sqrtsp", "sqrtsp_hash"), \
-        f"{key}: only the 'std' softmax, 'dots' sigmoid and DeepSeek-V4 'sqrtsp' / " \
-        f"'sqrtsp_hash' top-k routers are supported, got router_type " \
-        f"{mlp.router_type!r} (grouped ds3 MoE routing not wired up)"
+    from ..modules import GatedMLP, MLP, RMSNorm
+    # "ds3" with the trivial grouping (n_group == topk_group == 1, asserted
+    # below; NemoChonk) selects and weights exactly as "dots" does: top-k over
+    # sigmoid scores + selection bias, the selected experts weighted by their
+    # unbiased scores normalized over the set, times routed_scaling_factor
+    # (block_sparse_mlp_routing._routing_ds3_torch with one group).
+    assert mlp.router_type in ("std", "dots", "ds3", "sqrtsp", "sqrtsp_hash"), \
+        f"{key}: only the 'std' softmax, 'dots' / ungrouped 'ds3' sigmoid and " \
+        f"DeepSeek-V4 'sqrtsp' / 'sqrtsp_hash' top-k routers are supported, got " \
+        f"router_type {mlp.router_type!r}"
+    if mlp.router_type == "ds3":
+        assert mlp.n_group == 1 and mlp.topk_group == 1, \
+            f"{key}: grouped ds3 routing (n_group={mlp.n_group}, " \
+            f"topk_group={mlp.topk_group}) is not supported"
     if mlp.router_type == "sqrtsp_hash":
         # DeepSeek-V4 hash-MoE bootstrap layers: expert ids come from the
         # frozen tid2eid table indexed by the input token ids (the trunk
@@ -798,8 +987,26 @@ def _assert_moe_supported(key: str, mlp) -> None:
     assert mlp.num_local_experts == mlp.num_experts, \
         f"{key}: expert/tensor-parallel MoE split ({mlp.num_local_experts} of " \
         f"{mlp.num_experts} experts local) is not supported for training"
-    assert len(mlp.gates) == len(mlp.ups) == len(mlp.downs) == mlp.num_experts, \
-        f"{key}: expected one gate/up/down linear per expert"
+    # Ungated routed experts (NemoChonk: act(up(x)) -> down, no gate linear).
+    gated = bool(getattr(mlp, "gated", True))
+    assert len(mlp.ups) == len(mlp.downs) == mlp.num_experts \
+        and len(mlp.gates) == (mlp.num_experts if gated else 0), \
+        f"{key}: expected one {'gate/' if gated else ''}up/down linear per expert"
+    # Latent MoE (NemoChonk): the routed experts run at latent_size between a
+    # down projection of their input and an up projection of the routed sum,
+    # with an optional RMSNorm on the latent sum in between.
+    lat_in, lat_out = getattr(mlp, "latent_in", None), getattr(mlp, "latent_out", None)
+    assert (lat_in is None) == (lat_out is None), \
+        f"{key}: latent MoE needs both latent projections"
+    lat_norm = getattr(mlp, "routed_latent_norm", None)
+    if lat_norm is not None:
+        assert lat_in is not None and isinstance(lat_norm, RMSNorm), \
+            f"{key}: routed latent norm must be an RMSNorm on a latent MoE"
+    if lat_in is not None:
+        assert mlp.routed_pre_norm is None and mlp.routed_post_norm is None \
+            and mlp.shared_experts_post_norm is None and mlp.router_pre_norm is None, \
+            f"{key}: Gemma4-layout extra norms on a latent MoE are not supported"
+        assert mlp.shared_gate is None, f"{key}: shared gate on a latent MoE is not supported"
     # n_group/topk_group = 1/1 is the trivial grouping (one group holding
     # every expert, and it is always selected): GLM-4.5/4.7 (Glm4MoeForCausalLM)
     # declares its "dots" router that way and the inference side runs the
@@ -818,12 +1025,13 @@ def _assert_moe_supported(key: str, mlp) -> None:
         assert mlp.e_score_correction_bias is None, \
             f"{key}: e_score_correction_bias is not consumed by the std router"
     if mlp.shared_experts is not None:
-        assert isinstance(mlp.shared_experts, GatedMLP), \
-            f"{key}: only a GatedMLP shared expert is supported, got " \
-            f"{type(mlp.shared_experts).__name__}"
-        assert mlp.shared_experts.activation_fn in ("silu", "gelu"), \
-            f"{key}: unsupported shared-expert activation " \
-            f"{mlp.shared_experts.activation_fn!r}"
+        sh = mlp.shared_experts
+        assert isinstance(sh, (GatedMLP, MLP)), \
+            f"{key}: only a GatedMLP / MLP shared expert is supported, got " \
+            f"{type(sh).__name__}"
+        ok = ("silu", "gelu") if isinstance(sh, GatedMLP) else _UNGATED_ACTIVATIONS
+        assert sh.activation_fn in ok, \
+            f"{key}: unsupported shared-expert activation {sh.activation_fn!r}"
         assert float(getattr(mlp.shared_experts, "act_limit", 0.0) or 0.0) >= 0.0, \
             f"{key}: negative shared-expert act_limit"
     if mlp.shared_gate is not None:
@@ -863,26 +1071,72 @@ def assert_block_supported(block):
     output norm (``gdn_norm_spec``) and QSA full attention, trained as dense
     attention up to the indexer's sparse threshold (``block_metadata``'s
     ``qsa_threshold``).
+    NemoChonk blocks are accepted as well: Wide Residual sites (static
+    per-stream read / write / retention gates around the ordinary pre-norms --
+    ``wide_residual_spec``), mixer-only blocks, Gated DeltaProduct layers
+    (separate q/k/v projections, ``num_householder`` delta-rule steps per
+    token, gate-first group norm), NoPE sparse MQA trained as dense attention
+    up to the DSA token budget, the ungated clamped-ReLU^2 FFN, and the latent
+    shortcut MoE (ungrouped ds3 router, routed experts between latent
+    projections, reading the pre-attention streams through their own reader).
     What it still cannot do is rejected here: fused-qkvz GatedDeltaNet (the
     Qwen3-Next layout), grouped ds3-router MoE, the softplus headwise gate
-    (Laguna), mHC (Sinkhorn) hyper-connections, and non-NeoX RoPE. mRoPE and
+    (Laguna), and non-NeoX RoPE. mRoPE and
     partial rotary (Qwen-VL text towers, Spark-X2.5 full-attention layers)
     are ACCEPTED for text-only training -- see the notes at the assertions
     below.
     """
-    from ..modules import GatedMLP, Attention, SlidingAttention
+    from ..modules import GatedMLP, MLP, Attention, SlidingAttention, RMSNorm
     key = getattr(block, "key", "?")
     attn = getattr(block, "attn", None)
     mlp = getattr(block, "mlp", None)
-    assert attn is not None and mlp is not None, \
+    # Wide Residual blocks (NemoChonk): static per-stream read/write gates
+    # around ordinary pre-norms. A block there may be a bare mixer (no FFN:
+    # consecutive mixers in hybrid_layer_pattern), and its shortcut MoE reads
+    # the PRE-attention streams through its own reader + norm.
+    wide = is_wide_residual(getattr(block, "attn_hc", None))
+    assert attn is not None and (mlp is not None or wide), \
         f"{key}: block must have both attention and MLP (parallel/no-op blocks unsupported)"
+    alt_hc, alt_norm = block_alt_site(block)
+    if wide:
+        a_hc, m_hc = block.attn_hc, getattr(block, "mlp_hc", None)
+        assert a_hc.use_write and getattr(block, "attn_norm", None) is not None, \
+            f"{key}: Wide Residual attention site needs a writer and the block pre-norm"
+        if mlp is None:
+            assert m_hc is None and getattr(block, "mlp_norm", None) is None \
+                and alt_hc is None and alt_norm is None, \
+                f"{key}: FFN sites on a mixer-only block"
+        else:
+            assert is_wide_residual(m_hc) and m_hc.use_write \
+                and m_hc.hc_mult == a_hc.hc_mult \
+                and getattr(block, "mlp_norm", None) is not None, \
+                f"{key}: Wide Residual FFN site needs a writer and the block pre-norm"
+        assert getattr(block, "attn_post_norm", None) is None \
+            and getattr(block, "mlp_post_norm", None) is None \
+            and getattr(block, "layer_scalar_f", None) is None \
+            and getattr(block, "attn_resid_scalar", None) is None \
+            and getattr(block, "mlp_resid_scalar", None) is None, \
+            f"{key}: post-norms / scalars alongside Wide Residual sites are not supported"
+        shortcut = mlp is not None and is_block_sparse_mlp(mlp) \
+            and getattr(mlp, "alt_residual_channel", False)
+        if shortcut:
+            assert _is_wide_readout(alt_hc) and alt_hc.hc_mult == a_hc.hc_mult \
+                and isinstance(alt_norm, RMSNorm), \
+                f"{key}: shortcut MoE needs its own stream reader and pre-norm"
+        else:
+            assert alt_hc is None and alt_norm is None, \
+                f"{key}: alternate FFN input without an alt_residual_channel MoE"
+    else:
+        assert alt_hc is None and alt_norm is None, \
+            f"{key}: alternate FFN input sites (alt_mlp_hc / alt_mlp_norm) are only " \
+            f"supported on Wide Residual blocks"
     # Hyper-connection sites (Qwen3.8-Flash-Next): the block's residual is the
     # fp32 stream stack and each sublayer site is a GatedResidual mix / inject
     # in place of the pre-norm / residual add (training.hyperconnections). The
     # mHC HyperConnection kind (DeepSeek-V4 / GLM5.3: Sinkhorn combine matrix)
     # is a different computation and is rejected here.
     attn_hc, mlp_hc = block_hc_sites(block)
-    if attn_hc is not None or mlp_hc is not None:
+    if not wide and (attn_hc is not None or mlp_hc is not None):
         assert attn_hc is not None and mlp_hc is not None, \
             f"{key}: hyper-connection site on one sublayer only"
         mhc = is_hyper_connection(attn_hc)
@@ -912,29 +1166,50 @@ def assert_block_supported(block):
             assert getattr(block, "attn_norm", None) is None \
                 and getattr(block, "mlp_norm", None) is None, \
                 f"{key}: pre-norms alongside GatedResidual sites are not supported"
-        assert getattr(block, "attn_post_norm", None) is None \
-            and getattr(block, "mlp_post_norm", None) is None \
-            and getattr(block, "layer_scalar_f", None) is None, \
-            f"{key}: post-norms / layer scalars alongside hyper-connection sites " \
-            f"are not supported"
+        identity = is_identity_hc(attn_hc)
+        assert identity == is_identity_hc(mlp_hc), \
+            f"{key}: mixed hyper-connection kinds on one block"
+        post_a = getattr(block, "attn_post_norm", None)
+        post_m = getattr(block, "mlp_post_norm", None)
+        if identity:
+            # Hy4 Flash: each sublayer output passes its own fp32 post-norm
+            # before the per-stream write (TransformerBlock: attn_post_norm
+            # with out_dtype float, then apply_).
+            assert (post_a is None) == (post_m is None), \
+                f"{key}: identity hyper-connections with only one post-norm"
+        else:
+            assert post_a is None and post_m is None, \
+                f"{key}: post-norms alongside hyper-connection sites are not supported"
+        assert getattr(block, "layer_scalar_f", None) is None, \
+            f"{key}: layer scalars alongside hyper-connection sites are not supported"
         assert not (is_block_sparse_mlp(mlp) and getattr(mlp, "alt_residual_channel", False)), \
             f"{key}: alt_residual_channel MoE on a stream-stack residual is not supported"
-    if is_block_sparse_mlp(mlp):
+    if mlp is None:
+        pass
+    elif is_block_sparse_mlp(mlp):
         _assert_moe_supported(key, mlp)
     else:
-        assert isinstance(mlp, GatedMLP), \
-            f"{key}: only GatedMLP or BlockSparseMLP is supported, got {type(mlp).__name__}"
+        assert isinstance(mlp, (GatedMLP, MLP)), \
+            f"{key}: only GatedMLP, MLP or BlockSparseMLP is supported, got {type(mlp).__name__}"
     # swiglu_softcap (Inkling2 routed experts): softcap(g, act_limit) *
     # sigmoid(g) * softcap(u, act_limit2) -- training.inkling.softcap_swiglu.
     # Routed experts only; a dense MLP with it has no inference counterpart.
-    softcap_act = mlp.activation_fn == "swiglu_softcap" and is_block_sparse_mlp(mlp)
+    ungated = mlp is not None and is_ungated_mlp(mlp)
+    softcap_act = mlp is not None and mlp.activation_fn == "swiglu_softcap" \
+        and is_block_sparse_mlp(mlp)
     if softcap_act:
         assert float(mlp.act_limit) > 0.0 and float(mlp.act_limit2) > 0.0, \
             f"{key}: swiglu_softcap needs both act_limit and act_limit2"
         assert mlp.shared_experts is None, \
             f"{key}: a shared expert alongside swiglu_softcap routed experts is not supported"
-    assert softcap_act or mlp.activation_fn in ("silu", "gelu"), \
-        f"{key}: only SiLU/GeLU gated MLP is supported, got activation {mlp.activation_fn!r}"
+    if ungated:
+        # Ungated FFN (NemoChonk): down(act(up(x))) with act = clamped ReLU^2,
+        # relu(c * tanh(x / c))^2 (native_llama._ungated_act).
+        assert mlp.activation_fn in _UNGATED_ACTIVATIONS, \
+            f"{key}: unsupported ungated MLP activation {mlp.activation_fn!r}"
+    else:
+        assert mlp is None or softcap_act or mlp.activation_fn in ("silu", "gelu"), \
+            f"{key}: only SiLU/GeLU gated MLP is supported, got activation {mlp.activation_fn!r}"
     res_attn, res_mlp = block_res_sites(block)
     if res_attn is not None:
         # Block attention residuals (Inkling2): the sites replace the pre-norms
@@ -953,7 +1228,7 @@ def assert_block_supported(block):
     # activation min(act(g), L) * clamp(u, -L, L) -- reproduced by the native
     # forward exactly as the inference act_mul kernel orders it (activation
     # first, then the clamp on its output; see native_llama._gated_act).
-    assert float(getattr(mlp, "act_limit", 0.0) or 0.0) >= 0.0, \
+    assert mlp is None or float(getattr(mlp, "act_limit", 0.0) or 0.0) >= 0.0, \
         f"{key}: negative act_limit"
     if is_gated_delta_net(attn):
         # Differentiable GatedDeltaNet: supported for the SPLIT projection
@@ -979,7 +1254,19 @@ def assert_block_supported(block):
                 f"{key}: KDA requires uniform head geometry"
             assert str(getattr(attn.norm, "gate_activation", "silu")) == "sigmoid", \
                 f"{key}: KDA gated norm must use the sigmoid output gate"
+        elif is_gdp(attn):
+            # Gated DeltaProduct (NemoChonk): separate q / k / v projections,
+            # P Householder steps per token (k, v and beta carry P slices per
+            # head; q is read on the last step only; the decay applies on the
+            # first) -- training.gdn.gdp_expand + the ordinary delta rule over
+            # t * P steps (native_llama._gdn_forward).
+            for name in ("q_proj", "k_proj", "v_proj", "z_proj", "b_proj", "a_proj", "o_proj"):
+                assert getattr(attn, name, None) is not None, \
+                    f"{key}: Gated DeltaProduct layer missing {name}"
+            assert int(attn.num_householder) >= 1, f"{key}: num_householder < 1"
         else:
+            assert int(getattr(attn, "num_householder", 1) or 1) == 1, \
+                f"{key}: Householder steps on the packed qkv layout are not supported"
             for name in ("qkv_proj", "z_proj", "b_proj", "a_proj", "o_proj"):
                 assert getattr(attn, name, None) is not None, \
                     f"{key}: GatedDeltaNet missing {name}"
@@ -1031,6 +1318,40 @@ def assert_block_supported(block):
         # _attend: ``sparse = ... > index_topk``); block_metadata exposes the
         # budget as ``qsa_threshold`` and the trunk refuses longer batches.
         assert attn.num_q_heads > 0, f"{key}: MLA layer with no local heads (TP shard?)"
+        if is_hy4_mla(attn):
+            # Hy4 Flash gated MLA (native_llama._hy4_mla_attention): absorbed
+            # scores (q_nope @ W_UK) . c + q_pe . k_pe with the GPT-J rotated
+            # slices, a per-head sink logit in the softmax, a query-inclusive
+            # sliding window (MLAttention._visible_indices) or a DSA indexer
+            # that only selects past index_topk visible tokens, and the
+            # sigmoid output gate. Text-only: its M-RoPE collapses to 1-D.
+            assert attn.rope is not None and attn.rope.inv_freq is not None, \
+                f"{key}: Hy4 MLA loaded without its RoPE table"
+            assert attn.rope.inv_freq.numel() * 2 == int(attn.qk_rope_head_dim), \
+                f"{key}: Hy4 MLA RoPE width {attn.rope.inv_freq.numel() * 2} != " \
+                f"qk_rope_head_dim {attn.qk_rope_head_dim}"
+            assert attn.sinks is not None and attn.sinks.numel() == attn.num_q_heads, \
+                f"{key}: Hy4 MLA sinks not loaded (load the model first)"
+            assert attn.out_gate is not None and getattr(attn, "head_gate", None) is None, \
+                f"{key}: Hy4 MLA expects the elementwise output gate only"
+            assert attn.kv_a_proj_with_mqa is not None and attn.kv_a_layernorm is not None \
+                and attn.o_proj is not None and attn.q_proj is not None, \
+                f"{key}: Hy4 MLA layer missing a projection"
+            assert (attn.q_a_proj is None) == (attn.q_a_layernorm is None), \
+                f"{key}: q_a_proj / q_a_layernorm must come together"
+            assert attn.w_uk_flat is not None and attn.w_uv_flat is not None, \
+                f"{key}: MLA kv_b tables not loaded (load the model first)"
+            assert not float(getattr(attn, "l4_beta", 0.0) or 0.0), \
+                f"{key}: Llama-4 position scaling on MLA is not supported"
+            window = int(getattr(attn, "window", 0) or 0)
+            assert (window > 0) != (attn.indexer_mode is not None), \
+                f"{key}: Hy4 MLA layer must be either windowed or indexed"
+            if attn.indexer_mode is not None:
+                assert attn.indexer_mode == "full" and int(attn.index_topk) > 0, \
+                    f"{key}: only a 'full' DSA indexer with a selection budget is supported"
+            assert not getattr(attn, "tp_reduce", False), \
+                f"{key}: tensor-parallel MLA is not supported for training"
+            return
         assert int(attn.qk_rope_head_dim) == 0 and attn.rope_settings is None, \
             f"{key}: only NoPE MLA (qk_rope_head_dim == 0) is supported; this layer " \
             f"carries a {attn.qk_rope_head_dim}-dim RoPE slice (DeepSeek-V3 / GLM " \
@@ -1191,13 +1512,20 @@ def _mlp_metadata(block) -> dict:
     (BlockSparseMLP); the MoE keys describe the std softmax top-k router.
     """
     mlp = block.mlp
+    if mlp is None:
+        # Mixer-only block (NemoChonk: no FFN after this mixer).
+        return {"mlp_kind": "none", "activation": None, "act_limit": 0.0, "act_limit2": 0.0}
     meta = {
         # gated-MLP activation ("silu" or "gelu"/GeGLU) -- routed experts and
         # dense MLP alike; the shared expert's own activation is read below.
         "activation": mlp.activation_fn,
+        # False on an ungated FFN (NemoChonk: down(act(up(x))), no gate
+        # projection) -- dense MLP or the routed experts of a MoE.
+        "gated": not is_ungated_mlp(mlp),
         # Clamped gated activation (DeepSeek-V4 / GLM-5.3-Flash swiglu_limit):
-        # min(act(g), L) * clamp(u, -L, L); 0.0 = unclamped.
-        "act_limit": float(getattr(mlp, "act_limit", 0.0) or 0.0),
+        # min(act(g), L) * clamp(u, -L, L); 0.0 = unclamped. On an ungated
+        # clamped_relu2 FFN it is the tanh clamp scale.
+        "act_limit": mlp_act_limit(mlp),
         # swiglu_softcap's second limit (the up projection's softcap).
         "act_limit2": float(getattr(mlp, "act_limit2", 0.0) or 0.0),
     }
@@ -1225,8 +1553,12 @@ def _mlp_metadata(block) -> dict:
         "tid2eid": (_frozen_normal(mlp.tid2eid) if mlp.router_type == "sqrtsp_hash" else None),
         "shared_activation": (mlp.shared_experts.activation_fn
                               if mlp.shared_experts is not None else None),
-        "shared_act_limit": (float(getattr(mlp.shared_experts, "act_limit", 0.0) or 0.0)
+        "shared_act_limit": (mlp_act_limit(mlp.shared_experts)
                              if mlp.shared_experts is not None else 0.0),
+        "shared_gated": (not is_ungated_mlp(mlp.shared_experts)
+                         if mlp.shared_experts is not None else True),
+        # Latent MoE (NemoChonk): experts run between latent_in / latent_out.
+        "latent": getattr(mlp, "latent_in", None) is not None,
         # Gemma4 layout: routing and the routed experts read the RAW
         # post-attention residual (params["residual"] in the inference
         # forward) through their own pre-norms, NOT the block's normed MLP
@@ -1301,6 +1633,11 @@ def block_metadata(block) -> dict:
             # forget gate, "safe gate" lower bound, low-rank sigmoid output
             # gate -- see training.gdn.kda_beta_g. False on Qwen3.5/3.6.
             "kda": bool(getattr(attn, "kda", False)),
+            # Gated DeltaProduct (NemoChonk): separate q/k/v projections and
+            # num_householder delta-rule steps per token. On it the lower
+            # bound clamps the log decay from below (gdn.cu gdp_ba_gate_op).
+            "gdp": is_gdp(attn),
+            "num_householder": int(getattr(attn, "num_householder", 1) or 1),
             "gate_lower_bound": (float(attn.gate_lower_bound)
                                  if getattr(attn, "gate_lower_bound", None) is not None
                                  else None),
@@ -1361,6 +1698,40 @@ def block_metadata(block) -> dict:
             # T = S // m <= index_topk (DSV4Attention._forward_nc: the top-k
             # only runs past it) -> S <= m * index_topk + m - 1.
             "qsa_threshold": (m * int(attn.index_topk) + m - 1) if lt == "csa" else None,
+        }
+    if is_hy4_mla(attn):
+        H = attn.num_q_heads
+        window = int(getattr(attn, "window", 0) or 0)
+        return {
+            "kind": "hy4_mla",
+            "num_q_heads": H,
+            "num_kv_heads": H,
+            "head_dim": attn.qk_head_dim,
+            "v_head_dim": attn.v_head_dim,
+            "kv_lora_rank": attn.kv_lora_rank,
+            "qk_nope_head_dim": attn.qk_nope_head_dim,
+            "qk_rope_head_dim": attn.qk_rope_head_dim,
+            "sm_scale": attn.sm_scale,
+            # MLAttention's window is QUERY-INCLUSIVE (row p sees
+            # [p - window + 1, p]), the native forward's own convention.
+            "sliding_window": window if window > 0 else -1,
+            "sinks": _frozen_normal(attn.sinks),                 # [H] fp32
+            "inv_freq": _frozen_normal(attn.rope.inv_freq),      # this layer's theta
+            "attn_factor": float(attn.rope.attn_factor),
+            "mrope_section": None,
+            "softcap": 0.0,
+            "w_uk": _frozen_normal(attn.w_uk_flat),              # [D_c, H*nope] fp16
+            "w_uv": _frozen_normal(attn.w_uv_flat),              # [D_c, H*v] fp16
+            **_mlp_metadata(block),
+            "use_k_as_v": False,
+            "interleaved_gate": False,
+            "full_gate": False,
+            "headwise_gate": False,
+            "layer_scalar": getattr(block, "layer_scalar_f", None),
+            # Indexed layers attend densely up to index_topk visible tokens
+            # (MLAttention._attend: sparse = ... > index_topk); the trunk
+            # refuses longer batches. Windowed layers are exact at any length.
+            "qsa_threshold": (int(attn.index_topk) if attn.indexer_mode is not None else None),
         }
     if is_mla(attn):
         H = attn.num_q_heads
@@ -1606,6 +1977,23 @@ def attn_gate_linear(block):
     return None
 
 
+def is_gdp(attn) -> bool:
+    """True for a ``GatedDeltaNet`` in the Gated DeltaProduct layout
+    (NemoChonk): separate ``q_proj`` / ``k_proj`` / ``v_proj`` linears, no
+    packed ``qkv_proj``."""
+    return (is_gated_delta_net(attn) and not getattr(attn, "kda", False)
+            and getattr(attn, "qkv_proj", None) is None
+            and getattr(attn, "qkvz_proj", None) is None
+            and getattr(attn, "q_proj", None) is not None)
+
+
+def gdp_projections(block):
+    """Return the ``(q_proj, k_proj, v_proj, z_proj, b_proj, a_proj, o_proj)``
+    linears of a Gated DeltaProduct block (NemoChonk)."""
+    a = block.attn
+    return a.q_proj, a.k_proj, a.v_proj, a.z_proj, a.b_proj, a.a_proj, a.o_proj
+
+
 def gdn_projections(block):
     """Return the ``(qkv_proj, z_proj, b_proj, a_proj, o_proj)`` linears of a
     GatedDeltaNet block (split projection layout -- Qwen3.5/3.6)."""
@@ -1683,16 +2071,27 @@ def gdn_norm_spec(block) -> dict:
     act = str(getattr(norm, "gate_activation", "silu"))
     assert act in ("silu", "sigmoid"), \
         f"{norm.key}: unsupported GatedRMSNorm gate activation {act!r}"
-    assert not getattr(norm, "gate_first", False), \
-        f"{norm.key}: gate-first (Mamba2 group norm) GatedRMSNorm is not supported"
-    assert int(getattr(norm, "groups", 1) or 1) == 1, \
-        f"{norm.key}: grouped GatedRMSNorm is not supported"
+    # Gate-first group norm (NemoChonk Gated DeltaProduct; the Mamba2 form):
+    # y = rmsnorm(x * silu(gate)) * w, the weight row selected per value head
+    # (GatedRMSNorm.forward_torch). Only with the silu gate and no bias.
+    gate_first = bool(getattr(norm, "gate_first", False))
+    groups = int(getattr(norm, "groups", 1) or 1)
+    w = _frozen_normal(norm.weight)
+    if gate_first:
+        assert act == "silu" and not float(getattr(norm, "constant_bias", 0.0)), \
+            f"{norm.key}: gate-first GatedRMSNorm with a sigmoid gate / bias is not supported"
+        if groups > 1:
+            assert w.numel() % groups == 0, f"{norm.key}: weight not divisible by groups"
+            w = w.view(groups, -1)
+    else:
+        assert groups == 1, f"{norm.key}: grouped GatedRMSNorm is not supported"
     return {
-        "weight": _frozen_normal(norm.weight),
+        "weight": w,
         "eps": norm.rms_norm_eps,
         "bias": float(getattr(norm, "constant_bias", 0.0)),
         "scale": 1.0,
         "gate_activation": act,
+        "gate_first": gate_first,
     }
 
 
@@ -1704,7 +2103,9 @@ def mlp_projections(block):
     the lists are per-EXPERT, not intermediate-dim slices).
     """
     m = block.mlp
-    return m.gates, m.ups, m.downs
+    if m is None:
+        return [], [], []
+    return list(getattr(m, "gates", None) or []), m.ups, m.downs
 
 
 def moe_expert_projections(block):
@@ -1721,7 +2122,20 @@ def moe_shared_projections(block):
     sh = block.mlp.shared_experts
     if sh is None:
         return None
-    return sh.gates, sh.ups, sh.downs
+    return list(getattr(sh, "gates", None) or []), sh.ups, sh.downs
+
+
+def moe_latent_projections(block):
+    """The ``(latent_in, latent_out)`` linears of a latent MoE (NemoChonk:
+    ``routed_expert_down_proj`` / ``routed_expert_up_proj``), or ``(None,
+    None)``."""
+    m = block.mlp
+    return getattr(m, "latent_in", None), getattr(m, "latent_out", None)
+
+
+def moe_latent_norm(block):
+    """The RMSNorm on a latent MoE's routed latent sum, or ``None``."""
+    return getattr(block.mlp, "routed_latent_norm", None)
 
 
 def moe_router_linear(block):

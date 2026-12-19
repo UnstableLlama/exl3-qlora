@@ -136,6 +136,16 @@ def gdn_gated_rmsnorm(x: torch.Tensor, spec: dict, gate: torch.Tensor) -> torch.
     is rejected by ``gdn_norm_spec`` at construction, never guessed here."""
     act = spec.get("gate_activation", "silu")
     assert act in ("silu", "sigmoid"), f"unknown GDN gate activation {act!r}"
+    if spec.get("gate_first"):
+        # Gate-first group norm (Gated DeltaProduct): rmsnorm(x * silu(gate))
+        # * w, the weight row per value head ([nv, dv] in the spec) --
+        # GatedRMSNorm.forward_torch's gate_first branch.
+        xf = x.float() * F.silu(gate.float())
+        xn = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + spec["eps"])
+        w = spec["weight"]
+        if w is not None:
+            xn = xn * w.float()
+        return xn.to(x.dtype)
     xf = x.float()
     var = xf.pow(2).mean(dim=-1, keepdim=True) + spec["eps"]
     xn = xf * torch.rsqrt(var)
@@ -163,6 +173,70 @@ def gdn_beta_g(
     beta = torch.sigmoid(b_raw.float()) * float(beta_scale)
     g = -a_log.float().exp() * F.softplus(a_raw.float() + dt_bias.float())
     return beta, g
+
+
+# ---------------------------------------------------------------------------
+# Gated DeltaProduct (NemoChonk linear-attention layers).
+# ---------------------------------------------------------------------------
+# The Qwen GDN skeleton with P = num_householder delta-rule steps per token.
+# Separate q / k / v projections feed one causal conv + SiLU over the packed
+# channels ``[q: nk*dk | k: nk*P*dk | v: nv*P*dv]`` (k and v head-major, the P
+# slices of a head adjacent). The scan then runs over ``t * P`` steps
+# (``gdn.cu`` ``gdp_expand_conv`` / ``gdp_ba_gate_op``):
+#
+# * step p of token i takes ``k[i, head, p]``, ``v[i, head, p]`` and
+#   ``beta = sigmoid(b[i, head*P + p]) * beta_scale``;
+# * the decay applies on the first step only: ``g = -exp(a_log) * softplus(a
+#   + dt_bias)`` at p == 0 (clamped from below by ``gate_lower_bound`` when
+#   set), 0 on the others;
+# * q is read on the last step only (zero before it), and the layer's output
+#   is the scan output at steps ``P-1, 2P-1, ...``.
+#
+# So the ordinary delta rule (the reference above, or fla's chunked kernel)
+# runs unchanged on the expanded sequence.
+
+def gdp_beta_g(
+    b_raw: torch.Tensor,      # [b, t, nv*P]  beta_proj output (head-major, P adjacent)
+    a_raw: torch.Tensor,      # [b, t, nv]    decay_proj output
+    a_log: torch.Tensor,      # [nv]
+    dt_bias: torch.Tensor,    # [nv]
+    num_householder: int,
+    beta_scale: float = 1.0,
+    gate_lower_bound: Optional[float] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(beta, g)``, each ``[b, t*P, nv]`` fp32, in scan-step order."""
+    b, t, _ = b_raw.shape
+    P = int(num_householder)
+    nv = a_log.numel()
+    beta = torch.sigmoid(b_raw.float()).view(b, t, nv, P) * float(beta_scale)
+    beta = beta.permute(0, 1, 3, 2).reshape(b, t * P, nv)
+    g0 = -a_log.float().exp() * F.softplus(a_raw.float() + dt_bias.float())
+    if gate_lower_bound is not None:
+        g0 = g0.clamp(min=float(gate_lower_bound))
+    if P == 1:
+        return beta, g0
+    g = torch.cat([g0.unsqueeze(2), g0.new_zeros(b, t, P - 1, nv)], dim=2)
+    return beta, g.reshape(b, t * P, nv)
+
+
+def gdp_expand_qkv(
+    x: torch.Tensor,          # [b, t, nk*dk*(1+P) + nv*dv*P]  post-conv channels
+    nk: int, nv: int, dk: int, dv: int, num_householder: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Post-conv packed channels -> ``(q, k, v)`` over the ``t * P`` scan
+    steps: ``[b, t*P, nk, dk]``, ``[b, t*P, nk, dk]``, ``[b, t*P, nv, dv]``."""
+    b, t, _ = x.shape
+    P = int(num_householder)
+    k_dim, v_dim = nk * dk, nv * dv
+    q, k, v = torch.split(x, [k_dim, k_dim * P, v_dim * P], dim=-1)
+    q = q.view(b, t, 1, nk, dk)
+    if P > 1:
+        q = torch.cat([q.new_zeros(b, t, P - 1, nk, dk), q], dim=2)
+    k = k.view(b, t, nk, P, dk).permute(0, 1, 3, 2, 4)
+    v = v.view(b, t, nv, P, dv).permute(0, 1, 3, 2, 4)
+    return (q.reshape(b, t * P, nk, dk),
+            k.reshape(b, t * P, nk, dk),
+            v.reshape(b, t * P, nv, dv))
 
 
 # ---------------------------------------------------------------------------

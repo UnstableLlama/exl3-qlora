@@ -177,3 +177,72 @@ def mhc_head(streams: torch.Tensor, spec: dict) -> torch.Tensor:
     mixes = F.linear(flat, spec["fn"].to(dt))                         # [b, t, H]
     pre = torch.sigmoid(mixes * spec["scale"].to(dt) + spec["base"].to(dt)) + spec["hc_eps"]
     return (pre.unsqueeze(-1) * x).sum(dim=2)
+
+
+# --- Wide Residual (NemoChonk) ---------------------------------------------
+#
+# Static-weight streams: no input-dependent gate anywhere. A site READS a
+# fixed convex-ish mix of the streams (the block's ordinary pre-norm then runs
+# on the collapsed row) and WRITES the sublayer output back into each stream
+# with a fixed gain after a fixed per-stream retention:
+#
+#     y        = sum_s alpha[s] * x[:, :, s]            alpha = sigmoid(read_logit)
+#     x'[s]    = gamma[s] * x[s] + w[s] * out           w     = 2 * sigmoid(write_logit)
+#                                                       gamma = 1 - max_forget * sigmoid(-retention_logit)
+#
+# (``modules/hyperconnections.py`` ``WideResidual.mix_norm`` / ``apply_``; the
+# spec carries the module's own precomputed alpha / w / gamma.) A write-less
+# reader is the final readout and the shortcut-MoE input.
+
+def wide_read(streams: torch.Tensor, spec: dict) -> torch.Tensor:
+    """``[b, t, H, d]`` streams -> the ``[b, t, d]`` read, fp32 (fp64 kept
+    for gradcheck)."""
+    x = streams if streams.dtype == torch.float64 else streams.float()
+    alpha = spec["alpha"].to(device=x.device, dtype=x.dtype).view(1, 1, -1, 1)
+    return (x * alpha).sum(dim=2)
+
+
+def wide_write(streams: torch.Tensor, out: torch.Tensor, spec: dict) -> torch.Tensor:
+    """The site's residual update for the sublayer output ``out`` ``[b, t,
+    d]``: per-stream retention, then the gained write. Out of place."""
+    x = streams if streams.dtype == torch.float64 else streams.float()
+    gamma = spec["gamma"].to(device=x.device, dtype=x.dtype).view(1, 1, -1, 1)
+    w = spec["w"].to(device=x.device, dtype=x.dtype).view(1, 1, -1, 1)
+    return x * gamma + w * out.to(x.dtype).unsqueeze(2)
+
+
+# --- identity HyperConnection (Hy4 Flash) ----------------------------------
+#
+# The comb-less ``HyperConnection``: no Sinkhorn combine matrix. A site's own
+# pre gate collapses the stack for the sublayer and its post gate writes the
+# sublayer output back into every stream; the streams never mix with each
+# other. Transcribes the torch branch of ``HyperConnection._mix_identity`` and
+# the ``comb is None`` branch of ``apply_``. (After the port in Marcoen
+# Hirschberg's Hy4 Flash patch.)
+
+def identity_hc_mix(streams: torch.Tensor, spec: dict):
+    """``[b, t, H, d]`` fp32 streams -> ``(post [b, t, H], collapsed [b, t,
+    d])``, both fp32 (fp64 kept for gradcheck). ``collapsed`` is the sublayer
+    input before the block's pre-norm. ``spec``: ``backbone.identity_hc_spec``."""
+    H = spec["hc_mult"]
+    x = streams if streams.dtype == torch.float64 else streams.float()
+    dt = x.dtype
+    fn, base, scale = spec["fn"].to(dt), spec["base"].to(dt), spec["scale"].to(dt)
+    flat = x.flatten(2)                                               # [b, t, H*d]
+    inv = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + spec["eps"])
+    mix = F.linear(flat, fn) * inv                                    # [b, t, 2H]
+    pre = torch.sigmoid(mix[..., :H] * scale[0] + base[:H]) + spec["hc_eps"]
+    post = spec["post_scale"] * torch.sigmoid(mix[..., H:] * scale[1] + base[H:]) \
+        + spec["post_eps"]
+    collapsed = (pre.unsqueeze(-1) * x).sum(dim=2)                    # [b, t, d]
+    if spec.get("pre_scale", 1.0) != 1.0:
+        collapsed = collapsed * spec["pre_scale"]
+    return post, collapsed
+
+
+def identity_hc_apply(streams: torch.Tensor, out: torch.Tensor,
+                      post: torch.Tensor) -> torch.Tensor:
+    """``streams[h] + post[h] * out`` for every stream, out of place; ``out``
+    is promoted to the stack dtype as the inference ``y.float()`` is."""
+    x = streams if streams.dtype == torch.float64 else streams.float()
+    return x + post.unsqueeze(-1) * out.to(x.dtype).unsqueeze(-2)

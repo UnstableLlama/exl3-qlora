@@ -118,11 +118,13 @@ from .fused_ce import (
 from .gdn import (
     gdn_delta_rule_reference, gdn_causal_conv1d_silu, gdn_gated_rmsnorm,
     gdn_beta_g, kda_beta_g, kda_delta_rule_reference,
+    gdp_beta_g, gdp_expand_qkv,
 )
 from .short_conv import shortconv_mix
 from .hyperconnections import (
     expand_streams, gated_residual_mix, gated_residual_apply, streams_mean,
     mhc_mix, mhc_apply, mhc_head,
+    wide_read, wide_write, identity_hc_mix, identity_hc_apply,
 )
 from .ple import ple_delta
 from . import inkling as ink
@@ -315,6 +317,29 @@ _MOE_EXPERT_TARGET_ALIASES = {
     "gate_proj": ("expert_gate_proj",),
     "up_proj": ("expert_up_proj",),
     "down_proj": ("expert_down_proj",),
+}
+
+# Latent MoE (NemoChonk) projections around the routed experts: one dense
+# [hidden -> latent] / [latent -> hidden] pair per MoE layer, on every token's
+# routed path. Adapted only when named: by role (latent_in_proj /
+# latent_out_proj) or by the checkpoint leaf.
+_MOE_LATENT_TARGET_ALIASES = {
+    "latent_in": ("latent_in_proj", "routed_expert_down_proj"),
+    "latent_out": ("latent_out_proj", "routed_expert_up_proj"),
+}
+
+# Gated DeltaProduct (NemoChonk linear attention) leaf -> target names. q/k/v/o
+# are separate linears under the Llama-style names; the output gate rides
+# with v_proj as on the Qwen GDN layout; the per-head beta / decay projections
+# are adapted only when named.
+_GDP_TARGET_ALIASES = {
+    "q_proj": ("q_proj",),
+    "k_proj": ("k_proj",),
+    "v_proj": ("v_proj",),
+    "o_gate_proj": ("o_gate_proj", "in_proj_z", "z_proj", "v_proj"),
+    "beta_proj": ("beta_proj", "in_proj_b", "b_proj"),
+    "decay_proj": ("decay_proj", "in_proj_a", "a_proj"),
+    "o_proj": ("o_proj", "out_proj"),
 }
 
 
@@ -1198,6 +1223,7 @@ class NativeLlamaQLoRA(nn.Module):
         self.has_gdn = False
         self.has_shortconv = False
         self.has_dsv4 = False
+        self.has_hy4_mla = False
         self.has_moe = False
         # Stream-stack residual (Qwen3.8-Flash-Next): ExpandStreams broadcasts
         # the embedding into hc_mult fp32 streams, every block's sublayer
@@ -1324,6 +1350,24 @@ class NativeLlamaQLoRA(nn.Module):
                 entry.routed_pre_spec = backbone.norm_spec(ep)
                 entry.routed_post_spec = backbone.norm_spec(po)
                 entry.shared_post_spec = backbone.norm_spec(sp)
+                # Latent MoE (NemoChonk): the routed experts' input goes
+                # through latent_in, their weighted sum through an RMSNorm and
+                # latent_out back to the residual width.
+                lat_in, lat_out = backbone.moe_latent_projections(blk)
+                entry.latent_in = (wrap(lat_in, "latent_in",
+                                        _MOE_LATENT_TARGET_ALIASES["latent_in"])
+                                   if lat_in is not None else None)
+                entry.latent_out = (wrap(lat_out, "latent_out",
+                                         _MOE_LATENT_TARGET_ALIASES["latent_out"])
+                                    if lat_out is not None else None)
+                entry.latent_norm_spec = backbone.norm_spec(backbone.moe_latent_norm(blk))
+            # Shortcut-MoE input (NemoChonk): the router and the routed
+            # experts read the PRE-attention stream stack through their own
+            # reader + pre-norm. None everywhere else.
+            alt_hc, alt_norm = backbone.block_alt_site(blk)
+            entry.alt_hc_spec = (backbone.wide_residual_spec(alt_hc)
+                                 if alt_hc is not None else None)
+            entry.alt_norm_spec = backbone.norm_spec(alt_norm)
             # Norm specs (plain dicts read from the modules; see backbone.norm_spec),
             # so the block forward reproduces each arch's exact RMSNorm without
             # reaching into module internals. None means "no such norm here".
@@ -1359,6 +1403,21 @@ class NativeLlamaQLoRA(nn.Module):
                 entry.g_b_proj = wrap(gb_l, "g_b_proj", _KDA_TARGET_ALIASES["g_b_proj"])
                 entry.o_proj = wrap(o_l, "o_proj", _KDA_TARGET_ALIASES["o_proj"])
                 entry.z_proj = entry.a_proj = None
+            elif meta["kind"] == "gdn" and meta.get("gdp"):
+                # Gated DeltaProduct layer (NemoChonk): separate q/k/v
+                # projections, output gate, beta / decay and o_proj, all
+                # native Linears (see training.gdn, Gated DeltaProduct).
+                self.has_gdn = True
+                q_l, k_l, v_l, z_l, b_l, a_l, o_l = backbone.gdp_projections(blk)
+                entry.gdn_norm_spec = backbone.gdn_norm_spec(blk)
+                entry.q_proj = wrap(q_l, "q_proj", _GDP_TARGET_ALIASES["q_proj"])
+                entry.k_proj = wrap(k_l, "k_proj", _GDP_TARGET_ALIASES["k_proj"])
+                entry.v_proj = wrap(v_l, "v_proj", _GDP_TARGET_ALIASES["v_proj"])
+                entry.z_proj = wrap(z_l, "o_gate_proj", _GDP_TARGET_ALIASES["o_gate_proj"])
+                entry.b_proj = wrap(b_l, "beta_proj", _GDP_TARGET_ALIASES["beta_proj"])
+                entry.a_proj = wrap(a_l, "decay_proj", _GDP_TARGET_ALIASES["decay_proj"])
+                entry.o_proj = wrap(o_l, "o_proj", _GDP_TARGET_ALIASES["o_proj"])
+                entry.qkv_proj = None
             elif meta["kind"] == "gdn":
                 # GatedDeltaNet layer (Qwen3.5/3.6 linear attention). The five
                 # split projections are all native Linears, so LoRA / pissa /
@@ -1396,6 +1455,27 @@ class NativeLlamaQLoRA(nn.Module):
                 cwkv, cwg = backbone.dsv4_compressor_projections(blk)
                 entry.comp_wkv = wrap(cwkv, "compressor_wkv", ()) if cwkv is not None else None
                 entry.comp_wgate = wrap(cwg, "compressor_wgate", ()) if cwg is not None else None
+                entry.g_proj = None
+            elif meta["kind"] == "hy4_mla":
+                # Hy4 Flash gated MLA: the NoPE MLA's low-rank q / latent kv
+                # projections plus the elementwise sigmoid output gate (its
+                # own target name). The RoPE slice, sinks and window / budget
+                # are in meta (see _hy4_mla_attention).
+                self.has_hy4_mla = True
+                qa_l, qb_l, kva_l, o_l = backbone.mla_projections(blk)
+                qa_n, kva_n = backbone.mla_norms(blk)
+                entry.q_a_proj = (wrap(qa_l, "q_a_proj", _MLA_TARGET_ALIASES["q_a_proj"])
+                                  if qa_l is not None else None)
+                entry.q_b_proj = wrap(qb_l, "q_b_proj", _MLA_TARGET_ALIASES["q_b_proj"]
+                                      if qa_l is not None else ("q_proj",))
+                entry.kv_a_proj = wrap(kva_l, "kv_a_proj_with_mqa",
+                                       _MLA_TARGET_ALIASES["kv_a_proj_with_mqa"])
+                entry.o_proj = wrap(o_l, "o_proj", _MLA_TARGET_ALIASES["o_proj"])
+                entry.out_gate = wrap(backbone.mla_out_gate_linear(blk), "linear_gate",
+                                      ("linear_gate", "attn_gate_proj"))
+                entry.q_a_norm_spec = backbone.norm_spec(qa_n)
+                entry.kv_a_norm_spec = backbone.norm_spec(kva_n)
+                entry.q_norm_spec = entry.k_norm_spec = entry.v_norm_spec = None
                 entry.g_proj = None
             elif meta["kind"] == "mla":
                 # MLA layer (GLM-5.3-Flash NoPE MLA): low-rank q path (q_a ->
@@ -1662,6 +1742,11 @@ class NativeLlamaQLoRA(nn.Module):
         hh = backbone.hyper_head(model)
         self.hyper_head_spec = backbone.hyper_head_spec(hh) if hh is not None else None
         assert (self.hyper_head_spec is None) or (self.hc_mult > 0 and self.final_mixer_spec is None)
+        # Wide Residual decoders (NemoChonk): a write-less WideResidual reads
+        # the stream stack in front of the final RMSNorm.
+        wr = backbone.wide_readout(model)
+        self.wide_readout_spec = backbone.wide_residual_spec(wr) if wr is not None else None
+        assert (self.wide_readout_spec is None) or (self.hc_mult > 0 and self.final_mixer_spec is None)
         # Final-logit tanh softcapping (Gemma2; 0 = none). Applied by logits(),
         # by the materialized supervised-position loss, and by both fused-CE
         # heads (softcap arg -- the cap is elementwise, so it chunks cleanly).
@@ -2110,6 +2195,19 @@ class NativeLlamaQLoRA(nn.Module):
         ``_site_out``."""
         hc = getattr(entry, f"{site}_hc_spec", None)
         if hc is not None:
+            if hc.get("kind", "gated") == "wide":
+                # Wide Residual (NemoChonk): a static read of the streams, then
+                # the block's own pre-norm; the write is all in _site_out.
+                normed = self._norm(wide_read(hidden, hc).to(self.compute_dtype),
+                                    getattr(entry, f"{site}_norm_spec"))
+                return normed, None
+            if hc.get("kind", "gated") == "identity":
+                # Hy4 identity site: its own pre gate collapses the stack,
+                # then the block's pre-norm; the post gate goes to _site_out.
+                post, collapsed = identity_hc_mix(hidden, hc)
+                normed = self._norm(collapsed.to(self.compute_dtype),
+                                    getattr(entry, f"{site}_norm_spec"))
+                return normed, post
             if hc.get("kind", "gated") == "mhc":
                 # mHC: the Sinkhorn mix collapses the streams, then the
                 # block's own pre-norm runs on the collapsed rows (inference
@@ -2129,6 +2227,16 @@ class NativeLlamaQLoRA(nn.Module):
         hyper-connection inject ``streams + post (x) out``."""
         hc = getattr(entry, f"{site}_hc_spec", None)
         if hc is not None:
+            if hc.get("kind", "gated") == "wide":
+                return wide_write(hidden, out, hc)
+            if hc.get("kind", "gated") == "identity":
+                # Hy4: the sublayer output passes its fp32 post-norm before
+                # the per-stream write (TransformerBlock: post-norm with
+                # out_dtype float, then apply_).
+                post_spec = getattr(entry, f"{site}_post_spec", None)
+                if post_spec is not None:
+                    out = self._norm(out.float(), post_spec)
+                return identity_hc_apply(hidden, out, post)
             if hc.get("kind", "gated") == "mhc":
                 return mhc_apply(hidden, out, post[0], post[1])
             return gated_residual_apply(hidden, out, post)
@@ -2136,6 +2244,29 @@ class NativeLlamaQLoRA(nn.Module):
         if post_spec is not None:
             return hidden + self._norm(out, post_spec)
         return hidden + out
+
+    def _alt_mlp_input(self, hidden, entry):
+        """The shortcut-MoE input (NemoChonk): the PRE-attention stream stack
+        read through the block's ``alt_mlp_hc`` reader and normed by
+        ``alt_mlp_norm`` -- what the inference block stashes as
+        ``params["residual"]`` before the attention write. ``None`` on every
+        block without the site."""
+        spec = getattr(entry, "alt_hc_spec", None)
+        if spec is None:
+            return None
+        return self._norm(wide_read(hidden, spec).to(self.compute_dtype), entry.alt_norm_spec)
+
+    def _mlp_half(self, meta, entry, hidden, alt=None, input_ids=None):
+        """The FFN half of a block on the post-attention ``hidden``: site in,
+        dense MLP / MoE, site out. A mixer-only block (NemoChonk) returns
+        ``hidden`` unchanged. ``alt`` is ``_alt_mlp_input``'s result, taken
+        BEFORE the attention write."""
+        if meta.get("mlp_kind") == "none":
+            return hidden
+        normed2, post2 = self._site_in(hidden, entry, "mlp")
+        residual = alt if alt is not None else (hidden if hidden.dim() == 3 else None)
+        mlp_out = self._mlp_out(meta, entry, normed2, residual=residual, input_ids=input_ids)
+        return self._site_out(hidden, mlp_out, entry, "mlp", post2)
 
     def _block_forward(self, meta, entry, hidden, position_ids, attn_bias,
                        attn_mode="eager", pack=None):
@@ -2326,6 +2457,7 @@ class NativeLlamaQLoRA(nn.Module):
         # bf16 in a training run regardless of ctx's dtype -- no fp32 upcast of the
         # residual stream here (that is what the old `.float()` was costing).
         attn_out = entry.o_proj(ctx)
+        alt = self._alt_mlp_input(hidden, entry)    # pre-attention (NemoChonk shortcut MoE)
         # Sandwich post-norm (Gemma): x = x + post_norm(attn_out). Plain pre-norm
         # archs have no post-norm -> straight residual add. Hyper-connection
         # block: the per-stream inject (_site_out).
@@ -2334,12 +2466,9 @@ class NativeLlamaQLoRA(nn.Module):
         # --- gated MLP (SwiGLU / GeGLU) / MoE ---
         # `hidden` here is the post-attention residual stream -- exactly what
         # the inference TransformerBlock stashes as params["residual"] for the
-        # Gemma4 MoE's alt residual channel (a [b, t, d] residual only; the
-        # stream-stack layout rejects that MoE flavour at construction).
-        normed2, post2 = self._site_in(hidden, entry, "mlp")
-        mlp_out = self._mlp_out(meta, entry, normed2,
-                                residual=hidden if hidden.dim() == 3 else None)
-        hidden = self._site_out(hidden, mlp_out, entry, "mlp", post2)
+        # Gemma4 MoE's alt residual channel (a [b, t, d] residual; on a Wide
+        # Residual stack the shortcut MoE reads `alt` instead).
+        hidden = self._mlp_half(meta, entry, hidden, alt)
 
         # Gemma's learned per-layer scalar on the whole residual stream (block end).
         # None for plain archs -> no-op. Compounds over layers, so omitting it on
@@ -2375,6 +2504,74 @@ class NativeLlamaQLoRA(nn.Module):
         v = (c @ w_uv).view(bsz, t, H, hd_v)
         return q, k, v
 
+    def _hy4_mla_forward(self, meta, entry, hidden, position_ids, attention_mask, input_ids):
+        """One Hy4 Flash decoder block: identity-site gated MLA, then the
+        identity-site FFN half (dense / latent MoE)."""
+        normed, post = self._site_in(hidden, entry, "attn")
+        attn_out = self._hy4_mla_attention(meta, entry, normed, position_ids, attention_mask)
+        hidden = self._site_out(hidden, attn_out, entry, "attn", post)
+        return self._mlp_half(meta, entry, hidden, input_ids=input_ids)
+
+    def _hy4_mla_attention(self, meta, entry, normed, position_ids, attention_mask=None):
+        """Hy4 Flash gated MLA on its normed input ``[b, t, d]`` -> ``[b, t,
+        d]``, dense and differentiable (``MLAttention._attend`` on a
+        cache-less causal chunk). Per head ``h``::
+
+            q      = q_b(norm(q_a(x)))               split [nope | rope], rope slice GPT-J rotated
+            c      = kv_a_layernorm(kv_a(x)[:, :D_c])        the shared latent
+            k_pe   = kv_a(x)[:, D_c:]                        one rope key for all heads, rotated
+            score  = ((c @ W_UK)_h . q_nope + k_pe . q_pe) * sm_scale
+            probs  = softmax over [visible keys ++ sink_h]   sink logit unscaled, its column dropped
+            o_h    = probs @ (c @ W_UV)_h
+            out    = o_proj(o * sigmoid(linear_gate(x)))
+
+        Visible keys of row ``i``: ``[i - window + 1, i]`` on a sliding layer
+        (query-inclusive), the whole prefix on an indexed layer -- exact while
+        the sequence stays within the indexer's ``index_topk`` budget, which
+        the trunk enforces (``qsa_threshold``). Eager fp32 scores: no flash
+        kernel takes a sink logit. Right-padding only; no packing.
+        (Formula after Marcoen Hirschberg's Hy4 Flash patch.)"""
+        bsz, t = normed.shape[:2]
+        H, D_c = meta["num_q_heads"], meta["kv_lora_rank"]
+        nope, rd, hd_v = meta["qk_nope_head_dim"], meta["qk_rope_head_dim"], meta["v_head_dim"]
+        dev = normed.device
+        pos = (position_ids if position_ids.dim() == 2 else position_ids[0]).to(dev)
+        inv_freq = meta["inv_freq"].to(dev).float() * float(meta.get("attn_factor", 1.0))
+
+        if entry.q_a_proj is not None:
+            q = entry.q_b_proj(self._norm(entry.q_a_proj(normed), entry.q_a_norm_spec))
+        else:
+            q = entry.q_b_proj(normed)
+        q = self._rope_gptj_trailing(q.view(bsz, t, H, nope + rd), inv_freq, pos, rd)
+        ckv = entry.kv_a_proj(normed)                                   # [b, t, D_c + rd]
+        c = self._norm(ckv[..., :D_c], entry.kv_a_norm_spec)
+        k_pe = self._rope_gptj_trailing(ckv[..., D_c:].reshape(bsz, t, 1, rd), inv_freq, pos, rd)
+
+        cf = c.float()
+        k_nope = (cf @ meta["w_uk"].to(device=dev, dtype=torch.float32)).view(bsz, t, H, nope)
+        v = (cf @ meta["w_uv"].to(device=dev, dtype=torch.float32)).view(bsz, t, H, hd_v)
+        qf = q.float().transpose(1, 2)                                  # [b, H, t, nope + rd]
+        scores = torch.matmul(qf[..., :nope], k_nope.permute(0, 2, 3, 1))           # [b, H, t, t]
+        scores = scores + torch.matmul(qf[..., nope:], k_pe.float().permute(0, 2, 3, 1))
+        scores = scores * float(meta["sm_scale"])
+
+        i = torch.arange(t, device=dev).unsqueeze(1)
+        j = torch.arange(t, device=dev).unsqueeze(0)
+        allow = j <= i
+        win = int(meta.get("sliding_window", -1))
+        if win > 0:
+            allow = allow & ((i - j) < win)
+        allow = allow.unsqueeze(0).expand(bsz, t, t)
+        if attention_mask is not None:
+            allow = allow & attention_mask.to(dev).bool().unsqueeze(1)   # pad keys hidden
+        scores = scores.masked_fill(~allow.unsqueeze(1), float("-inf"))
+        sink = meta["sinks"].to(device=dev, dtype=scores.dtype).view(1, H, 1, 1).expand(bsz, H, t, 1)
+        probs = torch.softmax(torch.cat((scores, sink), dim=-1), dim=-1)[..., :-1]
+        o = torch.matmul(probs, v.transpose(1, 2))                      # [b, H, t, v]
+        o = o.transpose(1, 2).reshape(bsz, t, H * hd_v)
+        o = o * torch.sigmoid(entry.out_gate(normed).float())
+        return entry.o_proj(o.to(self.compute_dtype))
+
     def _mlp_out(self, meta, entry, normed2, residual=None, input_ids=None):
         # MLP half of a block, shared by the softmax-attention and
         # GatedDeltaNet block forwards: dense gated MLP, or the block-sparse
@@ -2384,6 +2581,9 @@ class NativeLlamaQLoRA(nn.Module):
         # ``input_ids`` feed the DeepSeek-V4 hash-MoE router only.
         if meta.get("mlp_kind", "dense") == "moe":
             return self._moe_out(meta, entry, normed2, residual, input_ids=input_ids)
+        if not meta.get("gated", True):
+            return self._ungated_mlp(entry.ups, entry.downs, meta["activation"], normed2,
+                                     act_limit=meta.get("act_limit", 0.0))
         return self._gated_mlp(entry.gates, entry.ups, entry.downs,
                                meta["activation"], normed2,
                                act_limit=meta.get("act_limit", 0.0))
@@ -2402,6 +2602,25 @@ class NativeLlamaQLoRA(nn.Module):
             a = a.clamp(max=act_limit)
             u = u.clamp(-act_limit, act_limit)
         return a * u
+
+    @staticmethod
+    def _ungated_act(activation, u, act_limit):
+        """Activation of an ungated FFN. ``clamped_relu2`` (NemoChonk):
+        ``relu(c * tanh(u / c))^2`` in fp32, back in ``u``'s dtype -- the
+        inference ``_clamped_relu2`` kernel / ``MLP.activation_fn_call``."""
+        assert activation == "clamped_relu2", f"unsupported ungated activation {activation!r}"
+        c = float(act_limit) if act_limit else 16.0
+        uf = u if u.dtype == torch.float64 else u.float()
+        return torch.square(F.relu(c * torch.tanh(uf / c))).to(u.dtype)
+
+    def _ungated_mlp(self, ups, downs, activation, x, act_limit=0.0):
+        # Ungated FFN (NemoChonk dense FFN / shared expert): down(act(up(x))),
+        # summed over intermediate-dim slices like the gated form.
+        out = None
+        for up, down in zip(ups, downs):
+            d = down(self._ungated_act(activation, up(x), act_limit))
+            out = d if out is None else out + d
+        return out
 
     def _gated_mlp(self, gates, ups, downs, activation, x, act_limit=0.0):
         # Gated MLP (SwiGLU / GeGLU) over the already-normed input. The MLP may
@@ -2444,9 +2663,15 @@ class NativeLlamaQLoRA(nn.Module):
             return None
         banks = getattr(entry, "_expert_bank_triple", None)
         if banks is None:
-            built = [build_bank(ws) for ws in
-                     (entry.expert_gates, entry.expert_ups, entry.expert_downs)]
-            banks = tuple(built) if all(b is not None for b in built) else False
+            groups = [entry.expert_ups, entry.expert_downs]
+            if len(entry.expert_gates):
+                groups.insert(0, entry.expert_gates)
+            built = [build_bank(ws) for ws in groups]
+            if all(b is not None for b in built):
+                # Ungated experts (NemoChonk) have no gate bank.
+                banks = tuple(built) if len(built) == 3 else (None, *built)
+            else:
+                banks = False
             entry._expert_bank_triple = banks
         return banks or None
 
@@ -2518,6 +2743,13 @@ class NativeLlamaQLoRA(nn.Module):
         routed_pre = getattr(entry, "routed_pre_spec", None)
         z = self._norm(yr, router_pre) if router_pre is not None else yr
         ye = self._norm(yr, routed_pre) if routed_pre is not None else yr
+        # Latent MoE (NemoChonk): the routed experts see the latent projection
+        # of their input and their weighted sum stays at the latent width
+        # until latent_out below. Routing reads the unprojected input.
+        latent_in = getattr(entry, "latent_in", None)
+        if latent_in is not None:
+            ye = latent_in(ye)
+        de_w = ye.shape[-1]                                     # routed-sum width
 
         logits = entry.router(z).to(acc)                        # [nt, E]
         rtype = meta.get("router_type", "std")
@@ -2555,8 +2787,10 @@ class NativeLlamaQLoRA(nn.Module):
             weights = scores.gather(1, top_idx)                 # [nt, k]
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
             weights = weights * meta.get("routed_scaling_factor", 1.0)
-        elif rtype == "dots":
-            # Ungrouped sigmoid router (AFMoE / dots.llm1), mirroring the
+        elif rtype in ("dots", "ds3"):
+            # Ungrouped sigmoid router (AFMoE / dots.llm1; NemoChonk's "ds3"
+            # with a single group is the same selection and weights -- the
+            # grouped form is rejected at construction), mirroring the
             # inference routing_dots / ext.routing_ds3_nogroup: sigmoid
             # scores; e_score_correction_bias added for the top-k SELECTION
             # only; the selected experts weighted by their UNBIASED scores,
@@ -2582,7 +2816,12 @@ class NativeLlamaQLoRA(nn.Module):
 
         act = F.silu if meta["activation"] == "silu" \
             else (lambda z: F.gelu(z, approximate="tanh"))
-        if meta["activation"] == "swiglu_softcap":
+        expert_gated = meta.get("gated", True)
+        if not expert_gated:
+            # Ungated routed experts (NemoChonk): down(act(up(x))).
+            def gated(g, u):
+                return self._ungated_act(meta["activation"], u, meta.get("act_limit", 0.0))
+        elif meta["activation"] == "swiglu_softcap":
             # Inkling2 routed experts: softcap(g) * sigmoid(g) * softcap(u).
             lim_g, lim_u = meta["act_limit"], meta["act_limit2"]
 
@@ -2607,7 +2846,7 @@ class NativeLlamaQLoRA(nn.Module):
         counts = torch.bincount(flat_idx, minlength=num_experts).tolist()
 
         banks = self._expert_banks(entry)
-        if banks is not None and all(b.active() for b in banks):
+        if banks is not None and all(b.active() for b in banks if b is not None):
             # Stacked path (training.expert_bank): each projection of every
             # routed expert in one reconstruct + grouped GEMM over the sorted
             # rows. A token's k expert outputs are then summed in slot order,
@@ -2616,13 +2855,13 @@ class NativeLlamaQLoRA(nn.Module):
             row_e = flat_idx[order]
             xs = ye.index_select(0, tok_sorted)                 # [nt*k, d]
             bg, bu, bd = banks
-            h = gated(bg.forward(xs, row_e, hit, counts),
+            h = gated(bg.forward(xs, row_e, hit, counts) if bg is not None else None,
                       bu.forward(xs, row_e, hit, counts))
             de = bd.forward(h, row_e, hit, counts).to(acc) * w_sorted.unsqueeze(1)
             slots = torch.empty_like(de).index_copy(0, order, de)
-            out = slots.view(nt, top_k, d).sum(dim=1)
+            out = slots.view(nt, top_k, de_w).sum(dim=1)
         else:
-            out = torch.zeros(nt, d, dtype=acc, device=y.device)
+            out = torch.zeros(nt, de_w, dtype=acc, device=y.device)
             start = 0
             for e in range(num_experts):
                 end = start + counts[e]
@@ -2631,7 +2870,8 @@ class NativeLlamaQLoRA(nn.Module):
                 toks = tok_sorted[start:end]
                 w = w_sorted[start:end].unsqueeze(1)            # [c, 1] >=fp32
                 xe = ye.index_select(0, toks)                   # [c, d]
-                h = gated(entry.expert_gates[e](xe), entry.expert_ups[e](xe))
+                h = gated(entry.expert_gates[e](xe) if expert_gated else None,
+                          entry.expert_ups[e](xe))
                 de = entry.expert_downs[e](h)                   # [c, d] compute dtype
                 out.index_add_(0, toks, de.to(acc) * w)
                 start = end
@@ -2642,10 +2882,24 @@ class NativeLlamaQLoRA(nn.Module):
         if routed_post is not None:
             out = self._norm(out, routed_post)
 
+        # Latent MoE: RMSNorm on the routed latent sum (inference emits it
+        # half), then latent_out back to the residual width.
+        if latent_in is not None:
+            lat_norm = getattr(entry, "latent_norm_spec", None)
+            if lat_norm is not None:
+                out = self._norm(out, lat_norm)
+            out = entry.latent_out(out.to(normed2.dtype)).to(acc)
+
         # Shared expert (always active), gated by sigmoid(shared_gate(x)).
         # Gemma4 has no shared gate but norms the shared output
         # (post_feedforward_layernorm_1) before adding it to the routed sum.
-        if len(entry.gates):
+        if len(entry.ups) and not meta.get("shared_gated", True):
+            # Ungated shared expert (NemoChonk shared_w1 / shared_w2).
+            sh = self._ungated_mlp(entry.ups, entry.downs,
+                                   meta.get("shared_activation") or meta["activation"], y,
+                                   act_limit=meta.get("shared_act_limit", 0.0))
+            out = out + sh.to(acc)
+        elif len(entry.gates):
             sh = self._gated_mlp(entry.gates, entry.ups, entry.downs,
                                  meta.get("shared_activation") or meta["activation"], y,
                                  act_limit=meta.get("shared_act_limit", 0.0))
@@ -2716,6 +2970,29 @@ class NativeLlamaQLoRA(nn.Module):
         k_dim, v_dim = nk * dk, nv * dv
 
         normed, post = self._site_in(hidden, entry, "attn")
+        if meta.get("gdp"):
+            # Gated DeltaProduct (NemoChonk): separate q/k/v projections
+            # packed [q | k (P per head) | v (P per head)] for the conv, then
+            # P delta-rule steps per token (training.gdn, Gated DeltaProduct).
+            P = meta["num_householder"]
+            qkv = torch.cat((entry.q_proj(normed), entry.k_proj(normed),
+                             entry.v_proj(normed)), dim=-1)
+            z = entry.z_proj(normed).view(bsz, t, nv, dv)      # output gate
+            beta, g = gdp_beta_g(
+                entry.b_proj(normed), entry.a_proj(normed),
+                meta["a_log"], meta["dt_bias"], P, meta["beta_scale"],
+                meta.get("gate_lower_bound"),
+            )                                                  # [b, t*P, nv] fp32 each
+            x = gdn_causal_conv1d_silu(qkv.transpose(1, 2), meta["conv1d_weight"],
+                                       meta["conv1d_bias"]).transpose(1, 2)
+            q, k, v = gdp_expand_qkv(x, nk, nv, dk, dv, P)
+            core = self._gdn_delta_rule(q, k, v, g, beta)      # [b, t*P, nv, dv]
+            core = core[:, P - 1::P]                           # the last step of each token
+            core = gdn_gated_rmsnorm(core, entry.gdn_norm_spec, z)
+            attn_out = entry.o_proj(core.reshape(bsz, t, v_dim))
+            alt = self._alt_mlp_input(hidden, entry)           # pre-attention streams
+            hidden = self._site_out(hidden, attn_out, entry, "attn", post)
+            return self._mlp_half(meta, entry, hidden, alt)
         qkv = entry.qkv_proj(normed)                       # [b, t, 2*k_dim + v_dim]
         if meta.get("kda"):
             # KDA: low-rank output gate (no activation between the halves;
@@ -3040,11 +3317,11 @@ class NativeLlamaQLoRA(nn.Module):
         mem_eff = (self._flash_ok and is_cuda
                    and self.compute_dtype in (torch.float16, torch.bfloat16))
         counts = Counter(
-            m["kind"] if m.get("kind", "attn") in ("gdn", "shortconv", "dsv4", "inkling")
+            m["kind"] if m.get("kind", "attn") in ("gdn", "shortconv", "dsv4", "inkling", "hy4_mla")
             else self._attn_mode_for(m, mem_eff)
             for m in self._block_meta)
         plan = ", ".join(f"{counts[k]}×{k}" for k in
-                         ("flash", "sdpa", "eager", "gdn", "shortconv", "dsv4", "inkling")
+                         ("flash", "sdpa", "eager", "gdn", "shortconv", "dsv4", "inkling", "hy4_mla")
                          if counts[k])
         if self.layer_plan is not None and len(self.layer_plan) != len(self._block_meta):
             plan += f" ({len(self.layer_plan)} layer executions over the loop)"
@@ -3220,6 +3497,18 @@ class NativeLlamaQLoRA(nn.Module):
                     use_reentrant=False,
                 )
             return self._run_with_qa_tick(qa_tick, self._gdn_forward, meta, entry, hidden)
+        if meta.get("kind", "attn") == "hy4_mla":
+            # Hy4 Flash block: eager gated MLA with a sink logit.
+            am = ctx.get("attention_mask")
+            ids = ctx.get("input_ids")
+            if ckpt:
+                return torch.utils.checkpoint.checkpoint(
+                    self._run_with_qa_tick, qa_tick, self._hy4_mla_forward,
+                    meta, entry, hidden, position_ids, am, ids,
+                    use_reentrant=False,
+                )
+            return self._run_with_qa_tick(
+                qa_tick, self._hy4_mla_forward, meta, entry, hidden, position_ids, am, ids)
         if meta.get("kind", "attn") == "dsv4":
             # DeepSeek-V4 block: its own sliding / compressed / sink attention
             # (eager; no flash kernel for this form), hash-MoE by token id.
@@ -3260,11 +3549,15 @@ class NativeLlamaQLoRA(nn.Module):
         return self._run_with_qa_tick(
             qa_tick, self._block_forward, meta, entry, hidden, position_ids, attn_bias, mode, pack)
 
-    def _ple_forward(self, pe, streams, emb):
+    def _ple_forward(self, pe, streams, emb, keep=None):
         """The differentiable half of a PLE layer (``training.ple``) on the
-        stream stack, given the frozen n-gram embedding ``emb``."""
+        stream stack, given the frozen n-gram embedding ``emb``. ``keep``
+        ``[b, t]`` zeroes the delta on rows the layer leaves untouched (Hy4
+        Engram: rows holding ``off_token_id``)."""
         delta = ple_delta(streams, emb, pe.spec, pe.key_proj, pe.value_proj,
                           self._norm, self.compute_dtype)
+        if keep is not None:
+            delta = delta * keep.to(device=delta.device, dtype=delta.dtype)[:, :, None, None]
         return streams + delta
 
     def _ngram_slot_lookup(self, uids: torch.Tensor) -> torch.Tensor:
@@ -3429,10 +3722,14 @@ class NativeLlamaQLoRA(nn.Module):
         emb = backbone.ple_ngram_embed(mod, input_ids)
         emb = emb.to(streams.device)
         emb = self._ngram_rows_add(mod, emb, input_ids)
+        off = pe.spec.get("off_token_id")
+        keep = None
+        if off is not None and bool((input_ids == off).any()):
+            keep = (input_ids != off).float()
         if ckpt:
             return torch.utils.checkpoint.checkpoint(
-                self._ple_forward, pe, streams, emb, use_reentrant=False)
-        return self._ple_forward(pe, streams, emb)
+                self._ple_forward, pe, streams, emb, keep, use_reentrant=False)
+        return self._ple_forward(pe, streams, emb, keep)
 
     def _forward_trunk(
         self,
@@ -3679,6 +3976,11 @@ class NativeLlamaQLoRA(nn.Module):
             # mHC HyperHead: collapse the stream stack (fp32, as the inference
             # module emits it) into the final norm's input.
             hidden = mhc_head(hidden, hh_spec)
+        wr_spec = getattr(self, "wide_readout_spec", None)
+        if wr_spec is not None:
+            # Wide Residual readout (NemoChonk): the static read of the stream
+            # stack, fp32, into the final norm.
+            hidden = wide_read(hidden, wr_spec)
         if self.final_mixer_spec is not None:
             # Final GatedResidual mixer (no inject): collapse the stream stack
             # into the head's [b, t, d] input, rounded to the compute dtype as

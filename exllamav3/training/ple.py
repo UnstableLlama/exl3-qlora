@@ -91,14 +91,30 @@ def ple_delta(streams: torch.Tensor, emb: torch.Tensor, spec: dict,
     b, t = streams.shape[:2]
     H, d = spec["hc_mult"], spec["hidden_size"]
     sdt = streams.dtype if streams.dtype == torch.float64 else torch.float32
+    head_norm = spec.get("head_norm")
+    if head_norm is not None:
+        # Hy4 Engram: a grouped RMSNorm over each hash head's rows before the
+        # projections (PLELayer.forward_streams: head_norm, half out).
+        nh = spec["num_heads"]
+        emb = norm(emb.to(sdt).view(b, t, nh, -1), head_norm).flatten(-2)
     e = emb.to(compute_dtype)
     key = key_proj(e).view(b, t, H, d)
     key = norm(key.to(sdt), spec["norm_key"])                         # [b, t, H, d] fp32
     value = value_proj(e)                                              # [b, t, d]
+    if spec.get("value_norm") is not None:
+        # Hy4 Engram: RMSNorm on the value projection (half out at inference).
+        value = norm(value.to(sdt), spec["value_norm"]).to(compute_dtype)
     query = norm(streams.to(sdt), spec["norm_query"])                  # [b, t, H, d] fp32
     gate = (query * key).sum(dim=-1)                                   # [b, t, H]
     s = ple_signed_sqrt_gate(gate, spec["gate_scale"])                 # [b, t, H] fp32
     gated = s.unsqueeze(-1) * value.to(sdt).unsqueeze(-2)              # [b, t, H, d]
+    branch = spec.get("branch_scales")
+    if branch is not None:
+        # Hy4 Engram: per-stream learned multiples of the value next to the
+        # gated one (gated.addcmul_(branch_scales, value)).
+        gated = gated + branch.to(device=gated.device, dtype=sdt) * value.to(sdt).unsqueeze(-2)
+    if spec.get("conv_w") is None:
+        return gated                                                   # conv-less layer
     # norm_conv: fp32 internals on the fp32 gated values, rounded once to the
     # compute dtype at the output (the inference out_dtype = half store).
     normed = norm(gated, spec["norm_conv"]).to(compute_dtype).flatten(-2)   # [b, t, H*d]
