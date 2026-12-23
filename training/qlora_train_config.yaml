@@ -405,6 +405,7 @@ lora_head: false          # rank-r LoRA on the LM head instead (tiny params; mem
 trainable_tokens: null    # e.g. ["IceWing", "MudWing"] or ["<unused6>", "<unused7>"] or ["6-33"]
 trainable_tokens_init: null  # description init: {token: text} inline, or a .json/.yaml path.
                           #   The row starts at the MEAN of the base rows of the text's tokens
+                          #   (a list of token ids instead of text names the tokens exactly)
                           #   (a near-zero <unused> row takes far longer to become anything)
 trainable_tokens_head: auto  # auto = tied on a tie_word_embeddings model (Gemma: the head
                           #   columns ARE the rows, HF semantics), off otherwise | tied |

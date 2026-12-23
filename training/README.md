@@ -205,6 +205,8 @@ python training/qlora_infer_native.py --model /path/to/exl3-model --adapter out/
   routed-expert adapters, using the trainer's chat formats (gemma4-nothink,
   qwen3.5-nothink, …) and layer-split loading; greedy so unload can be
   compared byte-for-byte (see the MoE routing-tie caveat in its docstring).
+- `soft_prompt.py` — set up, export and bake soft prompts (see
+  [Soft prompts](#soft-prompts-soft_promptpy)).
 - `merge_lora_bf16.py` — fold a trained adapter into the unquantized bf16 HF
   weights (`W += (alpha/r)·B@A`, matching the inference loader), preserving the
   shard layout so `convert.py` can requantize the result. This is the
@@ -318,6 +320,43 @@ backends only. Point the trainer and the inference loader at the edited
 tokenizer (copy the three files into the model dir, or `--in-place`). CPU-
 tested in `tests/test_native_llama.py`
 (`test_trainable_token_rows_embed_and_head`).
+
+## Soft prompts (`soft_prompt.py`)
+
+A soft prompt is a short run of trained input vectors: a system prompt whose
+"words" are learned instead of written. The model stays frozen and no LoRA is
+involved. It steers what the model already knows (style, persona, a fixed
+behaviour) and is poor at teaching new facts. Training runs on the
+`trainable_tokens` path above; `training/soft_prompt.py` does the rest.
+
+```bash
+python training/soft_prompt.py prepare --model M --out sp/cat \
+    --init-text "You are a cat. You only ever meow." --dataset cat.jsonl
+python training/qlora_train.py --config sp/cat/train.yaml
+python training/soft_prompt.py export --prep sp/cat --adapter sp/cat/adapter --out cat.safetensors
+python training/soft_prompt.py bake --soft-prompt cat.safetensors --model M --out M-cat
+```
+
+- **prepare** picks spare `<unusedN>` tokens, puts them in a copy of the chat
+  template, starts row *i* as token *i* of `--init-text`, and writes the
+  training config. `--placement user` puts the tokens in front of every user
+  message instead of in the system message, which keeps them closer to the
+  reply on models with sliding-window attention.
+- **Thinking models:** if the template opens a `<think>` block by default, the
+  config turns thinking off, because a reply without reasoning would otherwise
+  be cut in the middle of the tag. To train thinking too, add rows with
+  `reasoning_content` and `"template_vars": {"enable_thinking": true}`.
+- **export** writes one small file (16 rows of a 2560-wide model: about 80 KB).
+- **bake** writes the vectors into a copy of the model, for engines with no
+  soft-prompt support. It works on EXL3 quants, with no requantize, and on
+  plain HF weights. A quantized embedding table is refused.
+- **Per request, without baking:** `load_soft_prompt` and `to_mm_embedding`
+  give an `MMEmbedding` for the generator's `embeddings=[...]`; put its
+  `text_alias` where the soft prompt goes. A separate draft model cannot be
+  used with it.
+
+Quick how-to: [doc/soft_prompts.md](../doc/soft_prompts.md). CPU-tested in
+`tests/test_soft_prompt.py`. No training run on a GPU yet.
 
 ## Engram training: the hashed n-gram layer of Qwen3.8-Flash-Next (`train_ple`, `train_ngram_rows`)
 

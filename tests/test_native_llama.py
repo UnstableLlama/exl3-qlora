@@ -993,6 +993,7 @@ def test_rows_only_adapter_resume():
         net.token_rows = nn.Parameter(torch.randn(3, d))
         net.head_token_rows = net.token_rows
         net.trainable_tokens_head = "tied"
+        net.embed = types.SimpleNamespace(multiplier=2.0, normalize=False)
         return net
 
     def wrapper(pissa=False):
@@ -1010,6 +1011,7 @@ def test_rows_only_adapter_resume():
         assert not os.path.exists(os.path.join(td, "adapter_model.safetensors"))
         cfg = json.load(open(os.path.join(td, "adapter_config.json")))
         assert cfg["target_modules"] == [] and cfg["trainable_tokens"] == [4, 9, 17]
+        assert cfg["trainable_tokens_embed_scale"] == 2.0
         # The signal the trainer's dataset check shares with load_adapter.
         assert _nl.adapter_has_no_linear(td)
         assert not _nl.adapter_has_no_linear(os.path.join(td, "missing"))

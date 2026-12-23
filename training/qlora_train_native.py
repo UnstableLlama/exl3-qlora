@@ -967,7 +967,9 @@ def build_trainable_token_init(tokenizer, init_map, token_ids, embed_weight,
     at the <unused> row's arbitrary value). For each ``token -> text`` the row is
     the MEAN of the base embedding rows of ``text``'s tokens -- the trained tokens
     themselves are excluded from that mean (their base rows are the arbitrary
-    values being replaced). With ``head_weight`` ([hidden, vocab]) the head
+    values being replaced). A LIST of token ids in place of the text means those
+    exact tokens (``training/soft_prompt.py`` writes one id per row, so a soft
+    prompt starts as a real prompt, token for token). With ``head_weight`` ([hidden, vocab]) the head
     columns get the same treatment under key ``("head", id)``. Returns the dict
     ``NativeLlamaQLoRA(trainable_token_init=...)`` takes, plus the
     ``[(token, id, n_desc_tokens)]`` summary for the log."""
@@ -984,8 +986,15 @@ def build_trainable_token_init(tokenizer, init_map, token_ids, embed_weight,
         if tid not in trained:
             raise SystemExit(f"--trainable-tokens-init: {tok!r} (id {tid}) is not in "
                              f"--trainable-tokens")
-        desc = tokenizer.encode(str(text), add_bos=False,
-                                encode_special_tokens=False).flatten().tolist()
+        if isinstance(text, (list, tuple)):
+            desc = [int(t) for t in text]
+            bad = [t for t in desc if not 0 <= t < vocab]
+            if bad:
+                raise SystemExit(f"--trainable-tokens-init: ids {bad} for {tok!r} are "
+                                 f"outside the vocabulary (0..{vocab - 1})")
+        else:
+            desc = tokenizer.encode(str(text), add_bos=False,
+                                    encode_special_tokens=False).flatten().tolist()
         desc = [d for d in desc if d not in trained]
         if not desc:
             raise SystemExit(f"--trainable-tokens-init: the description for {tok!r} has no "
@@ -2557,7 +2566,8 @@ def _run_main():
                     help="Initialize trained token rows from a description: a JSON "
                          "object (or path to a .json/.yaml file) mapping token -> text; "
                          "the row starts at the MEAN of the base embedding rows of the "
-                         "text's tokens (and the head columns likewise under "
+                         "text's tokens; a list of token ids instead of text names the "
+                         "tokens exactly (and the head columns likewise under "
                          "--trainable-tokens-head separate). Tokens not in the map "
                          "start from their base row.")
     ap.add_argument("--trainable-tokens-head", choices=["auto", "tied", "separate", "off"],

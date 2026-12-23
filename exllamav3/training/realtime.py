@@ -465,6 +465,7 @@ def encode_sample_segments(tokenizer, segments: Sequence[tuple], seq_len: int,
     Truncates to ``seq_len``. Returns ``{"input_ids", "labels"}`` (int lists).
     """
     bos = getattr(tokenizer, "bos_token_id", None)
+    bos_text = getattr(tokenizer, "bos_token", None)
     input_ids: list = []
     labels: list = []
     for text, supervised in segments:
@@ -472,7 +473,9 @@ def encode_sample_segments(tokenizer, segments: Sequence[tuple], seq_len: int,
             continue
         ids = tokenizer.encode(
             text, add_bos=False, encode_special_tokens=True)[0].tolist()
-        if not input_ids:
+        if not input_ids or (bos_text and text.startswith(bos_text)):
+            # (A BOS in the segment's own text is the template's -- Spark opens
+            # every turn with one -- and stays.)
             ids = _dedup_leading_bos(ids, bos)
         elif bos is not None and ids and ids[0] == bos:
             # A non-first segment must not re-introduce an auto-prepended BOS.

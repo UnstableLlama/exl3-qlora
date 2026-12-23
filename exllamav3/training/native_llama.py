@@ -5227,7 +5227,10 @@ class NativeLlamaQLoRA(nn.Module):
             # whether the head columns for them are the same rows (tied), their
             # own tensor (separate) or frozen (off).
             **({"trainable_tokens": self.token_ids.tolist(),
-                "trainable_tokens_head": self.trainable_tokens_head} if tt_state else {}),
+                "trainable_tokens_head": self.trainable_tokens_head,
+                # rows are raw table units; the model's input vector is row * scale
+                "trainable_tokens_embed_scale": float(backbone.embed_apply(
+                    self.embed, torch.ones(1, tr.shape[-1]))[0, 0])} if tt_state else {}),
             **({"trainable_tokens_pieces": tt_pieces_cfg} if tt_pieces_cfg else {}),
             # Engram / PLE sidecars (provenance + what the loader should expect).
             **({"train_ple": sorted(ple_state)} if ple_state else {}),

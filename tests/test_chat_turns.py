@@ -290,6 +290,25 @@ def test_span_markers():
     print("span markers: OK")
 
 
+def test_encode_segments_keeps_template_bos():
+    """A template that opens every turn with BOS (Spark) keeps each of them,
+    whether or not the tokenizer also prepends its own."""
+    class Tok:
+        bos_token_id, bos_token = 1, "^"
+
+        def __init__(self, auto):
+            self.auto = auto
+
+        def encode(self, text, add_bos=False, encode_special_tokens=True):
+            return [_Ids([1] * self.auto + [1 if c == "^" else ord(c) for c in text])]
+
+    segs = [("^a", False), ("^b", False), ("c", True)]
+    for auto in (0, 1):
+        ids, labels = ct.encode_segments(Tok(auto), segs)
+        assert ids == [1, ord("a"), 1, ord("b"), ord("c")]
+        assert labels == [-100] * 4 + [ord("c")]
+
+
 def test_encode_segments():
     tok = FakeTokenizer()
     segs = [("ab", False), ("cd", True), ("e", False)]
@@ -416,5 +435,6 @@ if __name__ == "__main__":
     test_unrenderable_shapes()
     test_span_markers()
     test_encode_segments()
+    test_encode_segments_keeps_template_bos()
     test_encode_completion()
     print("\nALL OK")

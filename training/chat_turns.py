@@ -324,14 +324,17 @@ def encode_segments(tokenizer, segments):
     Separate encoding keeps every mask boundary exact (no tokenizer merges
     across a boundary); BOS is normalized to exactly one leading token, the
     same way encode_prompt_response does it (the HF tokenizer may auto-prepend
-    one per encode() call even with add_bos=False)."""
+    one per encode() call even with add_bos=False). A later segment whose TEXT
+    starts with BOS keeps it: that one is the template's own (Spark opens every
+    turn with its BOS token), not the tokenizer's."""
     bos = tokenizer.bos_token_id
+    bos_text = getattr(tokenizer, "bos_token", None)
     input_ids, labels = [], []
     for text, supervised in segments:
         ids = tokenizer.encode(
             text, add_bos=False, encode_special_tokens=True)[0].tolist()
         if bos is not None and ids:
-            if not input_ids:
+            if not input_ids or (bos_text and text.startswith(bos_text)):
                 while len(ids) >= 2 and ids[0] == bos and ids[1] == bos:
                     ids = ids[1:]
             elif ids[0] == bos:

@@ -333,6 +333,7 @@ def encode_segments_with_images(tokenizer, segments, feats: dict, placeholder_id
     every segment boundary (exact masks); image tokens are never supervised.
     BOS is normalized exactly as chat_turns.encode_segments does."""
     bos = tokenizer.bos_token_id
+    bos_text = getattr(tokenizer, "bos_token", None)
     input_ids, labels, images = [], [], []
     first = True
     for text, supervised in segments:
@@ -351,7 +352,7 @@ def encode_segments_with_images(tokenizer, segments, feats: dict, placeholder_id
                 continue
             ids = tokenizer.encode(piece, add_bos=False,
                                    encode_special_tokens=True)[0].tolist()
-            ids = _strip_bos(ids, bos, first)
+            ids = _strip_bos(ids, bos, first or bool(bos_text and piece.startswith(bos_text)))
             first = False
             input_ids += ids
             labels += list(ids) if supervised else [-100] * len(ids)
