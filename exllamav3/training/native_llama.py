@@ -112,6 +112,7 @@ from .qlora_linear import EXL3LoRAFunction, EXL3LoRAHadFunction, init_lora_a_
 from .expert_bank import build_bank
 from .fused_ce import (
     fused_linear_cross_entropy, fused_linear_cross_entropy_vocab_chunked,
+    fused_linear_topk_kl, fused_linear_topk_kl_vocab_chunked,
     trainable_head_cross_entropy,
     DEFAULT_CHUNK, DEFAULT_VOCAB_CHUNK, IGNORE_INDEX,
 )
@@ -817,6 +818,17 @@ class DiffLinear(nn.Module):
             suh = self._trellis_parts[1]
             self._had = backbone.hadamard_128(suh.device, suh.dtype)
 
+    def refresh_frozen_base(self) -> None:
+        """Rebuild cached frozen-weight handles (``_trellis_parts``, ``_had``)
+        after the wrapped native ``Linear``'s inner weight was swapped/reloaded
+        in place (e.g. ``bake_mtp``)."""
+        self._trellis_parts = backbone.frozen_trellis_parts(
+            self.linear, self.compute_dtype)
+        self._had = None
+        if self._trellis_parts is not None:
+            suh = self._trellis_parts[1]
+            self._had = backbone.hadamard_128(suh.device, suh.dtype)
+
     @torch.no_grad()
     def set_init_offset(self, a0: torch.Tensor, b0: torch.Tensor) -> float:
         """Install the frozen PiSSA offset factors (fp32, adapter shapes).
@@ -1109,8 +1121,24 @@ class NativeLlamaQLoRA(nn.Module):
         trainable_tokens_head: str = "auto",
         train_ple: bool = False,
         train_ngram_rows: bool = False,
+        serving_trunk: bool = False,
     ):
         """
+        ``serving_trunk`` (head-only training over the INFERENCE forward): the
+        trunk is never rebuilt as a differentiable forward at all -- no block
+        entries, no wrappers on its linears -- and the final-norm state the
+        head consumes is taken from ``model.forward`` under ``no_grad``
+        (``backbone.serving_final_state``). That is what makes head-only
+        training possible on a load the native trunk cannot run: the
+        inference CPU expert offload (EXL3_MOE_CPU_OFFLOAD / _SPLIT), whose
+        experts live in the CPU worker. It also trains the head on exactly the
+        state it is served. Only head-side surfaces may train: ``lora_head`` /
+        ``train_head`` (the LM output head) and/or an attached MTP head
+        (``mtp_model``); ``target_modules`` must be empty (or ``None``, which
+        resolves to ``[]`` here) and the embedding-side options are refused.
+        Text only, unpacked, right-padded batches; not on a stream-stack
+        decoder without a final RMSNorm.
+
         ``train_ple`` / ``train_ngram_rows`` (Qwen3.8-Flash-Next's hashed
         n-gram "Engram" layer, ``PLELayer``): ``train_ple`` fine-tunes the
         layer's three grouped norm weights and its depthwise conv kernel in
@@ -1187,6 +1215,29 @@ class NativeLlamaQLoRA(nn.Module):
             self._flash_ok = False
         else:
             self._flash_ok = _fn is not None
+        self.serving_trunk = bool(serving_trunk)
+        if self.serving_trunk:
+            if target_modules:
+                raise ValueError(
+                    f"serving_trunk: the trunk runs through the inference forward and "
+                    f"cannot carry trained adapters; target_modules must be empty, got "
+                    f"{sorted(target_modules)}")
+            bad = [n for n, v in (("train_embeddings", train_embeddings),
+                                  ("lora_embed", lora_embed),
+                                  ("trainable_tokens", trainable_tokens),
+                                  ("train_ple", train_ple),
+                                  ("train_ngram_rows", train_ngram_rows),
+                                  ("offload_activations", offload_activations)) if v]
+            if bad:
+                raise ValueError(
+                    f"serving_trunk: {', '.join(bad)} need(s) a gradient through (or a "
+                    f"differentiable copy of) the trunk, which the inference forward "
+                    f"does not give; head-only options are lora_head / train_head / "
+                    f"an MTP head")
+            if not (lora_head or train_head or mtp_model is not None):
+                raise ValueError("serving_trunk leaves nothing to train: set lora_head / "
+                                 "train_head and/or attach an MTP head (mtp_model)")
+            target_modules = []
         targets_defaulted = target_modules is None
         targets = set(target_modules) if target_modules is not None else set(DEFAULT_TARGET_MODULES)
         self.target_modules = sorted(targets)
@@ -1269,6 +1320,11 @@ class NativeLlamaQLoRA(nn.Module):
         # TransformerBlocks and get the SAME entry/forward as a trunk block --
         # only their target set and destination lists differ.
         wrap = make_wrap(targets, satisfied_targets)
+        if self.serving_trunk:
+            # Head-only over the inference forward: no trunk entries are built
+            # (nothing here may touch the trunk's linears -- on a CPU-offloaded
+            # MoE load the routed experts are not even in the module tree).
+            blocks = []
         plan = [(blk, wrap, self.blocks, self._block_meta, self._block_devices)
                 for blk in blocks]
         self.mtp = None
@@ -1624,7 +1680,8 @@ class NativeLlamaQLoRA(nn.Module):
         self.train_ngram_rows = bool(train_ngram_rows)
         self._ple_init = {}             # {tensor name: fp32 CPU snapshot} (train_ple stats)
         ple_wrap = make_wrap(targets, satisfied_targets)   # trunk-side (never the MTP wrap)
-        for bi, ple_mod in backbone.ple_layout(model).items():
+        ple_layout = {} if self.serving_trunk else backbone.ple_layout(model)
+        for bi, ple_mod in ple_layout.items():
             kp, vp = backbone.ple_projections(ple_mod)
             pe = nn.Module()
             # The projections are selectable by name (an "Engram" LoRA on the
@@ -1733,6 +1790,11 @@ class NativeLlamaQLoRA(nn.Module):
             self.final_norm_spec = None
             self.final_mixer_spec = backbone.gated_residual_spec(self.final_norm)
             assert self.final_mixer_spec["inject"] is None, "final mixer with an inject table"
+            if self.serving_trunk:
+                raise ValueError(
+                    "serving_trunk: this decoder ends in a stream-stack final mixer "
+                    "(no final RMSNorm); the inference forward exports the pre-collapse "
+                    "stream stack there, not the head's input")
         else:
             self.final_norm_spec = backbone.norm_spec(self.final_norm)
             self.final_mixer_spec = None
@@ -1999,6 +2061,33 @@ class NativeLlamaQLoRA(nn.Module):
                   + self.trainable_token_parameters() + self.ple_parameters()
                   + self.ngram_row_parameters()):
             if p.requires_grad:
+                return True
+        return False
+
+    def trunk_needs_grad(self) -> bool:
+        """True when some trainable sits INSIDE or UPSTREAM of the trunk, i.e.
+        the loss must be backpropagated through the decoder blocks: a trunk
+        per-linear adapter, or an embedding-side trainable (full / LoRA
+        embedding, token rows, PLE tensors, n-gram rows). The LM head's own
+        trainables (``lora_head`` / ``train_head``) do NOT count -- they sit
+        downstream of the final-norm state. Read via getattr so a headless
+        instance (no __init__) answers False."""
+        mtp_ids = {id(w) for w in getattr(self, "_mtp_wrappers", [])}
+        for w in getattr(self, "_wrappers", []):
+            if w.r > 0 and id(w) not in mtp_ids and w.lora_a.requires_grad:
+                return True
+        for name in ("embed_weight", "embed_lora_a", "embed_lora_b", "token_rows"):
+            p = getattr(self, name, None)
+            if p is not None and p.requires_grad:
+                return True
+        return bool(self.ple_parameters() or self.ngram_row_parameters())
+
+    def head_trainable(self) -> bool:
+        """True when the LM output head itself trains (``lora_head`` /
+        ``train_head``)."""
+        for name in ("head_weight", "head_lora_a", "head_lora_b"):
+            p = getattr(self, name, None)
+            if p is not None and p.requires_grad:
                 return True
         return False
 
@@ -3312,7 +3401,7 @@ class NativeLlamaQLoRA(nn.Module):
         # block.device may be a torch.device OR the string passed to load
         # ("cuda:0"); match the forward's intent (hidden lands on this device)
         # with a string test rather than a .type attribute that strings lack.
-        dev = self._block_devices[0]
+        dev = self._block_devices[0] if self._block_devices else self.device
         is_cuda = "cuda" in str(dev)
         mem_eff = (self._flash_ok and is_cuda
                    and self.compute_dtype in (torch.float16, torch.bfloat16))
@@ -3362,6 +3451,7 @@ class NativeLlamaQLoRA(nn.Module):
         seg_ids: Optional[torch.Tensor] = None,
         mm: Optional[dict] = None,
         mtp: bool = False,
+        trunk_hidden: Optional[torch.Tensor] = None,
     ):
         """Return final-norm hidden states ``[b, t, d]`` in fp32 -- the LM head's
         INPUT: on an arch with a head logit pre-scale (MuseGlimmer's
@@ -3390,7 +3480,12 @@ class NativeLlamaQLoRA(nn.Module):
         head's prediction of token ``i+1`` (see :meth:`_forward_mtp`). When
         nothing outside the head trains (``trunk_trainable()`` False) the trunk
         runs under ``no_grad``: no checkpointing, no saved activations -- it is
-        a frozen feature extractor for the head."""
+        a frozen feature extractor for the head.
+
+        ``trunk_hidden`` (optional ``[b, t, d]``): pre-captured UNSCALED
+        final-norm trunk state (e.g. buffered from live serving). When given
+        and nothing in the trunk trains, skips the trunk forward completely
+        and feeds this state straight into the LM head / MTP head."""
         if mtp and self.mtp is None:
             raise ValueError("forward(mtp=True) but no MTP head is attached")
         if mtp and mm is not None:
@@ -3405,13 +3500,40 @@ class NativeLlamaQLoRA(nn.Module):
             if self.training and torch.is_grad_enabled() and not self._adapters_off:
                 qa_state["tick"] += 1
             qa_tick = int(qa_state["tick"])
-        trunk_grad = torch.is_grad_enabled() and not (mtp and not self.trunk_trainable())
         with _qa.pin_qa_tick(qa_state, qa_tick):
-            with torch.set_grad_enabled(trunk_grad):
-                hidden, ctx = self._forward_trunk(
-                    input_ids, attention_mask, position_ids, seg_ids, mm,
-                    qa_tick=qa_tick,
-                )
+            if trunk_hidden is not None:
+                if mm is not None:
+                    raise ValueError("trunk_hidden is not supported on image batches (mm)")
+                if self.trunk_needs_grad():
+                    raise ValueError(
+                        "trunk_hidden cannot be used while the trunk trains "
+                        "(target_modules / embeddings need gradients through the trunk)")
+                with torch.no_grad():
+                    hidden, ctx = self._build_trunk_ctx_from_state(
+                        input_ids, trunk_hidden, attention_mask, position_ids, seg_ids)
+                ctx.setdefault("qa_tick", qa_tick)
+            elif getattr(self, "serving_trunk", False):
+                # Head-only over the inference forward: the trunk state comes from
+                # model.forward (frozen by construction -- no trunk entries exist).
+                with torch.no_grad():
+                    hidden, ctx = self._forward_trunk_serving(
+                        input_ids, attention_mask, position_ids, seg_ids, mm)
+                ctx.setdefault("qa_tick", qa_tick)
+            else:
+                # The trunk is a frozen feature extractor -- no checkpointing, no
+                # saved activations, no block recompute in backward -- when nothing
+                # in or upstream of it trains: the MTP head alone, or the LM head
+                # alone (lora_head / train_head), or both. The head's own gradient
+                # needs only the VALUE of the final-norm state.
+                frozen = ((mtp and not self.trunk_trainable())
+                          or (not self.trunk_needs_grad()
+                              and (self.head_trainable() or mtp)))
+                trunk_grad = torch.is_grad_enabled() and not frozen
+                with torch.set_grad_enabled(trunk_grad):
+                    hidden, ctx = self._forward_trunk(
+                        input_ids, attention_mask, position_ids, seg_ids, mm,
+                        qa_tick=qa_tick,
+                    )
             if not mtp:
                 return hidden
             return hidden, self._forward_mtp(input_ids, ctx)
@@ -4006,6 +4128,96 @@ class NativeLlamaQLoRA(nn.Module):
             hidden = hidden * self.head_pre_scale
         return hidden, ctx
 
+    def _build_trunk_ctx_from_state(
+        self,
+        input_ids: torch.Tensor,
+        state: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+        seg_ids: Optional[torch.Tensor] = None,
+    ):
+        """Build the ``(hidden, ctx)`` pair expected by ``_forward_mtp`` and
+        ``_head_loss`` from a pre-computed UNSCALED final-norm trunk state
+        ``[b, t, d]`` (either exported by ``serving_final_state`` or supplied
+        directly via ``trunk_hidden``)."""
+        bsz, t = input_ids.shape
+        if state.dim() != 3 or tuple(state.shape[:2]) != (bsz, t):
+            raise ValueError(
+                f"trunk_hidden must have shape [{bsz}, {t}, hidden], "
+                f"got {tuple(state.shape)}")
+        if torch.is_inference(state):
+            state = state.clone()
+        state = backbone.to_device(state, self.device).float()        # [b, t, d]
+        dev = state.device
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(dev)
+        if seg_ids is not None:
+            seg_ids = seg_ids.to(dev)
+        if position_ids is None:
+            if attention_mask is not None:
+                position_ids = (attention_mask.long().cumsum(-1) - 1).clamp_min(0)
+            else:
+                position_ids = torch.arange(t, device=dev).unsqueeze(0).expand(bsz, t)
+        else:
+            position_ids = position_ids.to(dev)
+        mem_eff = (self._flash_ok and state.is_cuda
+                   and self.compute_dtype in (torch.float16, torch.bfloat16))
+        bias_cache: dict = {}
+
+        def get_bias(window, bdev):
+            key = (int(window), str(bdev))
+            b = bias_cache.get(key)
+            if b is None:
+                am = attention_mask.to(bdev) if attention_mask is not None else None
+                sg = seg_ids.to(bdev) if seg_ids is not None else None
+                b = self._attn_bias(am, t, bdev, torch.float32, window, seg_ids=sg)
+                bias_cache[key] = b
+            return b
+
+        pack_ctx = self._build_pack_context(seg_ids, attention_mask, bsz, t, dev) if (
+            seg_ids is not None and mem_eff) else None
+        ctx = {"mem_eff": mem_eff, "get_bias": get_bias, "pack_ctx": pack_ctx,
+               "attention_mask": attention_mask, "seg_ids": seg_ids,
+               "input_ids": input_ids, "trunk_state": state,
+               "position_ids": position_ids}
+        hidden = state * self.head_pre_scale if self.head_pre_scale != 1.0 else state
+        return hidden, ctx
+
+    def _forward_trunk_serving(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+        seg_ids: Optional[torch.Tensor] = None,
+        mm: Optional[dict] = None,
+    ):
+        """:meth:`_forward_trunk`'s contract -- ``(hidden, ctx)`` -- with the
+        final-norm state taken from the INFERENCE forward
+        (``backbone.serving_final_state``) instead of the native blocks. The
+        state is a constant: nothing upstream of it trains under
+        ``serving_trunk``.
+
+        The inference forward has no padding mask, no packing and assigns its
+        own positions, so the batch must be one the plain causal pass
+        reproduces: unpacked, text only, right-padded (a pad to the RIGHT of a
+        row cannot reach the real tokens through a causal mask; a pad on the
+        left would)."""
+        if seg_ids is not None:
+            raise ValueError("serving_trunk: sample packing (seg_ids) is not supported "
+                             "-- the inference forward has no per-document isolation")
+        if mm is not None:
+            raise ValueError("serving_trunk: image batches (mm) are not supported")
+        if position_ids is not None:
+            raise ValueError("serving_trunk: explicit position_ids are not supported "
+                             "-- the inference forward assigns its own positions")
+        if attention_mask is not None:
+            am = attention_mask.bool()
+            if bool((am[:, 1:] & ~am[:, :-1]).any()):
+                raise ValueError("serving_trunk: batches must be RIGHT-padded (a real "
+                                 "token follows a pad in this attention_mask)")
+        state = backbone.serving_final_state(self.model, self.final_norm, input_ids)
+        return self._build_trunk_ctx_from_state(input_ids, state, attention_mask)
+
     def _forward_mtp(self, input_ids: torch.Tensor, ctx: dict) -> torch.Tensor:
         """The MTP head's differentiable forward, reproducing the inference
         draft path (``Qwen3_5MTPInputLayer.forward`` + the generator's
@@ -4137,7 +4349,10 @@ class NativeLlamaQLoRA(nn.Module):
             parts = []
             for a in range(0, vocab_size, vc):
                 w = slice_fn(a, min(vc, vocab_size - a))
-                parts.append(backbone.to_device(hidden, w.device).to(w.dtype) @ w)
+                h = backbone.to_device(hidden, w.device).to(w.dtype)
+                if h.shape[-1] < w.shape[0]:
+                    h = F.pad(h, (0, w.shape[0] - h.shape[-1]))
+                parts.append(h @ w)
                 del w
             logits = torch.cat(parts, dim=-1)
         else:
@@ -4145,6 +4360,12 @@ class NativeLlamaQLoRA(nn.Module):
             if torch.is_inference(w):
                 w = w.clone()
             h_dev = backbone.to_device(hidden, w.device)
+            # An EXL3 LM head pads in_features to a multiple of 128 when
+            # hidden_size isn't one; zero-extend the state to match (exact:
+            # the padded weight / LoRA rows are zero).
+            d_in = h_dev.shape[-1]
+            if d_in < w.shape[0]:
+                h_dev = F.pad(h_dev, (0, w.shape[0] - d_in))
             logits = h_dev.to(w.dtype) @ w
             if adapters_on and getattr(self, "lora_head", False):
                 ha = self.head_lora_a.to(w.device)
@@ -4156,7 +4377,8 @@ class NativeLlamaQLoRA(nn.Module):
                 tids = self.token_ids.to(w.device)
                 htr_d = htr.to(w.device)
                 logits = logits.float().clone()
-                logits[..., tids] = h_dev.float() @ htr_d.float().t()
+                # Tied rows carry the unpadded hidden width; crop to match.
+                logits[..., tids] = h_dev[..., :htr_d.shape[1]].float() @ htr_d.float().t()
         if self.final_softcap:
             logits = self.final_softcap * torch.tanh(logits / self.final_softcap)
         return logits
@@ -4171,8 +4393,14 @@ class NativeLlamaQLoRA(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         seg_ids: Optional[torch.Tensor] = None,
         mm: Optional[dict] = None,
+        trunk_hidden: Optional[torch.Tensor] = None,
+        topk_ids: Optional[torch.Tensor] = None,
+        topk_logprobs: Optional[torch.Tensor] = None,
+        kl_alpha: float = 1.0,
+        kl_temperature: float = 1.0,
     ) -> torch.Tensor:
-        """Shifted causal-LM cross-entropy.
+        """Shifted causal-LM cross-entropy (or top-K KL distillation when
+        ``topk_ids`` + ``topk_logprobs`` are supplied).
 
         Frozen head: the streaming fused head (never materializes ``[tokens,
         vocab]``), which also applies any final-logit softcap (Gemma2) in-tile.
@@ -4187,18 +4415,37 @@ class NativeLlamaQLoRA(nn.Module):
         token, which is always a masked (-100) prompt token, so it contributes no
         loss. ``mm`` is the image splice (see :meth:`forward`).
 
+        ``trunk_hidden`` (optional ``[b, t, d]``): pre-captured unscaled
+        final-norm trunk state (skips the trunk forward on head-only runs).
+
+        ``topk_ids`` / ``topk_logprobs`` (optional ``[b, t, K]``, aligned with
+        ``labels`` so position ``t`` is the target distribution for predicting
+        ``labels[:, t]``): top-K logit distillation with exact full-vocab
+        normalization. ``kl_alpha`` blends ``(1 - kl_alpha) * CE + kl_alpha * KL``
+        (default 1.0 = pure KL in a single head pass).
+
         With an MTP head attached the head's next-token loss (its state at
-        ``i`` vs label ``i+1`` -- the same shifted CE through the same LM head)
+        ``i`` vs label ``i+1`` -- the same shifted CE/KL through the same LM head)
         is added: ``trunk + mtp_loss_weight * mtp`` while the trunk trains,
         the head's loss ALONE when it doesn't (``trunk_trainable()`` False --
         the trunk's loss is then a constant, and skipping it saves a head
         pass). The components land in ``last_losses`` for logging."""
+        if (topk_ids is None) != (topk_logprobs is None):
+            raise ValueError("topk_ids and topk_logprobs must be provided together")
         if self.mtp is None:
-            hidden = self.forward(input_ids, attention_mask, position_ids, seg_ids, mm=mm)
-            return self._head_loss(hidden, labels, chunk, ignore_index)
+            hidden = self.forward(input_ids, attention_mask, position_ids, seg_ids,
+                                  mm=mm, trunk_hidden=trunk_hidden)
+            return self._head_loss(
+                hidden, labels, chunk, ignore_index,
+                topk_ids=topk_ids, topk_logprobs=topk_logprobs,
+                kl_alpha=kl_alpha, kl_temperature=kl_temperature)
         hidden, mtp_hidden = self.forward(input_ids, attention_mask, position_ids,
-                                          seg_ids, mm=mm, mtp=True)
-        mtp_loss = self._head_loss(mtp_hidden, labels, chunk, ignore_index)
+                                          seg_ids, mm=mm, mtp=True,
+                                          trunk_hidden=trunk_hidden)
+        mtp_loss = self._head_loss(
+            mtp_hidden, labels, chunk, ignore_index,
+            topk_ids=topk_ids, topk_logprobs=topk_logprobs,
+            kl_alpha=kl_alpha, kl_temperature=kl_temperature)
         if not self.trunk_trainable():
             self.last_losses = {"mtp": float(mtp_loss.detach())}
             return mtp_loss
@@ -4209,10 +4456,17 @@ class NativeLlamaQLoRA(nn.Module):
 
     def _head_loss(self, hidden: torch.Tensor, labels: torch.Tensor,
                    chunk: int = DEFAULT_CHUNK,
-                   ignore_index: int = IGNORE_INDEX) -> torch.Tensor:
-        """Shifted CE of a final-norm state ``[b, t, d]`` through the LM head
-        (frozen fused / chunked heads, or the trainable/LoRA head) -- the
-        trunk's state or the MTP head's, which share the head."""
+                   ignore_index: int = IGNORE_INDEX,
+                   topk_ids: Optional[torch.Tensor] = None,
+                   topk_logprobs: Optional[torch.Tensor] = None,
+                   kl_alpha: float = 1.0,
+                   kl_temperature: float = 1.0) -> torch.Tensor:
+        """Shifted CE (and/or top-K KL distillation) of a final-norm state
+        ``[b, t, d]`` through the LM head (frozen fused / chunked heads, or
+        the trainable/LoRA head) -- the trunk's state or the MTP head's, which
+        share the head."""
+        use_kl = topk_ids is not None and kl_alpha > 0.0
+        use_ce = (not use_kl) or (kl_alpha < 1.0)
         # Materialize logits only at supervised positions when the head trains
         # (train_head OR lora_head) -- the fused heads are frozen-head only (no
         # weight/LoRA gradient). Memory scales with the supervised token count.
@@ -4249,28 +4503,69 @@ class NativeLlamaQLoRA(nn.Module):
                 return z
 
             hs_valid = backbone.to_device(hs[valid], w.device)
+            # Match Linear.forward: an EXL3 LM head pads in_features to a
+            # multiple of 128 when hidden_size isn't one (head_lora_a is sized
+            # to lm_head.in_features as well). Zero-extend hs to match; the
+            # padded weight / LoRA rows are zero, so this is exact.
+            if hs_valid.shape[-1] < w.shape[0]:
+                hs_valid = F.pad(hs_valid, (0, w.shape[0] - hs_valid.shape[-1]))
             tgt_valid = lbl[valid].to(w.device)
             ha = self.head_lora_a.to(w.device) if self.lora_head else None
             hb = self.head_lora_b.to(w.device) if self.lora_head else None
             htr_dev = htr.to(w.device) if htr is not None else None
             tids_dev = self.token_ids.to(w.device) if htr is not None else None
-            # Token-chunked fp32-softmax CE (M21): avoids materializing [M, V]
-            # AND prevents fp16 logit-gradient subnormal underflow on EXL3
-            # heads when lora_head / head_token_rows / train_head is active.
-            return trainable_head_cross_entropy(
-                hs_valid,
-                tgt_valid,
-                w,
-                train_head=bool(self.train_head),
-                head_lora_a=ha,
-                head_lora_b=hb,
-                lora_scale=self._module_lora_scale if self.lora_head else 1.0,
-                head_token_rows=htr_dev,
-                token_ids=tids_dev,
-                chunk=chunk,
-                softcap=self.final_softcap,
-                vocab_limit=self.logical_vocab_size() or 0,
-            )
+            # Tied rows carry the unpadded hidden width even when hs was
+            # zero-extended above; zero-extend the rows to match (hs's tail is
+            # zero, so the product is unchanged).
+            if htr_dev is not None and htr_dev.shape[1] < hs_valid.shape[-1]:
+                htr_dev = F.pad(htr_dev, (0, hs_valid.shape[-1] - htr_dev.shape[1]))
+            v_lim = self.logical_vocab_size() or 0
+            if not use_kl:
+                # Token-chunked fp32-softmax CE (M21): avoids materializing [M, V]
+                # AND prevents fp16 logit-gradient subnormal underflow on EXL3
+                # heads when lora_head / head_token_rows / train_head is active.
+                return trainable_head_cross_entropy(
+                    hs_valid,
+                    tgt_valid,
+                    w,
+                    train_head=bool(self.train_head),
+                    head_lora_a=ha,
+                    head_lora_b=hb,
+                    lora_scale=self._module_lora_scale if self.lora_head else 1.0,
+                    head_token_rows=htr_dev,
+                    token_ids=tids_dev,
+                    chunk=chunk,
+                    softcap=self.final_softcap,
+                    vocab_limit=v_lim,
+                )
+            # Top-K KL distillation through a trainable head: materialize the
+            # supervised-position logits once, in fp32 (same M21 concern as the
+            # CE above: no fp16 softmax / logit gradient), and take both the KL
+            # and any blended CE from them.
+            logits = (hs_valid.to(w.dtype) @ w).float()
+            hs32 = hs_valid.float()
+            if ha is not None:
+                logits = logits + self._module_lora_scale * ((hs32 @ ha.float()) @ hb.float())
+            if htr_dev is not None:
+                logits = logits.index_copy(1, tids_dev, hs32 @ htr_dev.float().t())
+            if self.final_softcap:
+                logits = self.final_softcap * torch.tanh(logits / self.final_softcap)
+            if 0 < v_lim < logits.shape[-1]:
+                # Dropping the padded columns == masking them to -inf.
+                logits = logits[:, :v_lim]
+            ce_loss = F.cross_entropy(logits, tgt_valid) if use_ce else None
+            t_ids = topk_ids[:, 1:, :].reshape(-1, topk_ids.shape[-1])[valid.to(topk_ids.device)].to(w.device).long()
+            t_lp = topk_logprobs[:, 1:, :].reshape(-1, topk_logprobs.shape[-1])[valid.to(topk_logprobs.device)].to(w.device, torch.float32)
+            temp = float(kl_temperature)
+            zt = logits / temp if temp != 1.0 else logits
+            log_q = F.log_softmax(t_lp / temp if temp != 1.0 else t_lp, dim=-1)
+            q = torch.exp(log_q)
+            lse = torch.logsumexp(zt, dim=-1)
+            tgt_zt = zt.gather(-1, t_ids.clamp(0, zt.shape[-1] - 1))
+            kl_loss = ((temp * temp) * ((q * log_q).sum(-1) + lse - (q * tgt_zt).sum(-1))).mean()
+            if ce_loss is None:
+                return kl_loss
+            return (1.0 - kl_alpha) * ce_loss + kl_alpha * kl_loss
         # The fused head matmuls hidden against the frozen head weight, which
         # lives on the head's device; co-locate them (no-op single-device).
         hidden = backbone.to_device(hidden, self._head_device)
@@ -4280,19 +4575,46 @@ class NativeLlamaQLoRA(nn.Module):
         # full [hidden, vocab] weight is never built at once (frees the output card
         # for big vocabs). Falls through to the single-shot fused head when off or
         # when the head can't slice.
-        if self.head_vocab_chunk > 0 and self._head_slice is not None:
+        use_chunked = self.head_vocab_chunk > 0 and self._head_slice is not None
+        ce_loss = None
+        if use_ce:
+            if use_chunked:
+                slice_fn, vocab_size, granularity = self._head_slice
+                ce_loss = fused_linear_cross_entropy_vocab_chunked(
+                    hidden, slice_fn, labels, vocab_size,
+                    vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
+                    ignore_index=ignore_index, granularity=granularity, shift=True,
+                    softcap=self.final_softcap, vocab_limit=v_lim,
+                )
+            else:
+                ce_loss = fused_linear_cross_entropy(
+                    hidden, self.lm_head_weight_fn(), labels,
+                    chunk=chunk, ignore_index=ignore_index, shift=True,
+                    softcap=self.final_softcap, vocab_limit=v_lim,
+                )
+        if not use_kl:
+            return ce_loss
+        t_ids = topk_ids.to(hidden.device)
+        t_lp = topk_logprobs.to(hidden.device)
+        if use_chunked:
             slice_fn, vocab_size, granularity = self._head_slice
-            return fused_linear_cross_entropy_vocab_chunked(
-                hidden, slice_fn, labels, vocab_size,
+            kl_loss = fused_linear_topk_kl_vocab_chunked(
+                hidden, slice_fn, labels, t_ids, t_lp, vocab_size,
                 vocab_chunk=self.head_vocab_chunk, token_chunk=chunk,
                 ignore_index=ignore_index, granularity=granularity, shift=True,
-                softcap=self.final_softcap, vocab_limit=v_lim,
+                softcap=self.final_softcap, temperature=kl_temperature,
+                vocab_limit=v_lim,
             )
-        return fused_linear_cross_entropy(
-            hidden, self.lm_head_weight_fn(), labels,
-            chunk=chunk, ignore_index=ignore_index, shift=True,
-            softcap=self.final_softcap, vocab_limit=v_lim,
-        )
+        else:
+            kl_loss = fused_linear_topk_kl(
+                hidden, self.lm_head_weight_fn(), labels, t_ids, t_lp,
+                chunk=chunk, ignore_index=ignore_index, shift=True,
+                softcap=self.final_softcap, temperature=kl_temperature,
+                vocab_limit=v_lim,
+            )
+        if ce_loss is None:
+            return kl_loss
+        return (1.0 - kl_alpha) * ce_loss + kl_alpha * kl_loss
 
     # --- EBFT feature taps ---------------------------------------------------
 
@@ -4752,6 +5074,7 @@ class NativeLlamaQLoRA(nn.Module):
             backbone.set_runtime_lora(w.linear, self, a.t().contiguous().to(torch.float16),
                                       b.to(torch.float16))
         self._apply_token_rows_to_native(scaling)
+        self._apply_head_lora_to_native(scaling)
         self._apply_ple_to_native(scaling)
         if getattr(self, "head_lora_a", None) is not None and getattr(self, "lm_head", None) is not None:
             ha = self.head_lora_a.detach()
@@ -4761,6 +5084,45 @@ class NativeLlamaQLoRA(nn.Module):
                 ha.t().contiguous().to(torch.float16),
                 hb.to(torch.float16),
             )
+
+    _native_head_lora = False       # head LoRA currently in the head's runtime slot?
+    _native_head_slot = None        # the A tensor this net last installed there
+
+    @torch.no_grad()
+    def _apply_head_lora_to_native(self, scaling: float = 1.0) -> None:
+        """Push the LM-head LoRA (``lora_head``) into the native head Linear's
+        runtime LoRA slot, so generation reflects it: the head is an ordinary
+        ``Linear`` whose forward adds ``x @ A.T @ B`` BEFORE its pre-scale and
+        softcap -- the same place the training head adds ``scale * (hs @ A) @
+        B`` (the pre-scale is folded into ``hs`` there). The scale is folded
+        into B. A fully trained head (``train_head``) has no runtime form (the
+        base head is a quantized tensor); it deploys through the saved
+        ``modules_to_save`` only, and a one-time note says so."""
+        if getattr(self, "head_weight", None) is not None \
+                and not getattr(self, "_warned_train_head_apply", False):
+            self._warned_train_head_apply = True
+            print(" -- note: a fully trained LM head (train_head) is not pushed into "
+                  "the inference forward; native generation keeps the base head. Use "
+                  "lora_head for a head that serves live.")
+        ha = getattr(self, "head_lora_a", None)
+        if ha is None:
+            return
+        a = ha.detach().t().contiguous().to(torch.float16)                  # [r, d]
+        b = (self.head_lora_b.detach() * (self._module_lora_scale * scaling)
+             ).to(torch.float16)                                            # [r, V]
+        linear = self.lm_head
+        own_a = linear.lora_a_tensors.get(self)
+        if own_a is not None and own_a is not self._native_head_slot:
+            # Not the tensor this method installed last time: trained head
+            # token columns were just (re)written into this owner's slot (a
+            # rank-n one-hot adapter, _apply_token_rows_to_native). Stack the
+            # two -- both are additive logit deltas.
+            a = torch.cat([own_a, a.to(own_a.device, own_a.dtype)], dim=0)
+            ob = linear.lora_b_tensors[self]
+            b = torch.cat([ob, b.to(ob.device, ob.dtype)], dim=0)
+        backbone.set_runtime_lora(linear, self, a, b)
+        self._native_head_slot = linear.lora_a_tensors[self]
+        self._native_head_lora = True
 
     _native_ple_backup = None       # {tensor name: original live tensor copy}
 
@@ -4846,6 +5208,10 @@ class NativeLlamaQLoRA(nn.Module):
             self._native_token_rows_backup = None
             if getattr(self, "head_token_rows", None) is not None:
                 backbone.clear_runtime_lora(self.lm_head, self)
+        if self._native_head_lora:
+            backbone.clear_runtime_lora(self.lm_head, self)
+            self._native_head_lora = False
+            self._native_head_slot = None
         ple_mods = getattr(self, "_ple_modules", {})
         if self._native_ple_backup is not None:
             for bi, mod in ple_mods.items():

@@ -499,6 +499,11 @@ class SparseHead:
         self.rounds += 1
         if not self.populated or self.linear.lora_a_tensors or getattr(self.linear, "lora_full_weight", None) is not None:
             return False
+        # Cached columns mirror the frozen base head only; fall back to the full head while a
+        # head LoRA or modules_to_save override is active so drafting matches verification and
+        # probe drift stats stay clean.
+        if self.linear.lora_a_tensors or self.linear.lora_full_weight is not None:
+            return False
         if self.probe_interval and self.rounds % self.probe_interval == 0:
             return "probe"
         return self.mode_sparse
@@ -587,7 +592,11 @@ class SparseHead:
         output transforms. None when a step of this many rows would not take the fused kernel. The input is
         (rows, self.k) half, zero past the head's own width
         """
-        if not (self.fused and rows <= 2 and self.n_active > 0):
+        if (
+            not (self.fused and rows <= 2 and self.n_active > 0)
+            or self.linear.lora_a_tensors
+            or self.linear.lora_full_weight is not None
+        ):
             return None
         lin = self.linear
         use_i8 = self.int8 and self.weight_i8 is not None

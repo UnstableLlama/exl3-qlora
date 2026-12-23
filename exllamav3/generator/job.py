@@ -1878,6 +1878,11 @@ class Job:
                 shifted_hidden = torch.cat((carry_hidden, target_hidden[:, :-1, :]), dim = 1)
                 seq.mtp_carry_hidden = target_hidden[:, -1:, :].clone()
                 self.mtp_last_hidden = seq.mtp_carry_hidden
+                obs = getattr(self.generator, "mtp_observer", None)
+                if obs is not None and len(self.sequences) == 1:
+                    n_pf = min(prefill_end - prefill_start, prefill_ids.shape[1], target_hidden.shape[1])
+                    if n_pf > 0:
+                        obs.on_prefill(self, prefill_ids[0, :n_pf], target_hidden[0, :n_pf])
             else:
                 shifted_hidden = None
             self.generator.draft_model.prefill(

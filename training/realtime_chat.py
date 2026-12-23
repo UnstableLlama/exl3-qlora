@@ -83,6 +83,20 @@ tower is an aux component: parked out of VRAM for each ingest's training
 forwards (after the samples' features are encoded), restored for serving.
 --vision is not combinable with --mtp (the generator refuses image
 embeddings while drafting).
+
+Head-only training (--lora-head, --mtp-targets, --serving-trunk): with
+`--targets` given EMPTY nothing in the trunk trains. `--lora-head` adapts the
+LM output head (live in generation after every ingest); `--mtp --mtp-targets`
+adapts the MTP draft head the generator speculates with, which then stays in
+VRAM during ingests instead of being parked. `--serving-trunk` (head-only
+runs) takes the trunk state from the inference forward, which is the one
+trunk that runs on a model loaded with the inference CPU expert offload
+(EXL3_MOE_CPU_OFFLOAD / EXL3_MOE_CPU_SPLIT in the environment):
+
+    EXL3_MOE_CPU_SPLIT=96 python training/realtime_chat.py --model M \
+        --targets --lora-head --serving-trunk
+
+Head-only ingests take SFT samples only (no /good, /bad or preference rows).
 """
 
 import argparse
@@ -117,6 +131,20 @@ def parse_args():
     p.add_argument("--targets", nargs="*", default=None,
                    help="LoRA target modules (default: all attn+mlp proj; "
                         "exclude k_proj/v_proj for an adapter-free KV cache)")
+    p.add_argument("--lora-head", action="store_true",
+                   help="also train a low-rank adapter on the LM OUTPUT head "
+                        "(pushed live into generation). With an empty "
+                        "--targets this is head-only training")
+    p.add_argument("--mtp-targets", nargs="*", default=None, metavar="LEAF",
+                   help="TRAIN the --mtp head: leaves adapted inside it (bare "
+                        "flag = the default attn+mlp list + fc). The head then "
+                        "stays in VRAM during ingests")
+    p.add_argument("--serving-trunk", action="store_true",
+                   help="head-only runs (--targets empty, --lora-head and/or "
+                        "--mtp-targets): take the trunk state from the "
+                        "inference forward instead of the differentiable one. "
+                        "Required on a CPU-offloaded MoE load "
+                        "(EXL3_MOE_CPU_OFFLOAD / EXL3_MOE_CPU_SPLIT)")
     p.add_argument("--lr", type=float, default=1e-4,
                    help="constant learning rate (SFT default 1e-4; preference "
                         "training usually wants 5e-6 .. 5e-5)")
@@ -175,6 +203,19 @@ def parse_args():
                         "is parked out of VRAM during every ingest and "
                         "restored for serving (--no-aux-offload to keep it "
                         "resident)")
+    p.add_argument("--mtp-overlay", default=None,
+                   help="path to a previously baked mtp.safetensors overlay "
+                        "to load on top of the base checkpoint's MTP head")
+    p.add_argument("--mtp-bake-dir", default=None,
+                   help="directory for versioned /bake-mtp EXL3 overlays "
+                        "and clean fp32 host-RAM masters")
+    p.add_argument("--continual-mtp", action="store_true",
+                   help="attach ContinualMTP to the generator so completed "
+                        "replies automatically buffer trunk_hidden + draft "
+                        "acceptance stats for /mtp-idle training & baking")
+    p.add_argument("--mtp-capture-topk", type=int, default=0,
+                   help="with --continual-mtp: capture top-K target logits "
+                        "per assistant token for KL distillation (0 = hard CE)")
     p.add_argument("--no-aux-offload", action="store_true",
                    help="keep aux component models (the --mtp head, the "
                         "--vision tower) in VRAM during ingests instead of "
@@ -204,6 +245,24 @@ def parse_args():
 def main():
     args = parse_args()
 
+    # Validate pure CLI flag combinations before spending minutes loading a
+    # large (or CPU-offloaded MoE) model.
+    if args.mtp_targets is not None and not args.mtp:
+        raise SystemExit(" !! --mtp-targets trains the MTP head: add --mtp to load it")
+    if args.mtp_overlay and not args.mtp:
+        raise SystemExit(" !! --mtp-overlay needs --mtp")
+    if args.continual_mtp and args.mtp_targets is None:
+        raise SystemExit(" !! --continual-mtp needs --mtp --mtp-targets")
+    if args.vision and args.mtp:
+        raise SystemExit(" !! --vision is not combinable with --mtp (the "
+                         "generator refuses image embeddings while drafting)")
+    if args.serving_trunk and args.vision:
+        raise SystemExit(" !! --serving-trunk is text-only and cannot be combined with --vision")
+    if args.serving_trunk and (args.targets != [] or not (
+            args.lora_head or args.mtp_targets is not None)):
+        raise SystemExit(" !! --serving-trunk is head-only: pass an empty --targets "
+                         "plus --lora-head and/or --mtp-targets")
+
     # -- ordinary exllamav3 serving setup (nothing realtime-specific yet) --
     config = Config.from_directory(args.model)
     model = Model.from_config(config)
@@ -212,6 +271,10 @@ def main():
         if "mtp" not in config.model_classes:
             raise SystemExit(f" !! --mtp: {config.architecture} does not "
                              f"define an MTP head")
+        if args.mtp_overlay:
+            from exllamav3.training import load_baked_mtp
+            n_ovr = load_baked_mtp(config, args.mtp_overlay)
+            print(f" -- loaded baked MTP overlay ({n_ovr} tensors): {args.mtp_overlay}")
         draft_model = Model.from_config(config, component="mtp")
     # R3-41: resolve MTP draft width BEFORE sizing trunk Cache(..., max_history=...)
     # so recurrent / hybrid models can rewind speculative draft tokens cleanly.
@@ -231,9 +294,6 @@ def main():
     # (MMEmbedding) and training (cached ImageFeatures) alike.
     vdata, encoder = None, None
     if args.vision:
-        if args.mtp:
-            raise SystemExit(" !! --vision is not combinable with --mtp (the "
-                             "generator refuses image embeddings while drafting)")
         if "vision" not in config.model_classes:
             raise SystemExit(f" !! --vision: {config.architecture} has no "
                              f"vision component (text-only model)")
@@ -270,12 +330,18 @@ def main():
         model, tokenizer,
         RealtimeConfig(
             r=args.r, alpha=args.alpha, target_modules=args.targets,
+            lora_head=args.lora_head,
+            train_mtp=args.mtp_targets is not None,
+            # a bare --mtp-targets = the default list (+ fc)
+            mtp_targets=args.mtp_targets or None,
+            serving_trunk=args.serving_trunk,
             lr=args.lr, batch_size=args.batch, grad_accum=args.grad_accum,
             seq_len=args.seq_len, checkpoint_dir=args.checkpoint_dir,
             **({} if args.head_vocab_chunk is None
                else {"head_vocab_chunk": args.head_vocab_chunk}),
             checkpoint_every=args.checkpoint_every,
             keep_checkpoints=args.keep_checkpoints,
+            mtp_bake_dir=args.mtp_bake_dir,
             offload_when_idle=not args.no_idle_offload,
             offload_aux_when_training=not args.no_aux_offload,
             offload_cache_when_training=not args.no_cache_offload,
@@ -292,6 +358,7 @@ def main():
         render_segments=render_segments,
         render_prompt=render_prompt,
         base_model_name_or_path=args.model,
+        mtp_model=draft_model if args.mtp_targets is not None else None,
         vision=vdata)                # [integration] image samples train
                                      # with the pixels; None refuses them
     rt.attach_generator(generator)   # page table reset on every adapter update
@@ -299,8 +366,21 @@ def main():
     # are parked out of VRAM while each ingest trains (the tower after the
     # ingest's image features are encoded), restored after.
     rt.attach_aux_models(draft_model, encoder.model if encoder else None)
+    cmtp = None
+    if args.continual_mtp:
+        from exllamav3.training import ContinualMTP, ContinualMTPConfig
+        cmtp = ContinualMTP(rt, ContinualMTPConfig(
+            max_window_tokens=args.seq_len,
+            capture_topk=args.mtp_capture_topk,
+        ))
+        cmtp.attach_generator(generator)
+        print(f" -- continual MTP attached (window={args.seq_len}, "
+              f"capture_topk={args.mtp_capture_topk})")
     print(f" -- realtime adapter: {rt.net.num_trainable():,} trainable params, "
-          f"lr {rt.lr:g}, targets {' '.join(rt.net.target_modules)}")
+          f"lr {rt.lr:g}, targets {' '.join(rt.net.target_modules) or '(none)'}"
+          f"{', lora_head' if args.lora_head else ''}"
+          f"{', mtp ' + ' '.join(rt.net.mtp_target_modules) if args.mtp_targets is not None else ''}"
+          f"{', serving trunk' if args.serving_trunk else ''}")
     if vdata is not None:
         vdata.mrope = bool(rt.net.has_mrope)
         print(f" -- vision tower loaded on {encoder.device} (frozen); "
@@ -444,6 +524,49 @@ def main():
             elif cmd == "/stats":
                 print(f" -- step {rt.step}, samples seen {rt.samples_seen}, "
                       f"lr {rt.lr:g}")
+                if cmtp is not None:
+                    st = cmtp.stats()
+                    wd = st["watchdog"]
+                    rate = (f"{wd['rolling_rate']*100:.1f}%"
+                            if wd["rolling_rate"] is not None else "n/a")
+                    print(f" -- continual MTP: buffered {st['buffered_turns']} "
+                          f"turn(s) ({st['buffered_bytes'] / (1 << 20):.1f} MiB), "
+                          f"accept {rate}, steps_since_bake {st['steps_since_bake']}")
+            elif cmd == "/bake-mtp":
+                try:
+                    rec = (cmtp.bake(out_path=rest or None)
+                           if cmtp is not None
+                           else rt.bake_mtp(out_path=rest or None))
+                    print(f" -- baked MTP #{rec['bake_id']}: {rec['num_linears']} "
+                          f"linear(s) in {rec['duration_s']:.2f}s"
+                          + (f" -> {rec['path']}" if rec.get("path") else " (in-memory)"))
+                except Exception as e:
+                    print(f" !! bake failed: {e}")
+            elif cmd == "/rollback-mtp":
+                try:
+                    rec = (cmtp.rollback(overlay_path=rest or None)
+                           if cmtp is not None
+                           else rt.rollback_mtp(overlay_path=rest or None))
+                    print(f" -- rolled back MTP -> {rec['rolled_back_to']}")
+                except Exception as e:
+                    print(f" !! rollback failed: {e}")
+            elif cmd == "/mtp-idle":
+                if cmtp is None:
+                    print(" !! /mtp-idle needs --continual-mtp")
+                    continue
+                res = cmtp.step_idle(force_train=True)
+                if res["rolled_back"] is not None:
+                    print(f" -- watchdog rolled back MTP -> "
+                          f"{res['rolled_back']['rolled_back_to']}")
+                if res["trained"] is not None:
+                    report(res["trained"])
+                elif res["rolled_back"] is None:
+                    print(" -- continual MTP buffer empty")
+                if res["baked"] is not None:
+                    b = res["baked"]
+                    print(f" -- auto-baked MTP #{b['bake_id']} in "
+                          f"{b['duration_s']:.2f}s"
+                          + (f" -> {b['path']}" if b.get("path") else ""))
             elif cmd == "/checkpoint":
                 try:
                     print(f" -- checkpoint: {rt.checkpoint()}")
@@ -483,9 +606,11 @@ def main():
                 prompt, rejected = ex
                 # TRL explicit-prompt pair: the history is the prompt, the
                 # model's own reply is rejected, the user's text is chosen.
-                report(ingest([{"prompt": prompt, "chosen": rest,
-                                   "rejected": rejected}]))
-                messages[-1] = {"role": "assistant", "content": rest}
+                stats = ingest([{"prompt": prompt, "chosen": rest,
+                                 "rejected": rejected}])
+                report(stats)
+                if stats is not None:
+                    messages[-1] = {"role": "assistant", "content": rest}
             elif cmd in ("/good", "/bad"):
                 ex = last_exchange()
                 if ex is None:

@@ -976,13 +976,20 @@ def _assert_moe_supported(key: str, mlp) -> None:
     # the experts as fp16 GEMMs in a worker process -- not differentiable, and
     # the weights are not on the GPU for the training forward to read. The
     # training path's own offload is ``--stream-experts`` (expert_stream.py),
-    # offline trainer only; the realtime (tabbyAPI) path needs resident experts.
+    # offline trainer only; the realtime (tabbyAPI) path needs resident experts
+    # for anything that trains IN the trunk. A head-only run never builds this
+    # block's entry at all (NativeLlamaQLoRA(serving_trunk=True) reads the
+    # trunk state from the inference forward -- serving_final_state), so it
+    # never reaches this check.
     assert not getattr(mlp, "cpu_offload", False) and \
         getattr(mlp, "cpu_split_first", None) is None, \
         f"{key}: the inference CPU expert offload (EXL3_MOE_CPU_OFFLOAD / " \
-        f"EXL3_MOE_CPU_SPLIT) is not supported for training: the offloaded " \
-        f"experts run in the CPU worker and are not differentiable. Unset it; " \
-        f"to train with experts in host RAM use the offline trainer's " \
+        f"EXL3_MOE_CPU_SPLIT) is not supported for training THROUGH this block: " \
+        f"the offloaded experts run in the CPU worker and are not differentiable. " \
+        f"Head-only training (lora_head / the MTP head, nothing in the trunk) " \
+        f"works on such a load with serving_trunk=True, which takes the trunk " \
+        f"state from the inference forward. Otherwise unset it; to train the " \
+        f"trunk with experts in host RAM use the offline trainer's " \
         f"--stream-experts (not available on the realtime path)"
     assert mlp.num_local_experts == mlp.num_experts, \
         f"{key}: expert/tensor-parallel MoE split ({mlp.num_local_experts} of " \
@@ -2520,6 +2527,58 @@ def embed_tokens(embed, input_ids: torch.Tensor) -> torch.Tensor:
         return embed_apply(embed, hidden)
     hidden = table(input_ids.to(table.weight.device))
     return embed_apply(embed, hidden)
+
+
+# --- serving-forward trunk state (frozen-trunk head training) --------------
+
+def serving_final_state(model, final_norm, input_ids: torch.Tensor) -> torch.Tensor:
+    """
+    The trunk's final-norm state ``[b, t, d]`` computed by the INFERENCE
+    forward (``model.forward``) instead of the differentiable native one --
+    the frozen feature extractor for head-only training (``serving_trunk``).
+
+    This is the only trunk forward that works on a model whose routed experts
+    were handed to the CPU MoE worker (EXL3_MOE_CPU_OFFLOAD / _SPLIT): the
+    worker's fp16 GEMMs are not differentiable and the weights are not on the
+    GPU for the native forward to read, but a head-only run needs neither --
+    just the state the head consumes, which is exactly what generation
+    produces.
+
+    It rides the hook the generator's MTP draft wiring already uses: the final
+    ``RMSNorm`` appends its output to ``params["export_states"]`` when its key
+    is in ``params["export_state_norm_keys"]`` (the UNSCALED final-norm state,
+    rounded to fp16 as the serving head receives it). ``last_tokens_only``
+    keeps the head pass that follows down to one position, so the ``[b, t,
+    vocab]`` logits are never built. No cache is passed: the pass is a plain
+    causal forward over the whole batch and leaves no generator state behind.
+
+    Returned as a normal (non-inference) tensor so it can enter autograd as a
+    constant.
+    """
+    if getattr(model, "loaded_tp", False):
+        raise RuntimeError("serving_trunk: tensor-parallel loads are not supported "
+                           "(the state export hook is read from the local module tree)")
+    if is_gated_residual(final_norm):
+        raise RuntimeError(
+            "serving_trunk: this decoder has no final RMSNorm (stream-stack final "
+            "mixer); its inference export is the PRE-collapse stream stack, not the "
+            "head's input, so the serving forward cannot feed head-only training here")
+    params = {"export_state_norm_keys": {final_norm.key}, "last_tokens_only": 1}
+    model.forward(input_ids, params)
+    states = params.get("export_states")
+    if not states:
+        raise RuntimeError(
+            f"serving_trunk: the inference forward exported no state for "
+            f"{final_norm.key!r} (final norm never ran, or does not implement "
+            f"the export_state_norm_keys hook)")
+    state = states[-1]
+    if state.dim() != 3 or tuple(state.shape[:2]) != tuple(input_ids.shape):
+        raise RuntimeError(
+            f"serving_trunk: exported state has shape {tuple(state.shape)}, expected "
+            f"[{input_ids.shape[0]}, {input_ids.shape[1]}, hidden]")
+    # Tensors made under inference_mode cannot be saved for backward; a clone
+    # taken outside it is an ordinary tensor.
+    return state.clone()
 
 
 # --- runtime LoRA slots (so native generation reflects the adapter) --------

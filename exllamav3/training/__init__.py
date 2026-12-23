@@ -24,6 +24,10 @@ from .qlora_linear import (
 from .fused_ce import (
     FusedLinearCrossEntropy,
     fused_linear_cross_entropy,
+    FusedLinearTopKKL,
+    FusedLinearTopKKLVocabChunked,
+    fused_linear_topk_kl,
+    fused_linear_topk_kl_vocab_chunked,
     DEFAULT_CHUNK,
 )
 # native_llama imports exllamav3.modules lazily (inside its functions), so
@@ -47,6 +51,19 @@ from .realtime import (
 from .aux_offload import (
     ModelParker,
 )
+from .mtp_bake import (
+    MTPBakeState,
+    bake_mtp,
+    rollback_mtp,
+    load_baked_mtp,
+)
+from .mtp_continual import (
+    ContinualMTP,
+    ContinualMTPConfig,
+    ContinualMTPBuffer,
+    MTPAcceptanceWatchdog,
+    tail_window_crop,
+)
 
 __all__ = [
     "EXL3LoRAFunction",
@@ -55,6 +72,10 @@ __all__ = [
     "reference_forward",
     "FusedLinearCrossEntropy",
     "fused_linear_cross_entropy",
+    "FusedLinearTopKKL",
+    "FusedLinearTopKKLVocabChunked",
+    "fused_linear_topk_kl",
+    "fused_linear_topk_kl_vocab_chunked",
     "DEFAULT_CHUNK",
     "NativeLlamaQLoRA",
     "DiffLinear",
@@ -65,4 +86,13 @@ __all__ = [
     "RealtimeQLoRA",
     "RealtimeConfig",
     "ModelParker",
+    "MTPBakeState",
+    "bake_mtp",
+    "rollback_mtp",
+    "load_baked_mtp",
+    "ContinualMTP",
+    "ContinualMTPConfig",
+    "ContinualMTPBuffer",
+    "MTPAcceptanceWatchdog",
+    "tail_window_crop",
 ]

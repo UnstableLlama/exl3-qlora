@@ -441,9 +441,11 @@ class Model(Model_TPMixin, Model_LSMixin):
             return ids
         lm = self.modules[self.logit_layer_idx]
         # Draft-only sparse subset of the vocabulary, selected by the caller through params so the
-        # verification forward can never take it
+        # verification forward can never take it. Bypass while the head carries a runtime LoRA or
+        # full-weight override: the cached subset columns mirror the frozen base only.
         sh = lm.sparse_head
-        flag = params.get("sparse_head") if sh is not None else None
+        lora_active = bool(lm.lora_a_tensors) or lm.lora_full_weight is not None
+        flag = params.get("sparse_head") if sh is not None and not lora_active else None
         if flag is True and sh.ready:
             ids, conf, emb = sh.argmax(lm.prepare_for_device(state, params), embedding = True)
             if export:

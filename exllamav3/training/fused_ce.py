@@ -732,3 +732,382 @@ def fused_linear_cross_entropy(
         hidden_flat, labels_flat, weight_fn, chunk, ignore_index, softcap,
         reduction, temperature, vocab_limit,
     )
+
+
+# ---------------------------------------------------------------------------
+# Streaming Top-K KL distillation (exact full-vocab normalization)
+# ---------------------------------------------------------------------------
+#
+# Speculative-decoding MTP heads want to match the target model's distribution
+# p_target(· | x) rather than chase low-probability stochastic tail samples.
+# Logging the target model's top-K token ids + logprobs during serving is tiny
+# (~64-128 bytes/token) and gives us a clean truncated-support teacher
+# distribution q = softmax(topk_logprobs / T) over those K tokens.
+#
+# Full-vocab normalized KL(q || p_draft) with Hinton T^2 gradient scaling:
+#
+#   KL_i = T^2 * (sum_k q_{i,k} log q_{i,k}
+#                 + logsumexp_v(z_{i,v} / T)
+#                 - sum_k q_{i,k} * (z_{i, id_{i,k}} / T))
+#
+#   d(KL_i) / d(z_{i,v}) = T * (softmax(z_i / T)_v - sum_{k: id_{i,k}=v} q_{i,k})
+#
+# Structurally identical to FusedLinearCrossEntropy (subtract q at top-K ids
+# instead of 1.0 at the single hard label), so both token-chunked and
+# vocab-chunked paths stream through the frozen LM head with exact full-vocab
+# normalization and never materialize [N, V] logits. At K=1, T=1 this reduces
+# bit-for-bit to hard cross-entropy.
+
+
+def _pad_hidden_to_weight(h: torch.Tensor, w_in: int) -> torch.Tensor:
+    if h.shape[-1] < w_in:
+        return F.pad(h, (0, w_in - h.shape[-1]))
+    return h
+
+
+class FusedLinearTopKKL(torch.autograd.Function):
+    """Streaming token-chunked top-K KL divergence through a frozen LM head."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,          # [N, d]
+        labels: torch.Tensor,          # [N] (only != ignore_index is used as mask)
+        topk_ids: torch.Tensor,        # [N, K] long
+        topk_logprobs: torch.Tensor,   # [N, K] float
+        weight_fn: WeightFn,
+        chunk: int,
+        ignore_index: int,
+        softcap: float,
+        temperature: float,
+        vocab_limit: int = 0,          # > 0: mask columns [vocab_limit:] to -inf
+    ) -> torch.Tensor:
+        weight = weight_fn()
+        n, d = hidden.shape
+        w_in = weight.shape[0]
+        raw_vocab = weight.shape[1]
+        v_lim = int(vocab_limit or 0)
+        eff_vocab = v_lim if (0 < v_lim < raw_vocab) else raw_vocab
+        cap = float(softcap or 0.0)
+        temp = float(temperature)
+        assert temp > 0.0, f"temperature must be > 0, got {temp}"
+        inv_t = 1.0 / temp
+        t2 = temp * temp
+
+        mm_dtype, stat_dtype = FusedLinearCrossEntropy._mm_dtype(hidden, weight)
+        w = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+
+        valid = labels != ignore_index
+        denom = max(int(valid.sum().item()), 1)
+
+        loss_sum = hidden.new_zeros((), dtype=stat_dtype)
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            valid_c = valid[start:end]
+            if not bool(valid_c.any()):
+                continue
+            h_c = _pad_hidden_to_weight(hidden[start:end], w_in).to(mm_dtype)
+            logits_c = (h_c @ w).to(stat_dtype)                    # [c, V]
+            if cap:
+                logits_c = cap * torch.tanh(logits_c / cap)
+            if eff_vocab < raw_vocab:
+                logits_c[:, eff_vocab:] = float("-inf")
+            zt = logits_c * inv_t if temp != 1.0 else logits_c
+            lse = torch.logsumexp(zt, dim=-1)                      # [c]
+
+            ids_c = topk_ids[start:end].clamp(0, eff_vocab - 1)
+            tlp = topk_logprobs[start:end].to(stat_dtype)
+            log_q = F.log_softmax(tlp * inv_t if temp != 1.0 else tlp, dim=-1)
+            q = torch.exp(log_q)                                   # [c, K]
+            tgt_zt = zt.gather(-1, ids_c)                          # [c, K]
+            ent_neg = (q * log_q).sum(dim=-1)                      # [c]
+            kl = t2 * (ent_neg + lse - (q * tgt_zt).sum(dim=-1))
+            kl = torch.where(valid_c, kl, torch.zeros_like(kl))
+            loss_sum = loss_sum + kl.sum()
+
+        ctx.save_for_backward(hidden, labels, topk_ids, topk_logprobs)
+        ctx.weight_fn = weight_fn
+        ctx.chunk = chunk
+        ctx.ignore_index = ignore_index
+        ctx.denom = denom
+        ctx.softcap = cap
+        ctx.temperature = temp
+        ctx.eff_vocab = eff_vocab
+        return (loss_sum / denom).to(hidden.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        hidden, labels, topk_ids, topk_logprobs = ctx.saved_tensors
+        weight = ctx.weight_fn()
+        chunk = ctx.chunk
+        ignore_index = ctx.ignore_index
+        denom = ctx.denom
+        cap = ctx.softcap
+        temp = ctx.temperature
+        inv_t = 1.0 / temp
+        n, d = hidden.shape
+        w_in = weight.shape[0]
+        raw_vocab = weight.shape[1]
+        eff_vocab = ctx.eff_vocab
+
+        mm_dtype, stat_dtype = FusedLinearCrossEntropy._mm_dtype(hidden, weight)
+        w = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+        grad_hidden = torch.empty_like(hidden, dtype=stat_dtype)
+        g_scale = grad_output.to(stat_dtype)
+
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            valid_c = labels[start:end] != ignore_index
+            if not bool(valid_c.any()):
+                grad_hidden[start:end].zero_()
+                continue
+            h_c = _pad_hidden_to_weight(hidden[start:end], w_in).to(mm_dtype)
+            logits_c = (h_c @ w).to(stat_dtype)
+            jac_c = None
+            if cap:
+                logits_c = cap * torch.tanh(logits_c / cap)
+                # Softcap Jacobian BEFORE masking padded cols to -inf, so
+                # 0 * (-inf) = NaN cannot occur.
+                jac_c = 1.0 - (logits_c / cap) ** 2
+            if eff_vocab < raw_vocab:
+                logits_c[:, eff_vocab:] = float("-inf")
+            zt = logits_c * inv_t if temp != 1.0 else logits_c
+            probs_c = torch.softmax(zt, dim=-1)                    # [c, V]
+
+            ids_c = topk_ids[start:end].clamp(0, eff_vocab - 1)
+            tlp = topk_logprobs[start:end].to(stat_dtype)
+            q = torch.softmax(tlp * inv_t if temp != 1.0 else tlp, dim=-1)
+            probs_c.scatter_add_(-1, ids_c, -q)
+            probs_c = torch.where(valid_c.unsqueeze(-1), probs_c,
+                                  torch.zeros_like(probs_c))
+            probs_c = probs_c * (temp / denom)
+            if jac_c is not None:
+                probs_c = probs_c * jac_c
+            gh = (probs_c.to(mm_dtype) @ w.t()).to(stat_dtype)
+            if w_in > d:
+                gh = gh[:, :d]
+            grad_hidden[start:end] = gh * g_scale
+
+        return (grad_hidden.to(hidden.dtype),
+                None, None, None, None, None, None, None, None, None)
+
+
+class FusedLinearTopKKLVocabChunked(torch.autograd.Function):
+    """Vocab-chunked variant of :class:`FusedLinearTopKKL`: exact full-vocab
+    normalization with bounded [d, vocab_chunk] weight tiles."""
+
+    @staticmethod
+    def forward(ctx, hidden, labels, topk_ids, topk_logprobs,
+                weight_slice_fn, vocab_size, vocab_chunk, token_chunk,
+                ignore_index, granularity, softcap, temperature,
+                vocab_limit=0):
+        n, d = hidden.shape
+        v_lim = int(vocab_limit or 0)
+        eff_vocab = v_lim if (0 < v_lim < vocab_size) else vocab_size
+        cap = float(softcap or 0.0)
+        temp = float(temperature)
+        assert temp > 0.0, f"temperature must be > 0, got {temp}"
+        inv_t = 1.0 / temp
+        t2 = temp * temp
+        compute_dtype = torch.promote_types(hidden.dtype, torch.float32)
+        vc = max(granularity, (vocab_chunk // granularity) * granularity)
+
+        valid = labels != ignore_index
+        denom = max(int(valid.sum().item()), 1)
+
+        tlp_all = topk_logprobs.to(compute_dtype)
+        log_q_all = F.log_softmax(tlp_all * inv_t if temp != 1.0 else tlp_all, dim=-1)
+        q_all = torch.exp(log_q_all)                               # [N, K]
+
+        neg_inf = torch.finfo(compute_dtype).min
+        run_max = hidden.new_full((n,), neg_inf, dtype=compute_dtype)
+        run_sum = hidden.new_zeros((n,), dtype=compute_dtype)
+        tgt_weighted = hidden.new_zeros((n,), dtype=compute_dtype)
+        h_all = None
+
+        for v0 in range(0, eff_vocab, vc):
+            v1 = min(v0 + vc, vocab_size)
+            valid_cols = min(v1, eff_vocab) - v0
+            w_v = weight_slice_fn(v0, v1 - v0)                     # [w_in, vw]
+            if w_v.dtype not in (torch.float16, torch.bfloat16):
+                w_v = w_v.to(compute_dtype)
+            if h_all is None or h_all.dtype != w_v.dtype or h_all.shape[-1] != w_v.shape[0]:
+                h_all = _pad_hidden_to_weight(hidden, w_v.shape[0]).to(w_v.dtype)
+            for t0 in range(0, n, token_chunk):
+                t1 = min(t0 + token_chunk, n)
+                logits = (h_all[t0:t1] @ w_v).to(compute_dtype)    # [tc, vw]
+                if cap:
+                    logits = cap * torch.tanh(logits / cap)
+                if valid_cols < logits.shape[-1]:
+                    logits[:, valid_cols:] = float("-inf")
+                zt = logits * inv_t if temp != 1.0 else logits
+                chunk_max = zt.max(dim=-1).values
+                new_max = torch.maximum(run_max[t0:t1], chunk_max)
+                run_sum[t0:t1] = (
+                    run_sum[t0:t1] * torch.exp(run_max[t0:t1] - new_max)
+                    + torch.exp(zt - new_max.unsqueeze(-1)).sum(dim=-1)
+                )
+                run_max[t0:t1] = new_max
+
+                ids_c = topk_ids[t0:t1]                            # [tc, K]
+                in_chunk = (ids_c >= v0) & (ids_c < v0 + valid_cols)
+                if bool(in_chunk.any()):
+                    local = (ids_c - v0).clamp_(0, valid_cols - 1)
+                    got = zt.gather(-1, local)                     # [tc, K]
+                    q_c = q_all[t0:t1]
+                    tgt_weighted[t0:t1] = tgt_weighted[t0:t1] + (
+                        torch.where(in_chunk, q_c * got, torch.zeros_like(got)).sum(dim=-1)
+                    )
+            del w_v
+
+        lse = run_max + torch.log(run_sum)                         # [N]
+        ent_neg = (q_all * log_q_all).sum(dim=-1)
+        kl = t2 * (ent_neg + lse - tgt_weighted)
+        kl = torch.where(valid, kl, torch.zeros_like(kl))
+
+        ctx.save_for_backward(hidden, labels, topk_ids, q_all, lse)
+        ctx.weight_slice_fn = weight_slice_fn
+        ctx.vocab_size = vocab_size
+        ctx.eff_vocab = eff_vocab
+        ctx.vc = vc
+        ctx.token_chunk = token_chunk
+        ctx.ignore_index = ignore_index
+        ctx.denom = denom
+        ctx.softcap = cap
+        ctx.temperature = temp
+        return (kl.sum() / denom).to(hidden.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        hidden, labels, topk_ids, q_all, lse = ctx.saved_tensors
+        weight_slice_fn = ctx.weight_slice_fn
+        vocab_size, eff_vocab, vc = ctx.vocab_size, ctx.eff_vocab, ctx.vc
+        token_chunk = ctx.token_chunk
+        ignore_index = ctx.ignore_index
+        denom = ctx.denom
+        cap = ctx.softcap
+        temp = ctx.temperature
+        inv_t = 1.0 / temp
+        n, d = hidden.shape
+
+        compute_dtype = torch.promote_types(hidden.dtype, torch.float32)
+        h_all = None
+        g_scale = grad_output.to(compute_dtype)
+        grad_hidden = hidden.new_zeros((n, d), dtype=compute_dtype)
+        valid = labels != ignore_index
+
+        for v0 in range(0, eff_vocab, vc):
+            v1 = min(v0 + vc, vocab_size)
+            valid_cols = min(v1, eff_vocab) - v0
+            w_v = weight_slice_fn(v0, v1 - v0)
+            w_in = w_v.shape[0]
+            if w_v.dtype not in (torch.float16, torch.bfloat16):
+                w_v = w_v.to(compute_dtype)
+            if h_all is None or h_all.dtype != w_v.dtype or h_all.shape[-1] != w_in:
+                h_all = _pad_hidden_to_weight(hidden, w_in).to(w_v.dtype)
+            for t0 in range(0, n, token_chunk):
+                t1 = min(t0 + token_chunk, n)
+                valid_c = valid[t0:t1]
+                if not bool(valid_c.any()):
+                    continue
+                logits = (h_all[t0:t1] @ w_v).to(compute_dtype)
+                jac = None
+                if cap:
+                    logits = cap * torch.tanh(logits / cap)
+                    jac = 1.0 - (logits / cap) ** 2
+                if valid_cols < logits.shape[-1]:
+                    logits[:, valid_cols:] = float("-inf")
+                zt = logits * inv_t if temp != 1.0 else logits
+                p = torch.exp(zt - lse[t0:t1].unsqueeze(-1))
+
+                ids_c = topk_ids[t0:t1]
+                in_chunk = (ids_c >= v0) & (ids_c < v0 + valid_cols)
+                if bool(in_chunk.any()):
+                    local = (ids_c - v0).clamp_(0, valid_cols - 1)
+                    q_sub = torch.where(in_chunk, q_all[t0:t1],
+                                        torch.zeros_like(q_all[t0:t1]))
+                    p.scatter_add_(-1, local, -q_sub)
+
+                p = torch.where(valid_c.unsqueeze(-1), p, torch.zeros_like(p))
+                p = p * (temp / denom)
+                if jac is not None:
+                    p = p * jac
+                gh = (p.to(w_v.dtype) @ w_v.t()).to(compute_dtype)
+                if w_in > d:
+                    gh = gh[:, :d]
+                grad_hidden[t0:t1] += gh
+            del w_v
+
+        grad_hidden *= g_scale
+        return (grad_hidden.to(hidden.dtype),
+                None, None, None, None, None, None, None, None, None, None, None, None)
+
+
+def fused_linear_topk_kl(
+    hidden: torch.Tensor,
+    weight_fn: WeightFn,
+    labels: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_logprobs: torch.Tensor,
+    chunk: int = DEFAULT_CHUNK,
+    ignore_index: int = IGNORE_INDEX,
+    shift: bool = True,
+    softcap: float = 0.0,
+    temperature: float = 1.0,
+    vocab_limit: int = 0,
+) -> torch.Tensor:
+    """Streaming top-K KL distillation through a frozen LM head.
+
+    Alignment matches :func:`fused_linear_cross_entropy`: when ``shift=True``,
+    ``hidden[:, :-1]`` predicts ``labels[:, 1:]`` against the target top-K
+    distribution ``(topk_ids[:, 1:], topk_logprobs[:, 1:])`` (positions where
+    ``labels == ignore_index`` are masked out).
+    """
+    if shift:
+        hidden = hidden[:, :-1, :].contiguous()
+        labels = labels[:, 1:].contiguous()
+        topk_ids = topk_ids[:, 1:, :].contiguous()
+        topk_logprobs = topk_logprobs[:, 1:, :].contiguous()
+    d = hidden.shape[-1]
+    k = topk_ids.shape[-1]
+    return FusedLinearTopKKL.apply(
+        hidden.reshape(-1, d),
+        labels.reshape(-1),
+        topk_ids.reshape(-1, k).long(),
+        topk_logprobs.reshape(-1, k),
+        weight_fn, chunk, ignore_index, softcap, temperature, vocab_limit,
+    )
+
+
+def fused_linear_topk_kl_vocab_chunked(
+    hidden: torch.Tensor,
+    weight_slice_fn: WeightSliceFn,
+    labels: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_logprobs: torch.Tensor,
+    vocab_size: int,
+    vocab_chunk: int = DEFAULT_VOCAB_CHUNK,
+    token_chunk: int = DEFAULT_CHUNK,
+    ignore_index: int = IGNORE_INDEX,
+    granularity: int = 1,
+    shift: bool = True,
+    softcap: float = 0.0,
+    temperature: float = 1.0,
+    vocab_limit: int = 0,
+) -> torch.Tensor:
+    """Vocab-chunked variant of :func:`fused_linear_topk_kl`."""
+    if shift:
+        hidden = hidden[:, :-1, :].contiguous()
+        labels = labels[:, 1:].contiguous()
+        topk_ids = topk_ids[:, 1:, :].contiguous()
+        topk_logprobs = topk_logprobs[:, 1:, :].contiguous()
+    d = hidden.shape[-1]
+    k = topk_ids.shape[-1]
+    return FusedLinearTopKKLVocabChunked.apply(
+        hidden.reshape(-1, d),
+        labels.reshape(-1),
+        topk_ids.reshape(-1, k).long(),
+        topk_logprobs.reshape(-1, k),
+        weight_slice_fn, vocab_size, vocab_chunk, token_chunk,
+        ignore_index, granularity, softcap, temperature, vocab_limit,
+    )

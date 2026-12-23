@@ -569,6 +569,11 @@ class Generator:
                 draft_confidence = 0.25 if low_step_cost else 0.4
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
+        # Optional continual-MTP observer (exllamav3.training.ContinualMTP.attach_generator).
+        # No-op when None; taps MTP prefill/decode target_hidden, optional top-K logits,
+        # and per-job draft acceptance stats without host-side state plumbing.
+        self.mtp_observer = None
+
         # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
         self.sparse_head = None
         self._sparse_flag = False
@@ -743,6 +748,8 @@ class Generator:
 
         num_jobs = self.num_remaining_jobs()
         for job in self.active_jobs + self.pending_jobs:
+            if self.mtp_observer is not None:
+                self.mtp_observer.on_job_abort(job)
             job.deallocate_pages()
         self.active_jobs.clear()
         self.pending_jobs.clear()
@@ -2664,6 +2671,28 @@ class Generator:
                     s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in p_export_states[:-1]
                 ]
 
+                if self.mtp_observer is not None and len(job.sequences) == 1:
+                    seq = job.sequences[0]
+                    seq_ids = seq.sequence_ids.torch()[0]
+                    end_pos = int(p_cache_seqlens[a_idx].item()) + accepted_length
+                    final_tok = (int(seq_ids[end_pos].item())
+                                 if (job in completed_jobs and seq_ids.numel() > end_pos)
+                                 else None)
+                    self.mtp_observer.on_decode_step(
+                        job,
+                        batch_ids[a_idx, :accepted_length],
+                        target_hidden[a_idx, :accepted_length],
+                        batch_logits[a_idx, :accepted_length],
+                        final_token=final_tok,
+                    )
+
+        if self.mtp_observer is not None:
+            for job in batch_jobs:
+                if id(job) in rewound_jobs:
+                    self.mtp_observer.on_job_abort(job)
+            for job in completed_jobs:
+                self.mtp_observer.on_job_complete(job)
+
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
         # recurrent state.
@@ -2679,6 +2708,8 @@ class Generator:
         # their cache pages.
         for job in requeuing_jobs:
             rq_job = job.prepare_for_requeue()
+            if self.mtp_observer is not None:
+                self.mtp_observer.on_job_requeue(job, rq_job)
             self.pending_jobs.insert(0, rq_job)
 
         # Defrag. Physical page indices can only be compacted when no active block tables are using them.
@@ -2713,6 +2744,8 @@ class Generator:
                 job,
                 exc_info = True,
             )
+        if self.mtp_observer is not None:
+            self.mtp_observer.on_job_abort(job)
         if job in self.active_jobs:
             self.active_jobs.remove(job)
         results.append({
