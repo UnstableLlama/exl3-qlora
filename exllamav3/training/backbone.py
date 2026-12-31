@@ -1446,15 +1446,15 @@ def assert_block_supported(block):
         assert not getattr(attn, "gate_softplus", False), \
             f"{key}: softplus headwise attention gating is not supported; " \
             f"only the sigmoid gates (headwise / full-width / interleaved) are"
-    # QSA (Qwen3.8-Flash-Next sparse full attention): the indexer selects
-    # 4-token key blocks for query positions ABOVE its sparse threshold
-    # (``4 * block_topk + 3``; 2051 on the released model); at or below it the
-    # inference forward attends densely and exactly (``Attention.forward``:
-    # ``if seqlen > sparse_threshold()``). The native forward does dense
-    # attention only, so it is exact for sequences up to the threshold and
-    # must REFUSE longer ones (block_metadata carries the threshold; the
-    # trainer checks every batch against it). The indexer's own projections
-    # are then dead weight: never targets, never run.
+    # QSA / DSA sparse full attention:
+    # - ``QSAIndexer`` (Qwen3.8-Flash-Next): 4-token block selection above
+    #   ``sparse_threshold()`` (2051). The native forward does dense attention
+    #   only for ``QSAIndexer``, so it exposes ``qsa_threshold`` and refuses
+    #   longer batches.
+    # - ``DSAIndexer`` (NemoChonk): token-level NoPE Lightning Indexer
+    #   (``token_budget`` = 2048). Exact dense attention up to ``token_budget``,
+    #   and exact frozen-indexer gathered-KV sparse attention (``dsa_sparse``)
+    #   past ``token_budget`` -- so ``DSAIndexer`` does NOT cap ``qsa_threshold``.
     qsa = getattr(attn, "qsa_indexer", None)
     if qsa is not None:
         assert callable(getattr(qsa, "sparse_threshold", None)), \
@@ -1830,12 +1830,19 @@ def block_metadata(block) -> dict:
         # Gemma applies a learned per-layer scalar to the whole residual stream at
         # block end (TransformerBlock.forward: x *= layer_scalar_f). None elsewhere.
         "layer_scalar": getattr(block, "layer_scalar_f", None),
-        # QSA sparse-attention threshold (Qwen3.8-Flash-Next): the longest
-        # sequence this layer attends to DENSELY at inference. The native
-        # forward is exact up to it and refuses anything longer. None on every
-        # layer without an indexer.
+        # Token-level NoPE DSAIndexer (NemoChonk): handled natively past
+        # ``token_budget`` by ``dsa_sparse`` (frozen indexer + differentiable
+        # gathered-KV sparse attention), so it does not cap ``qsa_threshold``.
+        # Other indexers (QSAIndexer on Qwen3.8-Flash-Next) stay dense-only
+        # and expose ``qsa_threshold`` so longer batches are refused.
+        "dsa_indexer": (attn.qsa_indexer
+                        if (getattr(attn, "qsa_indexer", None) is not None
+                            and type(attn.qsa_indexer).__name__ == "DSAIndexer")
+                        else None),
         "qsa_threshold": (int(attn.qsa_indexer.sparse_threshold())
-                          if getattr(attn, "qsa_indexer", None) is not None else None),
+                          if (getattr(attn, "qsa_indexer", None) is not None
+                              and type(attn.qsa_indexer).__name__ != "DSAIndexer")
+                          else None),
     }
 
 

@@ -855,6 +855,10 @@ def main():
                     help="PLE models (Qwen3.8-Flash-Next): hold the n-gram table in "
                          "system RAM instead of streaming rows from disk (see the "
                          "trainer's --ngram-ram).")
+    ap.add_argument("--packed-source", action="store_true",
+                    help="Keep natively quantized HF checkpoints (FP4 / FP8) packed in "
+                         "VRAM (LinearFP16Packed) instead of upcasting to FP16 at load "
+                         "time (see the trainer's --packed-source).")
     ap.add_argument("--dequant-mode", choices=["fast", "legacy"], default="fast",
                     help="Dequant path for the main forward compare (matches the "
                          "trainer flag). The fast-vs-legacy parity gate below runs "
@@ -895,6 +899,8 @@ def main():
     config = Config.from_directory(args.model)
     if args.ngram_ram:
         config.infer_params.ngram_stream_from_disk = False
+    if args.packed_source:
+        config.infer_params.packed_fp16_source = True
     model = Model.from_config(config)
     if args.stream_experts and args.parallel != "single":
         raise SystemExit("--stream-experts is single-device (--parallel single)")

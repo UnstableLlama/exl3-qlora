@@ -217,3 +217,54 @@ def test_convless_engram_delta_matches_reference_order():
     ref = s.unsqueeze(-1) * value.unsqueeze(-2)
     ref = ref + spec["branch_scales"] * value.unsqueeze(2)
     assert torch.allclose(got, ref, atol=1e-5)
+
+
+# --- NemoChonk DSA sparse attention (>2k sequences) -------------------------
+
+dsa_sparse = _load("dsa_sparse")
+
+
+def test_dsa_sparse_attend_matches_masked_dense_and_gradcheck():
+    torch.manual_seed(10)
+    b, t, nq, nkv, hd, budget = 2, 10, 4, 1, 8, 4
+    sm_scale = hd ** -0.5
+
+    q_idx = torch.randn(b, t, 3, 6)
+    w_idx = torch.randn(b, t, 3)
+    k_idx = torch.randn(b, t, 6)
+    indices = dsa_sparse.select_dsa_indices_ref(
+        q_idx, w_idx, k_idx, token_budget=budget, weight_scale=(3 * 6) ** -0.5
+    )
+    assert indices.shape == (b * t, 32)
+
+    q = torch.randn(b, t, nq, hd, dtype=torch.float64, requires_grad=True)
+    k = torch.randn(b, t, nkv, hd, dtype=torch.float64, requires_grad=True)
+    v = torch.randn(b, t, nkv, hd, dtype=torch.float64, requires_grad=True)
+
+    got = dsa_sparse.dsa_sparse_attend(q, k, v, indices, sm_scale)
+
+    # Compare against explicit [b, nq, t, t] masked attention
+    ref_out = torch.empty_like(got)
+    idx_bt = indices.view(b, t, -1)
+    for bi in range(b):
+        mask = torch.zeros((t, t), dtype=torch.bool)
+        for r in range(t):
+            sel = idx_bt[bi, r]
+            sel = sel[sel >= 0] - bi * t
+            mask[r, sel.long()] = True
+        qb = q[bi].transpose(0, 1)                                # [nq, t, hd]
+        kb = k[bi].repeat_interleave(nq // nkv, dim=1).transpose(0, 1)
+        vb = v[bi].repeat_interleave(nq // nkv, dim=1).transpose(0, 1)
+        sc = torch.matmul(qb, kb.transpose(-1, -2)) * sm_scale
+        sc = sc.masked_fill(~mask.unsqueeze(0), float("-inf"))
+        pr = torch.softmax(sc, dim=-1)
+        ref_out[bi] = torch.matmul(pr, vb).transpose(0, 1)
+
+    assert torch.allclose(got, ref_out, atol=1e-10, rtol=1e-10)
+    assert torch.autograd.gradcheck(
+        lambda qq, kk, vv: dsa_sparse.dsa_sparse_attend(qq, kk, vv, indices, sm_scale),
+        (q, k, v),
+        eps=1e-6,
+        atol=1e-5,
+    )
+

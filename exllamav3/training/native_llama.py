@@ -106,6 +106,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import backbone
+from . import dsa_sparse
 from . import vision
 from . import quant_aware as _qa
 from .qlora_linear import EXL3LoRAFunction, EXL3LoRAHadFunction, init_lora_a_
@@ -2328,7 +2329,24 @@ class NativeLlamaQLoRA(nn.Module):
             q = self._apply_rope(q, meta["inv_freq"], meta["attn_factor"], position_ids, sec)
             k = self._apply_rope(k, meta["inv_freq"], meta["attn_factor"], position_ids, sec)
 
-        if attn_mode == "flash":
+        dsa_idx = meta.get("dsa_indexer")
+        if dsa_idx is not None and t > int(dsa_idx.sparse_threshold()):
+            # NemoChonk token-level NoPE DSA sparse attention: exact frozen
+            # Lightning Indexer selection + O(T * token_budget) differentiable
+            # gathered-KV attention (Triton on CUDA, chunked torch on CPU/fp64).
+            assert pack is None, (
+                "sample packing is not supported with DSAIndexer sparse attention"
+            )
+            indices = dsa_sparse.select_dsa_indices(dsa_idx, normed)
+            o = dsa_sparse.dsa_sparse_attend(
+                q.to(self.compute_dtype),
+                k.to(self.compute_dtype),
+                v.to(self.compute_dtype),
+                indices,
+                float(meta["sm_scale"]),
+            )                                                   # [b, t, nq, hd_v]
+            ctx = o.reshape(bsz, t, nq * hd_v)
+        elif attn_mode == "flash":
             # FlashAttention-2 (autograd-capable upstream flash_attn): O(t) memory,
             # never materializes the [b, nq, t, t] score matrix. Takes [b, t, nh, hd]
             # (no transpose), handles GQA (nkv < nq) and the causal / sliding-window
@@ -3535,9 +3553,17 @@ class NativeLlamaQLoRA(nn.Module):
         mode = self._attn_mode_for(meta, ctx["mem_eff"])
         # eager: seg-aware additive bias. flash + sdpa both isolate
         # documents via pack_ctx (cu_seqlens for flash-varlen; per-
-        # document SDPA loop for big-head), so neither builds the
-        # [t, t] bias.
-        attn_bias = ctx["get_bias"](meta["sliding_window"], dev) if mode == "eager" else None
+        # document SDPA loop for big-head), and DSAIndexer sparse attention
+        # past its token budget uses gathered indices, so none of them build
+        # the [t, t] bias.
+        dsa_idx = meta.get("dsa_indexer")
+        use_dsa_sparse = (
+            dsa_idx is not None and hidden.shape[1] > int(dsa_idx.sparse_threshold())
+        )
+        attn_bias = (
+            ctx["get_bias"](meta["sliding_window"], dev)
+            if (mode == "eager" and not use_dsa_sparse) else None
+        )
         pack_ctx = ctx["pack_ctx"]
         pack = pack_ctx if (mode in ("flash", "sdpa") and pack_ctx is not None) else None
         if ckpt:

@@ -103,7 +103,7 @@ SINGLE_ONLY_KEYS = {
     "offload_activations", "offload_mode", "vram_spillover", "use_liger",
     # Streamed routed experts (Session 59) and the PLE n-gram table in RAM
     # (Session 58); the native single-device backend only.
-    "stream_experts", "stream_experts_slots", "ngram_ram",
+    "stream_experts", "stream_experts_slots", "ngram_ram", "packed_source",
     "quant_aware", "quant_aware_scale", "quant_aware_ref_model",
     "torch_profile",   # torch.profiler window; DDP backend has no such flag
     "wandb_project", "wandb_run_name", "wandb_entity",  # not mirrored to DDP yet
@@ -306,6 +306,7 @@ SINGLE_ONLY_DEFAULTS = {
     "stream_experts": False,
     "stream_experts_slots": 2,
     "ngram_ram": False,
+    "packed_source": False,
     "offload_embed_head_optim": False,
     "offload_activations": False,
     "offload_mode": "async",

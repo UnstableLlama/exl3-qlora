@@ -119,6 +119,9 @@ def main():
                     help="Write the ADAPTED generations to this jsonl ('output' "
                          "field) for experiments/score_style_density.py (symmetric with the "
                          "BNB arm's --gen-out). Use --temperature 0 for greedy.")
+    ap.add_argument("--packed-source", action="store_true",
+                    help="Keep natively quantized HF checkpoints (FP4 / FP8) packed in "
+                         "VRAM (LinearFP16Packed) instead of upcasting to FP16 at load.")
     args = ap.parse_args()
 
     if args.prompts_file:
@@ -133,6 +136,8 @@ def main():
     )
 
     config = Config.from_directory(args.model)
+    if args.packed_source:
+        config.infer_params.packed_fp16_source = True
     model = Model.from_config(config)
     # --mtp: the model's own draft head as a second component model on the
     # trunk's output device (it borrows the trunk's embedding + LM head via

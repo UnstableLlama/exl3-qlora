@@ -2817,6 +2817,11 @@ def _run_main():
                          "embedding table fully in system RAM instead of streaming "
                          "rows from disk per forward (tens of GB of RAM; the "
                          "inference loader's --ngram_ram).")
+    ap.add_argument("--packed-source", action="store_true",
+                    help="Keep natively quantized HF checkpoints (FP4 / FP8) packed in "
+                         "VRAM (LinearFP16Packed, ~1/4 or ~1/2 of FP16 VRAM) and "
+                         "dequantize per projection on the fly, instead of eagerly "
+                         "upcasting the whole checkpoint to FP16 at load time.")
     ap.add_argument("--dequant-mode", choices=["fast", "legacy"], default="fast",
                     help="Frozen-weight dequant path (audit A1). fast (default): "
                          "reconstruct only the inner trellis weight and apply the "
@@ -3002,6 +3007,11 @@ def _run_main():
     if args.ngram_ram:
         # Read by NGramEmbedding.load(); the default streams rows from disk.
         config.infer_params.ngram_stream_from_disk = False
+    if args.packed_source:
+        # Keep natively quantized FP4/FP8 tensors packed (LinearFP16Packed) and
+        # dequantize on the fly in get_weight_tensor() instead of eagerly
+        # upcasting to FP16 at load time.
+        config.infer_params.packed_fp16_source = True
     model = Model.from_config(config)
 
     # The KV cache must be created BEFORE model.load() so each attention layer
