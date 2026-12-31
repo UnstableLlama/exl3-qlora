@@ -281,7 +281,7 @@ class Job:
                 else:
                     raise ValueError("Unsupported type in stop_conditions")
             self.stop_strings_utf32_buffer, self.stop_strings_utf32_offsets = \
-                _strings_to_utf32(tuple(list(self.stop_strings)))
+                _strings_to_utf32(tuple(sorted(self.stop_strings)))
         else:
             self.stop_strings_utf32_buffer = rq_state.get("stop_strings_utf32_buffer")
             self.stop_strings_utf32_offsets = rq_state.get("stop_strings_utf32_offsets")
@@ -1034,21 +1034,25 @@ class Job:
             results_.append(r)
             return emit_eos, next_token, requeue_now
 
+        # End on stop tokens before buffering the stop token itself, so any held prefix
+        # (banned-string, stop-string, or incomplete UTF-8) flushes without emitting the stop token
+        if next_token_i in self.stop_tokens:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "stop_token", stop_token = next_token_i)
+
         # Decode and buffer output
         id_to_piece = self.generator.tokenizer.get_id_to_piece_list(self.decode_special_tokens)
-        token_id = next_token.item()
-        if not 0 <= token_id < len(id_to_piece):
+        if not 0 <= next_token_i < len(id_to_piece):
             # The sampler masks every id past the vocabulary, so finite logits cannot produce
             # one: this is NaN/Inf logits on a step the first-token check does not cover
             raise NonFiniteLogits(
-                f"Job {self.identifier!r} (serial {self.serial_number}) sampled token id {token_id}, outside "
+                f"Job {self.identifier!r} (serial {self.serial_number}) sampled token id {next_token_i}, outside "
                 f"the vocabulary ({len(id_to_piece)} pieces), at step {self.new_tokens}. Ids past the vocabulary "
                 f"are masked before sampling, so the logits were NaN/Inf. With a LoRA that was just trained or "
                 f"loaded, suspect the adapter first (a learning rate that is too high overflows in half "
                 f"precision). Otherwise A/B the fused decode paths: EXL3_BC_MLA=0, EXL3_BC_GDN=0, "
                 f"EXL3_BC_ATTN=0, EXL3_BC_DSA=0, EXL3_GRAPHS=0."
             )
-        new_text = id_to_piece[token_id]
+        new_text = id_to_piece[next_token_i]
 
         if self.new_tokens == 0:
             unhealed = id_to_piece[self.prefix_token[0].item()]
@@ -1066,20 +1070,7 @@ class Job:
             # (a head's output can be wider than the generator's padded vocabulary)
             self.held_logits.append(logits[:1, :, :self.generator.padded_vocab_size])
 
-        token = next_token.item()
-
-        # End on stop tokens
-        if token in self.stop_tokens:
-            return emit(results, emit_eos = True, eos_reason = "stop_token", stop_token = token)
-
-        # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
-        # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
-        if self.new_tokens >= self.max_new_tokens:
-            return emit(results, emit_eos = True, emit_held = True, eos_reason = "max_new_tokens")
-
-        # End on filter completed
-        if filter_eos_condition:
-            return emit(results, emit_eos = True, emit_held = True, eos_reason = "end_filter")
+        ending = self.new_tokens >= self.max_new_tokens or filter_eos_condition
 
         # Hold text while it contains an incomplete character
         if "�" in self.held_text:
@@ -1087,12 +1078,12 @@ class Job:
                 self.held_tokens.torch(),
                 decode_special_tokens = self.decode_special_tokens
             )[0]
-            if test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
+            if not ending and test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
                 # The trailing character may still be completed by upcoming tokens; keep holding, but not
                 # forever, in case a broken generation never completes the character
                 return emit(results)
-            # Tail is complete: adopt the full decode as the held text. Any remaining replacement characters
-            # are interior, representing invalid bytes that no later token can repair
+            # Tail is complete (or no more tokens are coming): adopt the full decode as the held text. Any
+            # remaining replacement characters are interior or at EOS and cannot be repaired later
             self.held_text = test_decode
 
         # Hold text as long as it contains part of a banned string
@@ -1218,7 +1209,7 @@ class Job:
                 self.checkpoint[k].clear()
             return off_tokens, off_text
 
-        if requeue_now:
+        if requeue_now and not ending:
             unset_checkpoint()
 
         # Banned-string matching is suspended for forced tokens (and while more remain queued), so a
@@ -1237,13 +1228,14 @@ class Job:
             if match >= 0:
                 set_checkpoint()
                 offending_tokens, offending_text = rewind_checkpoint()
+                requeue_now = self.requeue_due()
                 return emit(
                     results,
                     emit_held = True,
                     suppressed_text = offending_text,
                     suppressed_tokens = offending_tokens
                 )
-            elif match == -2:
+            elif match == -2 and not ending:
                 set_checkpoint()
                 return emit(results)
             else:
@@ -1270,8 +1262,17 @@ class Job:
                             rem_held_text = held
                         )
                 assert False, "Detected stop string but couldn't identify it (logic error)"
-            if match == -2:
+            if match == -2 and not ending:
                 return emit(results)
+
+        # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
+        # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
+        if self.new_tokens >= self.max_new_tokens:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "max_new_tokens")
+
+        # End on filter completed
+        if filter_eos_condition:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "end_filter")
 
         # Stop if loop is detected
         if self.loop_detector:
@@ -1704,7 +1705,7 @@ class Job:
                 # spans of at most 280 tokens.)
                 # The mask covers only the prompt: a rewind replay chunk past it (generated tokens
                 # are never multimodal) must not index beyond the mask
-                if atomic_mm_prefill:
+                if atomic_mm_prefill and seq.multimodal_mask is not None:
                     ext_prefill_end = prefill_end
                     while (
                         ext_prefill_end < len(seq.sequence_ids) - 1 and
@@ -1721,7 +1722,7 @@ class Job:
                 # span rather than just the in-chunk suffix
                 mm_span_prefix = 0
                 # The mask covers only the prompt; generated tokens are never multimodal
-                if self.embeddings and prefill_start <= len(seq.multimodal_mask):
+                if self.embeddings and seq.multimodal_mask is not None and prefill_start <= len(seq.multimodal_mask):
                     pp = prefill_start
                     while pp > 0 and seq.multimodal_mask[pp - 1]:
                         mm_span_prefix += 1

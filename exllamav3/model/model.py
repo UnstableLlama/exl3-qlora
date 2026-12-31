@@ -8,6 +8,7 @@ from ..util import parse_int_list
 from ..util.memory import free_mem
 from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
+from .moe_cpu_affinity import sync_host_torch_threads
 from ..util.tensor import g_tensor_cache
 from ..cache.recurrent_util import advance_recurrent_states
 
@@ -162,6 +163,10 @@ class Model(Model_TPMixin, Model_LSMixin):
                 assert len(inner) == m.layer_idx, "Inner layers are not in order"
                 assert not epilog, "Inner layers are not consecutive"
                 inner.append(m)
+
+        bad = [idx for idx in layer_map if not 0 <= idx < len(inner)]
+        if bad:
+            raise ValueError(f"layer_map refers to layers {bad}, model has layers 0..{len(inner) - 1}")
 
         # Compile relayered list
         relayered = []
@@ -404,13 +409,14 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        sync_host_torch_threads()
         if not self.default_use_lora and "use_lora" not in params:
             params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
-            y = self.prefill_tp(x, params, self.last_kv_module_idx, self.modules)
+            y = self.prefill_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
             return y
         else:
@@ -481,13 +487,14 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        sync_host_torch_threads()
         if not self.default_use_lora and "use_lora" not in params:
             params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
-            y = self.forward_tp(x, params, self.last_kv_module_idx, self.modules)
+            y = self.forward_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
             return y
         else:
@@ -791,8 +798,6 @@ class Model(Model_TPMixin, Model_LSMixin):
                 else:
                     if not self.caps.get("supports_tp"):
                         raise NotImplementedError(f"Tensor-parallel is not currently implemented for {self.config.architecture}")
-                    if self.layer_map():
-                        raise NotImplementedError(f"Tensor-parallel is not currently implemented for relayered models.")
                     # CPU expert offload hooks into a module's load onto a CUDA device. The TP loader
                     # stages modules on the CPU and the workers rebuild them from the export, so a
                     # requested offload would be dropped without notice and every expert would land

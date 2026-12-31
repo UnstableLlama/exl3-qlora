@@ -20,7 +20,8 @@
 
 #define NUM_THREADS 128
 
-// Q = 0 keeps the runtime layout; Q = 3/5/7 specializes fractional planar group 2.
+// Q = 0 keeps the runtime layout; odd Q = 3/5/7 specializes fractional planar group 2,
+// and even Q = 2*bits (2..16) specializes integer planar group 2.
 template <int Q = 0>
 __global__ __launch_bounds__(NUM_THREADS)
 void moe_unswizzle_kernel
@@ -54,51 +55,76 @@ void moe_unswizzle_kernel
         return;
     }
     const size_t sub_b = (size_t) group * tile_b;
-    for (int s = 0; s < 8 / group; ++s)
+    if constexpr (Q > 0 && (Q % 2 == 0))
     {
-        const size_t sub_src = base + ((size_t) (r * (8 / group) + s) * tiles_k + kt) * sub_b;
-        uint4* sd = d + (size_t) s * (sub_b / 16);
-        if (!planar)
+        constexpr int bits = Q / 2;
+        constexpr int wd = 8 * bits;
+        constexpr int n_dw = 2 * wd;
+        static_assert(n_dw <= NUM_THREADS);
+        const int i = threadIdx.x;
+        if (i < n_dw)
         {
-            const uint4* ss = reinterpret_cast<const uint4*>(src + sub_src);
-            for (int i = threadIdx.x; i < (int) (sub_b / 16); i += NUM_THREADS)
-                sd[i] = ss[i];
-            continue;
+            const int w = i >= wd ? i - wd : i;
+            const int src_idx = (i - w) + 8 * (w % bits) + w / bits;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s)
+            {
+                const size_t sub_src = base + ((size_t) (r * 4 + s) * tiles_k + kt) * sub_b;
+                const uint32_t* ss = reinterpret_cast<const uint32_t*>(src + sub_src);
+                uint32_t* dd = reinterpret_cast<uint32_t*>(d + (size_t) s * (sub_b / 16));
+                dd[i] = ss[src_idx];
+            }
         }
-        if (tile_b % 32)
+        return;
+    }
+    else
+    {
+        for (int s = 0; s < 8 / group; ++s)
         {
-            // Fractional planar inverse on dwords: native dword w holds halfwords 2w (low) and 2w + 1 (high),
-            // and native halfword h sits at packed halfword 8 * ((h ^ 1) % Q) + (h ^ 1) / Q, so the low half
-            // comes from chronological halfword 2w + 1 and the high half from 2w. Each source halfword is read
-            // as the dword containing it and the two are merged with one byte permute: dword traffic only
-            const int q = Q ? Q : tile_b / 16;
-            const int wd = tile_b / 4;                  // dwords per tile (4 * q)
+            const size_t sub_src = base + ((size_t) (r * (8 / group) + s) * tiles_k + kt) * sub_b;
+            uint4* sd = d + (size_t) s * (sub_b / 16);
+            if (!planar)
+            {
+                const uint4* ss = reinterpret_cast<const uint4*>(src + sub_src);
+                for (int i = threadIdx.x; i < (int) (sub_b / 16); i += NUM_THREADS)
+                    sd[i] = ss[i];
+                continue;
+            }
+            if (tile_b % 32)
+            {
+                // Fractional planar inverse on dwords: native dword w holds halfwords 2w (low) and 2w + 1 (high),
+                // and native halfword h sits at packed halfword 8 * ((h ^ 1) % Q) + (h ^ 1) / Q, so the low half
+                // comes from chronological halfword 2w + 1 and the high half from 2w. Each source halfword is read
+                // as the dword containing it and the two are merged with one byte permute: dword traffic only
+                const int q = Q ? Q : tile_b / 16;
+                const int wd = tile_b / 4;                  // dwords per tile (4 * q)
+                const uint32_t* ss = reinterpret_cast<const uint32_t*>(src + sub_src);
+                uint32_t* dd = reinterpret_cast<uint32_t*>(sd);
+                for (int i = threadIdx.x; i < (int) (sub_b / 4); i += NUM_THREADS)
+                {
+                    const int w = i % wd;
+                    const int tile0 = i - w;
+                    const int hl = 2 * w + 1, hh = 2 * w;
+                    const int pl = 8 * (hl % q) + hl / q;   // packed halfword holding the low half
+                    const int ph = 8 * (hh % q) + hh / q;   // ... and the high half
+                    const uint32_t a = ss[tile0 + (pl >> 1)];
+                    const uint32_t b = ss[tile0 + (ph >> 1)];
+                    const int sel = ((pl & 1) ? 0x0032 : 0x0010) | ((ph & 1) ? 0x7600 : 0x5400);
+                    dd[i] = __byte_perm(a, b, sel);
+                }
+                continue;
+            }
+            // Planar inverse: native dword w of a tile is stored at 8 * (w % bits) + w / bits
+            // (integer rates only, tile_b = 32 * bits; per-dword traffic inside one tile)
+            const int bits = tile_b / 32;
+            const int wd = tile_b / 4;                      // dwords per tile
             const uint32_t* ss = reinterpret_cast<const uint32_t*>(src + sub_src);
             uint32_t* dd = reinterpret_cast<uint32_t*>(sd);
             for (int i = threadIdx.x; i < (int) (sub_b / 4); i += NUM_THREADS)
             {
                 const int w = i % wd;
-                const int tile0 = i - w;
-                const int hl = 2 * w + 1, hh = 2 * w;
-                const int pl = 8 * (hl % q) + hl / q;   // packed halfword holding the low half
-                const int ph = 8 * (hh % q) + hh / q;   // ... and the high half
-                const uint32_t a = ss[tile0 + (pl >> 1)];
-                const uint32_t b = ss[tile0 + (ph >> 1)];
-                const int sel = ((pl & 1) ? 0x0032 : 0x0010) | ((ph & 1) ? 0x7600 : 0x5400);
-                dd[i] = __byte_perm(a, b, sel);
+                dd[i] = ss[(i - w) + 8 * (w % bits) + w / bits];
             }
-            continue;
-        }
-        // Planar inverse: native dword w of a tile is stored at 8 * (w % bits) + w / bits
-        // (integer rates only, tile_b = 32 * bits; per-dword traffic inside one tile)
-        const int bits = tile_b / 32;
-        const int wd = tile_b / 4;                      // dwords per tile
-        const uint32_t* ss = reinterpret_cast<const uint32_t*>(src + sub_src);
-        uint32_t* dd = reinterpret_cast<uint32_t*>(sd);
-        for (int i = threadIdx.x; i < (int) (sub_b / 4); i += NUM_THREADS)
-        {
-            const int w = i % wd;
-            dd[i] = ss[(i - w) + 8 * (w % bits) + w / bits];
         }
     }
 }
@@ -147,6 +173,20 @@ void moe_unswizzle_trellis
         if      (bk.bits == 1) kernel = moe_unswizzle_kernel<3>;
         else if (bk.bits == 2) kernel = moe_unswizzle_kernel<5>;
         else if (bk.bits == 3) kernel = moe_unswizzle_kernel<7>;
+    }
+    else if (planar && !bk.half && group == 2)
+    {
+        switch (bk.bits)
+        {
+            case 1: kernel = moe_unswizzle_kernel<2>;  break;
+            case 2: kernel = moe_unswizzle_kernel<4>;  break;
+            case 3: kernel = moe_unswizzle_kernel<6>;  break;
+            case 4: kernel = moe_unswizzle_kernel<8>;  break;
+            case 5: kernel = moe_unswizzle_kernel<10>; break;
+            case 6: kernel = moe_unswizzle_kernel<12>; break;
+            case 7: kernel = moe_unswizzle_kernel<14>; break;
+            case 8: kernel = moe_unswizzle_kernel<16>; break;
+        }
     }
     kernel<<<grid, NUM_THREADS, 0, stream>>>(
         (const uint8_t*) src.data_ptr(), (uint8_t*) dst.data_ptr(),

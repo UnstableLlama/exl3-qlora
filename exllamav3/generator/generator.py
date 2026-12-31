@@ -19,6 +19,7 @@ from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
 from ..model.moe_cpu_host import set_moe_cpu_hot
+from ..model.moe_cpu_affinity import sync_host_torch_threads
 from ..modules.block_sparse_mlp_cpu import promote_tick
 from .job import Job
 from .pagetable import prev_ids
@@ -768,6 +769,7 @@ class Generator:
             int: (List of) unique serial number(s) for job(s)
         """
 
+        sync_host_torch_threads()
         if isinstance(job, list):
             serials = []
             for j in job:
@@ -886,6 +888,7 @@ class Generator:
             }
         """
 
+        sync_host_torch_threads()
         assert self.cache.initialized, \
             "Cache tensors were never allocated. Construct the Cache BEFORE calling model.load()"
         owner_serial = getattr(self.cache, "owner_serial", None)
@@ -1487,6 +1490,14 @@ class Generator:
                     kv_positions = kv_seqlens + torch.tensor(offsets, dtype = kv_seqlens.dtype)
             target_states = [job.recurrent_state.target for job in self.active_jobs if job.is_prefill_done()] \
                 if self.target_recurrent else None
+            step_seqlens = None
+        else:
+            # Pre-stage one pinned row per draft step so the host never mutates cache_seqlens in place
+            # while an async HtoD copy from the previous step is still in flight
+            n_steps = 1 if block else window
+            step_seqlens = self._staging("draft_step_seqlens", n_steps, batch_size)
+            for i in range(n_steps):
+                torch.add(cache_seqlens, i, out = step_seqlens[i])
         for idx in range(1 if block else window):
             params = {
                 "target_hidden": temp_hidden,
@@ -1494,7 +1505,7 @@ class Generator:
                 "attn_mode": "flash_attn",
                 "block_table": block_index,
                 "cache": self.cache if target_kv else self.draft_cache,
-                "cache_seqlens": kv_seqlens if target_kv else cache_seqlens,
+                "cache_seqlens": kv_seqlens if target_kv else step_seqlens[idx],
                 "draft_step": idx,   # heads specialized per depth pick their head from this
                 "sparse_head": self._sparse_flag,
             }
@@ -1519,7 +1530,6 @@ class Generator:
             # Without a row from the sparse head, the next step looks the token up in the embedding table,
             # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
             batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
-            cache_seqlens += 1
             # Drafters that re-project their state for the next step hand it back through params
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             draft_conf = params.get("draft_conf")
@@ -2353,14 +2363,44 @@ class Generator:
                     continue
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
-                staged = []
-                for i in range(W):
-                    sampled = job.receive_logits(job_logits[:, i:i + 1, :])
-                    is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
-                    if is_cuda:
-                        pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
-                        sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
-                    staged.append((sampled, False))
+                if (
+                    W > 1
+                    and getattr(job.sampler, "is_greedy", False)
+                    and job.new_tokens >= 1
+                    and job.device_logit_mask is None
+                    and not job.return_probs
+                    and job.return_top_tokens <= 0
+                ):
+                    # Pure greedy over independent draft positions: one batched argmax + one pinned
+                    # D2H copy over (1, W, V) instead of W separate launches and copies. Keep the
+                    # RNG draw count identical to the serial loop for downstream rewind equivalence.
+                    for _ in range(W):
+                        job.rng.randint(0, (1 << 32) - 1)
+                    tokens = job.sampler.forward(
+                        job_logits,
+                        None,
+                        0,
+                        self.tokenizer,
+                    )
+                    if tokens.is_cuda:
+                        dst = pinned_w[r:r + 1, :W]
+                        dst.copy_(tokens.view(1, W), non_blocking = True)
+                        tokens = dst
+                    else:
+                        tokens = tokens.view(1, W)
+                    staged = [
+                        ((tokens[:, i:i + 1], None, None, None), False)
+                        for i in range(W)
+                    ]
+                else:
+                    staged = []
+                    for i in range(W):
+                        sampled = job.receive_logits(job_logits[:, i:i + 1, :])
+                        is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
+                        if is_cuda:
+                            pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
+                            sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
+                        staged.append((sampled, False))
                 staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
@@ -2996,10 +3036,12 @@ class Generator:
             for r in results:
                 idx = order[r["serial"]]
                 if r["stage"] == "error":
-                    # A per-job failure was contained by reap_failed_job; surface the
-                    # original exception to this caller rather than returning a silently
-                    # truncated completion. Jobs from the same batch that are still in
-                    # flight are left to the generator's normal queue handling.
+                    # A per-job failure was contained by reap_failed_job; cancel any
+                    # remaining jobs from this batch before surfacing the original
+                    # exception so they do not leak into subsequent generate() calls.
+                    for job in self.active_jobs + self.pending_jobs:
+                        if job.serial_number in order:
+                            self.cancel(job)
                     raise r["error"]
                 if r["stage"] == "streaming":
                     text = r.get("text", "")
