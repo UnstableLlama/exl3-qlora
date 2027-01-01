@@ -1516,6 +1516,44 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
 
     Returns a list of dicts with python int lists: input_ids / labels.
     """
+    # Optional disk cache for tokenized SFT examples (EXL3_TOK_CACHE_DIR).
+    # Keyed by dataset file metadata, chat template, chat_jinja source, tokenizer
+    # directory, and all formatting flags so any change invalidates cleanly.
+    _tok_cache_path = None
+    _tok_cache_dir = os.environ.get("EXL3_TOK_CACHE_DIR", "").strip()
+    if _tok_cache_dir and vision is None:
+        import hashlib, pickle
+        _h = hashlib.sha256()
+        _ds_fp = dataset_name
+        _ds_exp = os.path.expanduser(str(dataset_name))
+        if os.path.isfile(_ds_exp):
+            _st = os.stat(_ds_exp)
+            _ds_fp = f"{os.path.abspath(_ds_exp)}:{_st.st_size}:{_st.st_mtime_ns}"
+        _tpl_fp = ""
+        if chat_template_file and os.path.isfile(chat_template_file):
+            _tpl_fp = hashlib.sha256(open(chat_template_file, "rb").read()).hexdigest()
+        _cj_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_jinja.py")
+        _cj_fp = hashlib.sha256(open(_cj_path, "rb").read()).hexdigest() if os.path.isfile(_cj_path) else ""
+        _key = repr((
+            "v1", _ds_fp, split, config_name, max_samples, seq_len,
+            instruction_key, context_key, response_key, clean_text,
+            min_response_words, uppercase_response, messages_key,
+            prompt_format, shuffle, shuffle_seed, _tpl_fp, template_vars,
+            last_turn_only, span_markers, val_frac,
+            getattr(getattr(tokenizer, "config", None), "directory", ""),
+            _cj_fp,
+        ))
+        _h.update(_key.encode("utf-8"))
+        os.makedirs(_tok_cache_dir, exist_ok=True)
+        _tok_cache_path = os.path.join(_tok_cache_dir, f"sft_{_h.hexdigest()[:24]}.pkl")
+        if os.path.isfile(_tok_cache_path):
+            with open(_tok_cache_path, "rb") as _cf:
+                _cached = pickle.load(_cf)
+            if int(os.environ.get("RANK", "0") or 0) == 0:
+                _n = len(_cached[0]) if val_frac else len(_cached)
+                print(f" -- tok-cache HIT: loaded {_n} tokenized rows from {_tok_cache_path}")
+            return _cached
+
     # Accept either a Hub dataset id or a local file (e.g. a styled set produced
     # by training/experiments/make_style_dataset.py).
     ds = load_dataset_split(dataset_name, split, config_name)
@@ -1697,9 +1735,23 @@ def build_sft_examples(model, tokenizer, dataset_name, max_samples, seq_len,
                   f"(image/video/audio). They render as the template's "
                   f"placeholder tokens WITHOUT pixel features -- this trainer "
                   f"is text-only, so only the text is trained.")
-    if val_examples is not None:
-        return examples, val_examples
-    return examples
+    _ret = (examples, val_examples) if val_examples is not None else examples
+    if _tok_cache_path and int(os.environ.get("RANK", "0") or 0) == 0:
+        import pickle
+        _tmp = f"{_tok_cache_path}.tmp.{os.getpid()}"
+        try:
+            with open(_tmp, "wb") as _cf:
+                pickle.dump(_ret, _cf, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(_tmp, _tok_cache_path)
+            print(f" -- tok-cache SAVED: {len(examples)} rows -> {_tok_cache_path}")
+        except Exception as _e:
+            print(f" -- tok-cache save skipped: {_e}")
+            try:
+                if os.path.exists(_tmp):
+                    os.unlink(_tmp)
+            except OSError:
+                pass
+    return _ret
 
 
 def build_lm_examples(tokenizer, dataset_name, split, seq_len,
