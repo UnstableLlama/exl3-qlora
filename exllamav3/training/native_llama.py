@@ -3987,15 +3987,24 @@ class NativeLlamaQLoRA(nn.Module):
             with save_ctx:
                 for _s in range(0, len(plan), _seg):
                     _chunk = plan[_s:_s + _seg]
-                    def _run_seg(_h, _chunk=_chunk):
-                        _recomp = torch.is_grad_enabled()
-                        _inner_ctx = self._sync_offloader.hooks() if _recomp else contextlib.nullcontext()
-                        with _inner_ctx:
+                    _seen = [False]
+                    def _run_seg(_h, _chunk=_chunk, _seen=_seen):
+                        _recomp = _seen[0]
+                        _seen[0] = True
+                        if not _recomp:
+                            with torch.no_grad():
+                                for _bi, _inst in _chunk:
+                                    _meta = self._block_meta[_bi]
+                                    _entry = self.blocks[_bi]
+                                    _dev = self._block_devices[_bi]
+                                    _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, False, _inst)
+                            return _h
+                        with self._sync_offloader.hooks():
                             for _bi, _inst in _chunk:
                                 _meta = self._block_meta[_bi]
                                 _entry = self.blocks[_bi]
                                 _dev = self._block_devices[_bi]
-                                _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, _recomp, _inst)
+                                _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, True, _inst)
                         return _h
                     hidden = torch.utils.checkpoint.checkpoint(_run_seg, hidden, use_reentrant=False)
         else:
