@@ -227,10 +227,9 @@ class _WideWriteFn(torch.autograd.Function):
         ctx.out_dtype = out.dtype
         H = x.shape[2]
         y = torch.empty_like(x)
-        out_f = out.to(x.dtype)
         for s in range(H):
             torch.mul(x[:, :, s], gamma[s], out=y[:, :, s])
-            y[:, :, s].add_(out_f, alpha=float(w[s]))
+            y[:, :, s].add_(out, alpha=float(w[s]))
         return y
 
     @staticmethod

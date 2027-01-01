@@ -191,31 +191,26 @@ class _GradCaptureFn(torch.autograd.Function):
 
 class _GradInjectFn(torch.autograd.Function):
     """Detach the recomputed output storage immediately before backward begins
-    (returning a 1-element scalar) and unpack ``grad_out`` from ``offloader``
-    only once backward starts, so ``out`` and ``grad_out`` never coexist."""
+    (returning a 1-element scalar) and inject ``grad_out`` directly without
+    duplicating its GPU storage."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, offloader, go_box: list):
-        ctx.offloader = offloader
+    def forward(ctx, x: torch.Tensor, go_box: list):
         ctx.go_box = go_box
         return torch.zeros(1, device=x.device, dtype=x.dtype)
 
     @staticmethod
     def backward(ctx, _grad_dummy: torch.Tensor):
-        offloader = ctx.offloader
-        go_packed = ctx.go_box.pop()
-        ctx.offloader = None
+        g = ctx.go_box.pop()
         ctx.go_box = None
-        g = offloader._unpack(go_packed)
-        del go_packed
-        return g, None, None
+        return g, None
 
 
 class _OffloadedCheckpointFn(torch.autograd.Function):
     """Gradient checkpoint that explicitly packs its input(s) through
-    ``offloader`` (CPU RAM / disk spill) during forward and parks ``grad_out``
-    through ``offloader`` during backward recomputation, keeping at most 2
-    stream-stack tensors on GPU regardless of segment depth."""
+    ``offloader`` (CPU RAM / disk spill) during forward and frees recomputed
+    outputs before backward begins, keeping stream-stack GPU residency bounded
+    regardless of segment depth."""
 
     @staticmethod
     def forward(ctx, offloader, fn, x: torch.Tensor,
@@ -256,7 +251,7 @@ class _OffloadedCheckpointFn(torch.autograd.Function):
         ctx.offloader = ctx.fn = ctx.x_packed = ctx.aux_packed = None
         ctx.cuda_rng = ctx.cpu_rng = None
 
-        go_box = [offloader._pack(grad_out.detach())]
+        go_box = [grad_out]
         del grad_out
 
         x = offloader._unpack(x_packed)
@@ -297,7 +292,7 @@ class _OffloadedCheckpointFn(torch.autograd.Function):
                 else:
                     out_box = [fn(x_box.pop())]
                 if out_box[0].requires_grad:
-                    scalar = _GradInjectFn.apply(out_box.pop(), offloader, go_box)
+                    scalar = _GradInjectFn.apply(out_box.pop(), go_box)
                 else:
                     out_box.clear()
                     go_box.clear()
