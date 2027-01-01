@@ -171,6 +171,151 @@ def _flash_attn_func():
     return _FLASH_FN
 
 
+class _GradCaptureFn(torch.autograd.Function):
+    """Identity on ``x`` whose output requires_grad (via tiny ``_leaf``) without
+    registering ``x`` as an AccumulateGrad leaf, so ``x``'s GPU storage is freed
+    as soon as downstream forward ops finish reading it, while backward captures
+    ``dx`` into ``holder[0]``."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, _leaf: torch.Tensor, holder: list):
+        ctx.holder = holder
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        ctx.holder[0] = grad_out
+        ctx.holder = None
+        return None, None, None
+
+
+class _GradInjectFn(torch.autograd.Function):
+    """Detach the recomputed output storage immediately before backward begins
+    (returning a 1-element scalar) and unpack ``grad_out`` from ``offloader``
+    only once backward starts, so ``out`` and ``grad_out`` never coexist."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, offloader, go_box: list):
+        ctx.offloader = offloader
+        ctx.go_box = go_box
+        return torch.zeros(1, device=x.device, dtype=x.dtype)
+
+    @staticmethod
+    def backward(ctx, _grad_dummy: torch.Tensor):
+        offloader = ctx.offloader
+        go_packed = ctx.go_box.pop()
+        ctx.offloader = None
+        ctx.go_box = None
+        g = offloader._unpack(go_packed)
+        del go_packed
+        return g, None, None
+
+
+class _OffloadedCheckpointFn(torch.autograd.Function):
+    """Gradient checkpoint that explicitly packs its input(s) through
+    ``offloader`` (CPU RAM / disk spill) during forward and parks ``grad_out``
+    through ``offloader`` during backward recomputation, keeping at most 2
+    stream-stack tensors on GPU regardless of segment depth."""
+
+    @staticmethod
+    def forward(ctx, offloader, fn, x: torch.Tensor,
+                aux: Optional[torch.Tensor], _dummy: torch.Tensor):
+        ctx.offloader = offloader
+        ctx.fn = fn
+        ctx.x_req_grad = bool(x.requires_grad)
+        ctx.x_packed = offloader._pack(x.detach())
+        ctx.has_aux = aux is not None
+        if aux is not None:
+            ctx.aux_req_grad = bool(aux.requires_grad)
+            ctx.aux_packed = offloader._pack(aux.detach())
+        else:
+            ctx.aux_req_grad = False
+            ctx.aux_packed = None
+        ctx.has_cuda = x.is_cuda
+        if ctx.has_cuda:
+            ctx.dev = x.device
+            ctx.cuda_rng = torch.cuda.get_rng_state(x.device)
+        ctx.cpu_rng = torch.get_rng_state()
+        with torch.no_grad():
+            out = fn(x, aux) if aux is not None else fn(x)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        offloader = ctx.offloader
+        fn = ctx.fn
+        x_packed = ctx.x_packed
+        x_req_grad = ctx.x_req_grad
+        has_aux = ctx.has_aux
+        aux_packed = ctx.aux_packed
+        aux_req_grad = ctx.aux_req_grad
+        has_cuda = ctx.has_cuda
+        dev = getattr(ctx, "dev", None)
+        cuda_rng = getattr(ctx, "cuda_rng", None)
+        cpu_rng = ctx.cpu_rng
+        ctx.offloader = ctx.fn = ctx.x_packed = ctx.aux_packed = None
+        ctx.cuda_rng = ctx.cpu_rng = None
+
+        go_box = [offloader._pack(grad_out.detach())]
+        del grad_out
+
+        x = offloader._unpack(x_packed)
+        del x_packed
+        x_holder = [None]
+        if x_req_grad:
+            _leaf_x = torch.zeros(1, device=x.device, requires_grad=True)
+            x_box = [_GradCaptureFn.apply(x, _leaf_x, x_holder)]
+            del x, _leaf_x
+        else:
+            x_box = [x]
+            del x
+
+        aux_holder = [None]
+        aux_box = None
+        if has_aux:
+            aux = offloader._unpack(aux_packed)
+            del aux_packed
+            if aux_req_grad:
+                _leaf_a = torch.zeros(1, device=aux.device, requires_grad=True)
+                aux_box = [_GradCaptureFn.apply(aux, _leaf_a, aux_holder)]
+                del aux, _leaf_a
+            else:
+                aux_box = [aux]
+                del aux
+
+        saved_cpu = torch.get_rng_state()
+        saved_cuda = torch.cuda.get_rng_state(dev) if has_cuda else None
+        try:
+            torch.set_rng_state(cpu_rng)
+            if has_cuda:
+                torch.cuda.set_rng_state(cuda_rng, dev)
+            with torch.enable_grad():
+                if has_aux:
+                    out_box = [fn(x_box.pop(), aux_box.pop())]
+                else:
+                    out_box = [fn(x_box.pop())]
+                if out_box[0].requires_grad:
+                    scalar = _GradInjectFn.apply(out_box.pop(), offloader, go_box)
+                else:
+                    out_box.clear()
+                    go_box.clear()
+                    scalar = None
+        finally:
+            torch.set_rng_state(saved_cpu)
+            if has_cuda:
+                torch.cuda.set_rng_state(saved_cuda, dev)
+
+        if scalar is not None:
+            scalar.backward()
+            del scalar
+
+        dx = x_holder[0]
+        x_holder[0] = None
+        daux = aux_holder[0] if has_aux else None
+        aux_holder[0] = None
+        return None, None, dx, daux, None
+
+
 # Liger Triton kernels (optional). Fused RMSNorm (in-place backward -> less activation
 # memory) and SiLU*mul (fewer intermediates). Imported lazily/cached (Triton CUDA
 # kernels; must not import at module load on a CPU box). Returns
@@ -2271,12 +2416,16 @@ class NativeLlamaQLoRA(nn.Module):
             and hidden.dim() >= 2
             and hidden.shape[1] >= _split_thr
         ):
-            def _mlp_inner(_h, _alt):
+            def _mlp_inner(_h, _alt=None):
                 _n2, _p2 = self._site_in(_h, entry, "mlp")
                 _res = _alt if _alt is not None else (_h if _h.dim() == 3 else None)
                 _mo = self._mlp_out(meta, entry, _n2, residual=_res, input_ids=input_ids)
                 del _n2, _res, _alt
                 return self._site_out(_h, _mo, entry, "mlp", _p2)
+            _sync = getattr(self, "_sync_offloader", None)
+            if _sync is not None and self.offload_activations and self.offload_mode == "sync":
+                _dummy = torch.zeros(1, device=hidden.device, requires_grad=True)
+                return _OffloadedCheckpointFn.apply(_sync, _mlp_inner, hidden, alt, _dummy)
             if alt is not None:
                 return torch.utils.checkpoint.checkpoint(
                     _mlp_inner, hidden, alt, use_reentrant=False,
@@ -2936,6 +3085,7 @@ class NativeLlamaQLoRA(nn.Module):
             # with zero change to reduction order (bit-identical).
             _moe_ckpt_nt = int(os.environ.get("EXL3_MOE_CKPT_TOKENS", "16384"))
             _moe_grp = int(os.environ.get("EXL3_MOE_CKPT_GROUP", "16"))
+            _exp_chunk = int(os.environ.get("EXL3_EXPERT_CHUNK_TOKENS", "16384"))
             if torch.is_grad_enabled() and _moe_ckpt_nt > 0 and nt > _moe_ckpt_nt:
                 _offsets = [0]
                 for _c in counts:
@@ -2953,11 +3103,29 @@ class NativeLlamaQLoRA(nn.Module):
                                 continue
                             _toks = tok_sorted[_es:_ee]
                             _w = _gw[_es - _s0:_ee - _s0].unsqueeze(1)
-                            _xe = _ye.index_select(0, _toks)
-                            _h = gated(entry.expert_gates[_e](_xe) if expert_gated else None,
-                                       entry.expert_ups[_e](_xe))
-                            _de = entry.expert_downs[_e](_h)
-                            _parts.append(_de.to(acc) * _w)
+                            if _exp_chunk > 0 and (_ee - _es) > _exp_chunk:
+                                _g_in = torch.is_grad_enabled()
+                                for _ts, _ws in zip(
+                                    torch.split(_toks, _exp_chunk, dim=0),
+                                    torch.split(_w, _exp_chunk, dim=0),
+                                ):
+                                    def _run_sub(_ye_s, _ws_s, _e=_e, _ts=_ts):
+                                        _xe = _ye_s.index_select(0, _ts)
+                                        _h = gated(entry.expert_gates[_e](_xe) if expert_gated else None,
+                                                   entry.expert_ups[_e](_xe))
+                                        _de = entry.expert_downs[_e](_h)
+                                        return _de.to(acc) * _ws_s
+                                    if _g_in:
+                                        _parts.append(torch.utils.checkpoint.checkpoint(
+                                            _run_sub, _ye, _ws, use_reentrant=False))
+                                    else:
+                                        _parts.append(_run_sub(_ye, _ws))
+                            else:
+                                _xe = _ye.index_select(0, _toks)
+                                _h = gated(entry.expert_gates[_e](_xe) if expert_gated else None,
+                                           entry.expert_ups[_e](_xe))
+                                _de = entry.expert_downs[_e](_h)
+                                _parts.append(_de.to(acc) * _w)
                         return torch.cat(_parts, dim=0)
                     _g_de = torch.utils.checkpoint.checkpoint(
                         _run_grp, ye, w_sorted[_s0:_s1], use_reentrant=False)
@@ -2968,13 +3136,24 @@ class NativeLlamaQLoRA(nn.Module):
                     end = start + counts[e]
                     if end == start:
                         continue                                    # no tokens routed here
-                    toks = tok_sorted[start:end]
-                    w = w_sorted[start:end].unsqueeze(1)            # [c, 1] >=fp32
-                    xe = ye.index_select(0, toks)                   # [c, d]
-                    h = gated(entry.expert_gates[e](xe) if expert_gated else None,
-                              entry.expert_ups[e](xe))
-                    de = entry.expert_downs[e](h)                   # [c, d] compute dtype
-                    out.index_add_(0, toks, de.to(acc) * w)
+                    if _exp_chunk > 0 and (end - start) > _exp_chunk:
+                        for c0 in range(start, end, _exp_chunk):
+                            c1 = min(c0 + _exp_chunk, end)
+                            toks = tok_sorted[c0:c1]
+                            w = w_sorted[c0:c1].unsqueeze(1)
+                            xe = ye.index_select(0, toks)
+                            h = gated(entry.expert_gates[e](xe) if expert_gated else None,
+                                      entry.expert_ups[e](xe))
+                            de = entry.expert_downs[e](h)
+                            out.index_add_(0, toks, de.to(acc) * w)
+                    else:
+                        toks = tok_sorted[start:end]
+                        w = w_sorted[start:end].unsqueeze(1)            # [c, 1] >=fp32
+                        xe = ye.index_select(0, toks)                   # [c, d]
+                        h = gated(entry.expert_gates[e](xe) if expert_gated else None,
+                                  entry.expert_ups[e](xe))
+                        de = entry.expert_downs[e](h)                   # [c, d] compute dtype
+                        out.index_add_(0, toks, de.to(acc) * w)
                     start = end
 
         # Gemma4: the routed output sum is normed before the shared expert is
@@ -3709,33 +3888,29 @@ class NativeLlamaQLoRA(nn.Module):
             return fn(*args)
 
     def _ckpt_block(self, qa_tick, fn, *args):
-        """Checkpoint one decoder block. On ultra-long sequences (>=90k tokens)
-        with sync activation offload, use reentrant checkpointing so single-block
-        backward recompute can offload internal saved tensors (e.g. FLA/GDP) to
-        CPU RAM without colliding with use_reentrant=False saved_tensors_hooks."""
+        """Checkpoint one decoder block. On long sequences (>=65536 tokens)
+        with sync activation offload, use ``_OffloadedCheckpointFn`` so each
+        block's boundary ``hidden`` is explicitly offloaded to CPU RAM (and
+        ``grad_out`` is parked during recompute) instead of staying pinned on
+        GPU in ``use_reentrant=False`` closures."""
         _sync = getattr(self, "_sync_offloader", None)
-        _inner_thr = int(os.environ.get("EXL3_INNER_OFFLOAD_TOKENS", "90000"))
+        _off_thr = int(os.environ.get("EXL3_OFFLOAD_CKPT_TOKENS", "65536"))
         _h = args[2] if (len(args) >= 3 and torch.is_tensor(args[2])) else None
         if (
             _sync is not None
             and self.offload_activations
             and self.offload_mode == "sync"
-            and _inner_thr > 0
+            and _off_thr > 0
             and _h is not None
             and _h.dim() >= 2
-            and _h.shape[1] >= _inner_thr
+            and _h.shape[1] >= _off_thr
         ):
             _dummy = torch.zeros(1, device=_h.device, requires_grad=True)
             _pre, _post = args[:2], args[3:]
-            def _recomp_fn(_hidden, _d):
+            def _blk_fn(_hidden):
                 with _qa.pin_qa_tick(getattr(self, "_qa_state", None), qa_tick):
-                    if torch.is_grad_enabled():
-                        with _sync.hooks():
-                            return fn(*_pre, _hidden, *_post)
                     return fn(*_pre, _hidden, *_post)
-            return torch.utils.checkpoint.checkpoint(
-                _recomp_fn, _h, _dummy, use_reentrant=True
-            )
+            return _OffloadedCheckpointFn.apply(_sync, _blk_fn, _h, None, _dummy)
         return torch.utils.checkpoint.checkpoint(
             self._run_with_qa_tick, qa_tick, fn, *args,
             use_reentrant=False,
@@ -4114,8 +4289,6 @@ class NativeLlamaQLoRA(nn.Module):
         # (Under no_grad -- eval, or a frozen trunk feeding the MTP head --
         # there is nothing to checkpoint: skip the recompute machinery.)
         ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-        if ckpt and not hidden.requires_grad:
-            hidden = hidden.detach().requires_grad_(True)
 
         # Memory-efficient attention is used only on CUDA in fp16/bf16 (the kernels
         # need both); fp32 / CPU / gradcheck fall back to eager. The mode is chosen
@@ -4201,30 +4374,33 @@ class NativeLlamaQLoRA(nn.Module):
         if _use_two_lvl:
             _seg = max(2, int(round(len(plan) ** 0.5)))
             _dummy = torch.zeros(1, device=cur_device, requires_grad=True)
+            # Shallow copy of ctx before trunk_state is ever attached, so
+            # _run_seg's closure cannot form a C++/Python autograd reference
+            # cycle through ctx["trunk_state"].
+            _seg_ctx = dict(ctx)
             _outer_hb = [hidden]
             del hidden
-            with save_ctx:
-                for _s in range(0, len(plan), _seg):
-                    _chunk = plan[_s:_s + _seg]
-                    def _run_seg(_h, _d, _chunk=_chunk):
-                        _recomp = torch.is_grad_enabled()
-                        _inner_ctx = self._sync_offloader.hooks() if _recomp else contextlib.nullcontext()
-                        _seg_hb = [_h]
-                        del _h
-                        with _inner_ctx:
-                            for _bi, _inst in _chunk:
-                                _meta = self._block_meta[_bi]
-                                _entry = self.blocks[_bi]
-                                _dev = self._block_devices[_bi]
-                                _seg_hb.append(self._run_block(
-                                    _meta, _entry, _seg_hb.pop(), position_ids, _dev, ctx, _recomp, _inst
-                                ))
-                        return _seg_hb.pop()
-                    _outer_hb.append(torch.utils.checkpoint.checkpoint(
-                        _run_seg, _outer_hb.pop(), _dummy, use_reentrant=True
-                    ))
+            for _s in range(0, len(plan), _seg):
+                _chunk = plan[_s:_s + _seg]
+                def _run_seg(_h, _chunk=_chunk):
+                    _recomp = torch.is_grad_enabled()
+                    _seg_hb = [_h]
+                    del _h
+                    for _bi, _inst in _chunk:
+                        _meta = self._block_meta[_bi]
+                        _entry = self.blocks[_bi]
+                        _dev = self._block_devices[_bi]
+                        _seg_hb.append(self._run_block(
+                            _meta, _entry, _seg_hb.pop(), position_ids, _dev, _seg_ctx, _recomp, _inst
+                        ))
+                    return _seg_hb.pop()
+                _outer_hb.append(_OffloadedCheckpointFn.apply(
+                    self._sync_offloader, _run_seg, _outer_hb.pop(), None, _dummy
+                ))
             hidden = _outer_hb.pop()
         else:
+          if ckpt and not hidden.requires_grad:
+              hidden = hidden.detach().requires_grad_(True)
           with save_ctx:
             for ei, (bi, inst) in enumerate(plan):
                 meta, entry, dev = self._block_meta[bi], self.blocks[bi], self._block_devices[bi]
@@ -4311,7 +4487,8 @@ class NativeLlamaQLoRA(nn.Module):
         # The raw final-norm state is what the MTP head consumes (inference
         # exports exactly this module's output as target_hidden), BEFORE the
         # head pre-scale below.
-        ctx["trunk_state"] = hidden
+        if self.mtp is not None:
+            ctx["trunk_state"] = hidden
         ctx["position_ids"] = position_ids
         # Head logit pre-scale (MuseGlimmer output_multiplier), folded into the
         # head INPUT: inference computes `logits = (head(x) [+ lora]) * pre_scale`
