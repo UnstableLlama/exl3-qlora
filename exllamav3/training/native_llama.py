@@ -2264,6 +2264,26 @@ class NativeLlamaQLoRA(nn.Module):
         BEFORE the attention write."""
         if meta.get("mlp_kind") == "none":
             return hidden
+        _split_thr = int(os.environ.get("EXL3_SPLIT_MLP_CKPT_TOKENS", "130000"))
+        if (
+            torch.is_grad_enabled()
+            and _split_thr > 0
+            and hidden.dim() >= 2
+            and hidden.shape[1] >= _split_thr
+        ):
+            def _mlp_inner(_h, _alt):
+                _n2, _p2 = self._site_in(_h, entry, "mlp")
+                _res = _alt if _alt is not None else (_h if _h.dim() == 3 else None)
+                _mo = self._mlp_out(meta, entry, _n2, residual=_res, input_ids=input_ids)
+                del _n2, _res, _alt
+                return self._site_out(_h, _mo, entry, "mlp", _p2)
+            if alt is not None:
+                return torch.utils.checkpoint.checkpoint(
+                    _mlp_inner, hidden, alt, use_reentrant=False,
+                )
+            return torch.utils.checkpoint.checkpoint(
+                lambda _h: _mlp_inner(_h, None), hidden, use_reentrant=False,
+            )
         normed2, post2 = self._site_in(hidden, entry, "mlp")
         residual = alt if alt is not None else (hidden if hidden.dim() == 3 else None)
         mlp_out = self._mlp_out(meta, entry, normed2, residual=residual, input_ids=input_ids)
