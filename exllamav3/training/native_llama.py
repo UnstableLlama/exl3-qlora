@@ -3108,26 +3108,108 @@ class NativeLlamaQLoRA(nn.Module):
             # packed [q | k (P per head) | v (P per head)] for the conv, then
             # P delta-rule steps per token (training.gdn, Gated DeltaProduct).
             P = meta["num_householder"]
-            qkv = torch.cat((entry.q_proj(normed), entry.k_proj(normed),
-                             entry.v_proj(normed)), dim=-1)
-            z = entry.z_proj(normed).view(bsz, t, nv, dv)      # output gate
-            beta, g = gdp_beta_g(
-                entry.b_proj(normed), entry.a_proj(normed),
-                meta["a_log"], meta["dt_bias"], P, meta["beta_scale"],
-                meta.get("gate_lower_bound"),
-            )                                                  # [b, t*P, nv] fp32 each
-            x = gdn_causal_conv1d_silu(qkv.transpose(1, 2), meta["conv1d_weight"],
-                                       meta["conv1d_bias"]).transpose(1, 2)
-            del qkv
-            q, k, v = gdp_expand_qkv(x, nk, nv, dk, dv, P)
-            del x
-            core = self._gdn_delta_rule(q, k, v, g, beta)      # [b, t*P, nv, dv]
-            del q, k, v, g, beta
-            core = core[:, P - 1::P].contiguous()              # drop the full [b, t*P] view
-            core = gdn_gated_rmsnorm(core, entry.gdn_norm_spec, z)
-            del z
-            attn_out = entry.o_proj(core.reshape(bsz, t, v_dim))
-            del core
+            _gdp_chunk = int(os.environ.get("EXL3_GDP_CHUNK_TOKENS", "16384"))
+            _fla_fn = _fla_chunk_fn()
+            _use_gdp_chunk = (
+                _gdp_chunk > 0 and t > _gdp_chunk
+                and _fla_fn is not None and normed.is_cuda
+                and self.attn_impl != "eager"
+                and self.compute_dtype in (torch.float16, torch.bfloat16)
+            )
+            if _use_gdp_chunk:
+                # Exact recurrent chunking across the entire GDP sublayer:
+                # passes only the (K-1)-token causal conv tail (~100 KB) and
+                # [b, nv, dk, dv] FLA state (~384 KB) across chunks so full-seq
+                # qkv/x/q/k/v/core (30-120 GiB on 178k-233k traces) are never
+                # materialized, capping peak GDP VRAM at ~12-14 GiB.
+                cd = self.compute_dtype
+                cw = meta["conv1d_weight"]
+                cb = meta["conv1d_bias"]
+                conv_dim = cw.shape[0]
+                conv_pad = cw.shape[-1] - 1
+                a_log, dt_bias = meta["a_log"], meta["dt_bias"]
+                beta_scale, glb = meta["beta_scale"], meta.get("gate_lower_bound")
+                use_ckpt = torch.is_grad_enabled()
+                conv_tail = normed.new_zeros(bsz, conv_pad, conv_dim, dtype=cd)
+                rec_state = None
+                outs = []
+
+                def _gdp_step(_n, _ct, _st):
+                    _b, _tc, _ = _n.shape
+                    _qkv = torch.cat((entry.q_proj(_n), entry.k_proj(_n),
+                                      entry.v_proj(_n)), dim=-1)
+                    _z = entry.z_proj(_n).view(_b, _tc, nv, dv)
+                    _beta, _g = gdp_beta_g(
+                        entry.b_proj(_n), entry.a_proj(_n),
+                        a_log, dt_bias, P, beta_scale, glb,
+                    )
+                    if conv_pad > 0:
+                        _qkv_cat = torch.cat((_ct.to(_qkv.dtype), _qkv), dim=1)
+                        _new_ct = _qkv_cat[:, -conv_pad:, :].contiguous()
+                    else:
+                        _qkv_cat = _qkv
+                        _new_ct = _ct
+                    _y = F.conv1d(
+                        _qkv_cat.transpose(1, 2),
+                        cw.unsqueeze(1).to(_qkv.dtype),
+                        cb.to(_qkv.dtype) if cb is not None else None,
+                        padding=0, groups=conv_dim,
+                    )
+                    _x = F.silu(_y).transpose(1, 2)
+                    del _qkv, _qkv_cat, _y
+                    _q, _k, _v = gdp_expand_qkv(_x, nk, nv, dk, dv, P)
+                    del _x
+                    _core, _nst = _fla_fn(
+                        _q.to(cd), _k.to(cd), _v.to(cd),
+                        g=_g.float(), beta=_beta.to(cd),
+                        initial_state=_st, output_final_state=True,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                    del _q, _k, _v, _g, _beta
+                    _core = _core[:, P - 1::P].contiguous()
+                    _core = gdn_gated_rmsnorm(_core, entry.gdn_norm_spec, _z)
+                    del _z
+                    _ao = entry.o_proj(_core.reshape(_b, _tc, v_dim))
+                    return _ao, _new_ct, _nst
+
+                for _ch in torch.split(normed, _gdp_chunk, dim=1):
+                    if use_ckpt:
+                        if rec_state is None:
+                            def _gdp_step0(_n, _ct):
+                                return _gdp_step(_n, _ct, None)
+                            _ao, conv_tail, rec_state = torch.utils.checkpoint.checkpoint(
+                                _gdp_step0, _ch, conv_tail, use_reentrant=False,
+                            )
+                        else:
+                            _ao, conv_tail, rec_state = torch.utils.checkpoint.checkpoint(
+                                _gdp_step, _ch, conv_tail, rec_state, use_reentrant=False,
+                            )
+                    else:
+                        _ao, conv_tail, rec_state = _gdp_step(_ch, conv_tail, rec_state)
+                    outs.append(_ao)
+                attn_out = torch.cat(outs, dim=1)
+                del outs, conv_tail, rec_state
+            else:
+                qkv = torch.cat((entry.q_proj(normed), entry.k_proj(normed),
+                                 entry.v_proj(normed)), dim=-1)
+                z = entry.z_proj(normed).view(bsz, t, nv, dv)      # output gate
+                beta, g = gdp_beta_g(
+                    entry.b_proj(normed), entry.a_proj(normed),
+                    meta["a_log"], meta["dt_bias"], P, meta["beta_scale"],
+                    meta.get("gate_lower_bound"),
+                )                                                  # [b, t*P, nv] fp32 each
+                x = gdn_causal_conv1d_silu(qkv.transpose(1, 2), meta["conv1d_weight"],
+                                           meta["conv1d_bias"]).transpose(1, 2)
+                del qkv
+                q, k, v = gdp_expand_qkv(x, nk, nv, dk, dv, P)
+                del x
+                core = self._gdn_delta_rule(q, k, v, g, beta)      # [b, t*P, nv, dv]
+                del q, k, v, g, beta
+                core = core[:, P - 1::P].contiguous()              # drop the full [b, t*P] view
+                core = gdn_gated_rmsnorm(core, entry.gdn_norm_spec, z)
+                del z
+                attn_out = entry.o_proj(core.reshape(bsz, t, v_dim))
+                del core
             alt = self._alt_mlp_input(hidden, entry)           # pre-attention streams
             hidden = self._site_out(hidden, attn_out, entry, "attn", post)
             del attn_out, normed, post
