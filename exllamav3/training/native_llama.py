@@ -2670,8 +2670,7 @@ class NativeLlamaQLoRA(nn.Module):
             if _n > _mlp_chunk:
                 _grad = torch.is_grad_enabled()
                 _chunks = []
-                for _i in range(0, _n, _mlp_chunk):
-                    _xc = x.narrow(_seq_dim, _i, min(_mlp_chunk, _n - _i))
+                for _xc in torch.split(x, _mlp_chunk, dim=_seq_dim):
                     def _run_c(_xin):
                         _o = None
                         for _up, _down in zip(ups, downs):
@@ -3060,13 +3059,13 @@ class NativeLlamaQLoRA(nn.Module):
                 state = None
                 outs = []
                 use_ckpt = torch.is_grad_enabled()
-                for s in range(0, t_tot, seg_len):
-                    e = min(s + seg_len, t_tot)
-                    qs = q_c[:, s:e]
-                    ks = k_c[:, s:e]
-                    vs = v_c[:, s:e]
-                    gs = g_f[:, s:e]
-                    bs = b_c[:, s:e]
+                for qs, ks, vs, gs, bs in zip(
+                    torch.split(q_c, seg_len, dim=1),
+                    torch.split(k_c, seg_len, dim=1),
+                    torch.split(v_c, seg_len, dim=1),
+                    torch.split(g_f, seg_len, dim=1),
+                    torch.split(b_c, seg_len, dim=1),
+                ):
                     if use_ckpt:
                         if state is None:
                             def _seg0(_q, _k, _v, _g, _b):
