@@ -1914,7 +1914,7 @@ def collate(batch, pad_id):
     )
 
 
-def make_batch_index_iterator(n: int, batch_size: int, seed: int = 0):
+def make_batch_index_iterator(n: int, batch_size: int, seed: int = 0, shuffle: bool = True):
     """Infinite shuffled batch-index iterator over ``range(n)`` (R2-06/R3-01/R3-02).
 
     - Fails fast with ``ValueError`` when ``n == 0`` or ``n < batch_size``
@@ -1939,7 +1939,8 @@ def make_batch_index_iterator(n: int, batch_size: int, seed: int = 0):
         carry: list[int] = []
         while True:
             order = list(range(n))
-            rng.shuffle(order)
+            if shuffle:
+                rng.shuffle(order)
             if carry:
                 need = batch_size - len(carry)
                 carry_set = set(carry)
@@ -1957,10 +1958,10 @@ def make_batch_index_iterator(n: int, batch_size: int, seed: int = 0):
     return _gen()
 
 
-def make_batch_iterator(examples, batch_size: int, seed: int = 0):
-    """Infinite shuffled batch iterator over ``examples`` backed by
-    :func:`make_batch_index_iterator`."""
-    idx_gen = make_batch_index_iterator(len(examples), batch_size, seed=seed)
+def make_batch_iterator(examples, batch_size: int, seed: int = 0, shuffle: bool = True):
+    """Infinite batch iterator over ``examples`` backed by
+    :func:`make_batch_index_iterator` (shuffled by default; sequential when ``shuffle=False``)."""
+    idx_gen = make_batch_index_iterator(len(examples), batch_size, seed=seed, shuffle=shuffle)
 
     def _gen():
         for idxs in idx_gen:
@@ -2434,6 +2435,10 @@ def _run_main():
     ap.add_argument("--shuffle-seed", type=int, default=0,
                     help="Seed for --shuffle (also the random-subset seed when "
                          "--max-samples caps the rows). Default 0.")
+    ap.add_argument("--no-shuffle", action="store_true",
+                    help="Disable per-epoch batch shuffling in make_batch_iterator "
+                         "and train strictly in dataset row order (e.g. chronological "
+                         "or curriculum order). Rejects --shuffle.")
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--pack", action="store_true",
                     help="Sample packing: concatenate multiple training documents "
@@ -3610,7 +3615,11 @@ def _run_main():
                       f"{args.steps}; nothing to do. Raise --steps/--epochs.")
 
     # Fail fast before entering the training loop if dataset < batch.
-    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed)
+    if args.no_shuffle and args.shuffle:
+        raise SystemExit("--no-shuffle and --shuffle cannot be combined.")
+    bgen = make_batch_iterator(examples, args.batch, seed=args.shuffle_seed, shuffle=not args.no_shuffle)
+    if args.no_shuffle:
+        print(" -- batch order: sequential (--no-shuffle; strict dataset row order)")
 
     # |dB| telemetry baseline. With an SVD init the raw ‖B‖ is dominated by the
     # constant init component (a whole run moves it in the 4th decimal), so the

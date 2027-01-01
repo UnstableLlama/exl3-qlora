@@ -73,8 +73,14 @@ void* uvm_alloc(ssize_t size, int device, cudaStream_t stream) {
     // the driver evicts cold pages to host RAM. AccessedBy keeps the GPU
     // mapping alive so evicted pages are read over PCIe instead of faulting
     // pages back and forth (the thrash mode).
+#if CUDART_VERSION >= 13000
+    cudaMemLocation loc = {cudaMemLocationTypeDevice, device};
+    cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, loc);
+    cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, loc);
+#else
     cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, device);
     cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, device);
+#endif
     return ptr;
 }
 
@@ -171,6 +177,26 @@ def enable(verbose: bool = True) -> None:
     so_path = _build_allocator_so(verbose)
     allocator = torch.cuda.memory.CUDAPluggableAllocator(so_path, "uvm_alloc", "uvm_free")
     torch.cuda.memory.change_current_allocator(allocator)
+    # PyTorch's CUDAPluggableAllocator does not implement getDeviceStats(), so
+    # callers like exllamav3/model/model.py (memory_allocated) raise RuntimeError.
+    for _fn_name, _fallback in (
+        ("memory_allocated", 0),
+        ("max_memory_allocated", 0),
+        ("memory_reserved", 0),
+        ("max_memory_reserved", 0),
+        ("reset_peak_memory_stats", None),
+    ):
+        _orig = getattr(torch.cuda, _fn_name, None)
+        if _orig is None:
+            continue
+        def _wrap(*args, __orig=_orig, __fb=_fallback, **kwargs):
+            try:
+                return __orig(*args, **kwargs)
+            except RuntimeError as _e:
+                if "CUDAPluggableAllocator" in str(_e) or "getDeviceStats" in str(_e):
+                    return __fb
+                raise
+        setattr(torch.cuda, _fn_name, _wrap)
     _enabled = True
     if verbose:
         print(" -- VRAM spillover enabled: CUDA unified memory allocator "

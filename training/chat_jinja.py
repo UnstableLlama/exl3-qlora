@@ -414,7 +414,7 @@ def make_jinja_segment_builder(render, default_vars=None):
                     f"reasoning_content from history (keep reasoning only on "
                     f"the final assistant turn) or injects tools before the "
                     f"last user turn.")
-            if t.get("role") == "assistant":
+            if t.get("role") == "assistant" and float(t.get("weight", 1)) > 0:
                 # The add_generation_prompt render of the same history is
                 # exactly the header/prefill the template would put in front
                 # of a model reply -- everything up to where it and the full

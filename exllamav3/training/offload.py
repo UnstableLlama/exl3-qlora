@@ -255,3 +255,100 @@ class AsyncActivationOffload:
         if self._pass_bytes > self._working_set:
             self._working_set = self._pass_bytes
         return ctx.__exit__(*exc)
+
+
+# --- Sync unpinned CPU + automatic disk-spill activation offload ------------
+
+def _mem_available_bytes() -> int:
+    """Read Linux /proc/meminfo MemAvailable in bytes (fallback: huge)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 1 << 60
+
+
+class _SpilledTensor:
+    """Owns one raw-byte spilled activation file and unlinks it on release."""
+    __slots__ = ("path", "shape", "dtype", "device", "nbytes")
+
+    def __init__(self, path: str, shape: tuple, dtype: torch.dtype, device: torch.device, nbytes: int):
+        self.path = path
+        self.shape = shape
+        self.dtype = dtype
+        self.device = device
+        self.nbytes = nbytes
+
+    def load(self) -> torch.Tensor:
+        raw = torch.from_file(self.path, shared=False, size=self.nbytes, dtype=torch.uint8)
+        t = raw.view(self.dtype).reshape(self.shape).to(self.device, non_blocking=False)
+        del raw
+        return t
+
+    def __del__(self):
+        try:
+            if os.path.exists(self.path):
+                os.unlink(self.path)
+        except Exception:
+            pass
+
+
+class SyncDiskSpillOffload:
+    """Re-entrant unpinned CPU activation offload with automatic disk spillover.
+
+    Avoids PyTorch CachingHostAllocator power-of-2 pinned RAM bloat on
+    variable-length long sequences (e.g. 100k-233k unpacked traces) and spills
+    large saved tensors to ``spill_dir`` whenever host MemAvailable drops below
+    ``ram_min_bytes`` so the Linux OOM killer never SIGKILLs the trainer.
+    Value-exact (bit-identical fp32/bf16).
+    """
+
+    def __init__(self, min_bytes: int = 1 << 20,
+                 spill_dir: Optional[str] = None,
+                 ram_min_bytes: Optional[int] = None,
+                 spill_min_tensor_bytes: int = 64 << 20):
+        self.min_bytes = int(min_bytes)
+        if spill_dir is None:
+            spill_dir = os.environ.get("EXL3_OFFLOAD_SPILL_DIR", "")
+        self.spill_dir = spill_dir or None
+        if self.spill_dir:
+            os.makedirs(self.spill_dir, exist_ok=True)
+        if ram_min_bytes is None:
+            gib = float(os.environ.get("EXL3_OFFLOAD_RAM_MIN_GIB", "40"))
+            ram_min_bytes = int(gib * (1 << 30))
+        self.ram_min_bytes = int(ram_min_bytes)
+        self.spill_min_tensor_bytes = int(spill_min_tensor_bytes)
+        self._counter = 0
+        self.spilled_count = 0
+
+    def _pack(self, t: torch.Tensor):
+        nbytes = t.numel() * t.element_size()
+        if (not t.is_cuda) or nbytes < self.min_bytes:
+            return ("keep", t)
+        cpu = t.detach().to("cpu", non_blocking=False).contiguous()
+        if (self.spill_dir is not None
+                and nbytes >= self.spill_min_tensor_bytes
+                and _mem_available_bytes() < self.ram_min_bytes):
+            self._counter += 1
+            path = os.path.join(self.spill_dir, f"act_{os.getpid()}_{self._counter}.bin")
+            with open(path, "wb") as f:
+                f.write(memoryview(cpu.view(torch.uint8).numpy()))
+            self.spilled_count += 1
+            handle = _SpilledTensor(path, tuple(t.shape), t.dtype, t.device, nbytes)
+            del cpu
+            return ("disk", handle)
+        return ("cpu", cpu, t.device)
+
+    def _unpack(self, packed):
+        tag = packed[0]
+        if tag == "keep":
+            return packed[1]
+        if tag == "cpu":
+            return packed[1].to(packed[2], non_blocking=False)
+        return packed[1].load()
+
+    def hooks(self):
+        return torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)

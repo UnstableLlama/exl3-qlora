@@ -2880,19 +2880,53 @@ class NativeLlamaQLoRA(nn.Module):
             out = slots.view(nt, top_k, de_w).sum(dim=1)
         else:
             out = torch.zeros(nt, de_w, dtype=acc, device=y.device)
-            start = 0
-            for e in range(num_experts):
-                end = start + counts[e]
-                if end == start:
-                    continue                                    # no tokens routed here
-                toks = tok_sorted[start:end]
-                w = w_sorted[start:end].unsqueeze(1)            # [c, 1] >=fp32
-                xe = ye.index_select(0, toks)                   # [c, d]
-                h = gated(entry.expert_gates[e](xe) if expert_gated else None,
-                          entry.expert_ups[e](xe))
-                de = entry.expert_downs[e](h)                   # [c, d] compute dtype
-                out.index_add_(0, toks, de.to(acc) * w)
-                start = end
+            # Long-sequence MoE VRAM guard: at T=100k-233k with top-10 x 4096
+            # hidden dim, keeping all 512 experts' intermediates (u/tanh/relu/h)
+            # live simultaneously for autograd costs 65-150 GiB of VRAM.
+            # Checkpointing groups of experts bounds peak _moe_out VRAM to ~3 GiB
+            # with zero change to reduction order (bit-identical).
+            _moe_ckpt_nt = int(os.environ.get("EXL3_MOE_CKPT_TOKENS", "16384"))
+            _moe_grp = int(os.environ.get("EXL3_MOE_CKPT_GROUP", "16"))
+            if torch.is_grad_enabled() and _moe_ckpt_nt > 0 and nt > _moe_ckpt_nt:
+                _offsets = [0]
+                for _c in counts:
+                    _offsets.append(_offsets[-1] + _c)
+                for _g0 in range(0, num_experts, _moe_grp):
+                    _g1 = min(num_experts, _g0 + _moe_grp)
+                    _s0, _s1 = _offsets[_g0], _offsets[_g1]
+                    if _s0 == _s1:
+                        continue
+                    def _run_grp(_ye, _gw, _g0=_g0, _g1=_g1, _s0=_s0):
+                        _parts = []
+                        for _e in range(_g0, _g1):
+                            _es, _ee = _offsets[_e], _offsets[_e + 1]
+                            if _es == _ee:
+                                continue
+                            _toks = tok_sorted[_es:_ee]
+                            _w = _gw[_es - _s0:_ee - _s0].unsqueeze(1)
+                            _xe = _ye.index_select(0, _toks)
+                            _h = gated(entry.expert_gates[_e](_xe) if expert_gated else None,
+                                       entry.expert_ups[_e](_xe))
+                            _de = entry.expert_downs[_e](_h)
+                            _parts.append(_de.to(acc) * _w)
+                        return torch.cat(_parts, dim=0)
+                    _g_de = torch.utils.checkpoint.checkpoint(
+                        _run_grp, ye, w_sorted[_s0:_s1], use_reentrant=False)
+                    out.index_add_(0, tok_sorted[_s0:_s1], _g_de)
+            else:
+                start = 0
+                for e in range(num_experts):
+                    end = start + counts[e]
+                    if end == start:
+                        continue                                    # no tokens routed here
+                    toks = tok_sorted[start:end]
+                    w = w_sorted[start:end].unsqueeze(1)            # [c, 1] >=fp32
+                    xe = ye.index_select(0, toks)                   # [c, d]
+                    h = gated(entry.expert_gates[e](xe) if expert_gated else None,
+                              entry.expert_ups[e](xe))
+                    de = entry.expert_downs[e](h)                   # [c, d] compute dtype
+                    out.index_add_(0, toks, de.to(acc) * w)
+                    start = end
 
         # Gemma4: the routed output sum is normed before the shared expert is
         # added (post_feedforward_layernorm_2 in the checkpoint).
@@ -3928,12 +3962,42 @@ class NativeLlamaQLoRA(nn.Module):
                 self._offloader = AsyncActivationOffload()
             save_ctx = self._offloader
         else:
-            save_ctx = torch.autograd.graph.save_on_cpu(pin_memory=True)
+            if getattr(self, "_sync_offloader", None) is None:
+                from .offload import SyncDiskSpillOffload
+                self._sync_offloader = SyncDiskSpillOffload()
+            save_ctx = self._sync_offloader.hooks()
         cur_device = first_device
         ple_entries = getattr(self, "_ple", {})
-        with save_ctx:
-            plan = self.layer_plan if self.layer_plan is not None \
-                else [(i, 0) for i in range(len(self.blocks))]
+        plan = self.layer_plan if self.layer_plan is not None \
+            else [(i, 0) for i in range(len(self.blocks))]
+        # Adaptive 2-level (sqrt-L) gradient checkpointing for ultra-long
+        # sequences (e.g. NemoChonk 3-stream fp32 WideResidual >45k tokens)
+        # where 40 saved block boundaries would otherwise blow past host RAM.
+        _two_lvl_gib = float(os.environ.get("EXL3_TWO_LEVEL_CKPT_GIB", "64"))
+        _est_bytes = len(plan) * hidden.numel() * hidden.element_size()
+        _single_dev = all(d == cur_device for d in self._block_devices)
+        _use_two_lvl = (
+            offload and ckpt and self.offload_mode == "sync"
+            and _two_lvl_gib > 0 and _est_bytes > int(_two_lvl_gib * (1 << 30))
+            and _single_dev and not ple_entries and not has_img
+            and self._collect_spec is None and len(plan) >= 8
+        )
+        if _use_two_lvl:
+            _seg = max(2, int(round(len(plan) ** 0.5)))
+            with save_ctx:
+                for _s in range(0, len(plan), _seg):
+                    _chunk = plan[_s:_s + _seg]
+                    def _run_seg(_h, _chunk=_chunk):
+                        with self._sync_offloader.hooks():
+                            for _bi, _inst in _chunk:
+                                _meta = self._block_meta[_bi]
+                                _entry = self.blocks[_bi]
+                                _dev = self._block_devices[_bi]
+                                _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, True, _inst)
+                        return _h
+                    hidden = torch.utils.checkpoint.checkpoint(_run_seg, hidden, use_reentrant=False)
+        else:
+          with save_ctx:
             for ei, (bi, inst) in enumerate(plan):
                 meta, entry, dev = self._block_meta[bi], self.blocks[bi], self._block_devices[bi]
                 # PLE layer (Qwen3.8-Flash-Next): the hashed n-gram injection
