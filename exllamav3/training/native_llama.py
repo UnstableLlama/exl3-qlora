@@ -2634,6 +2634,26 @@ class NativeLlamaQLoRA(nn.Module):
     def _ungated_mlp(self, ups, downs, activation, x, act_limit=0.0):
         # Ungated FFN (NemoChonk dense FFN / shared expert): down(act(up(x))),
         # summed over intermediate-dim slices like the gated form.
+        # Long-sequence VRAM guard: chunk along tokens under checkpoint when
+        # T > EXL3_MLP_CKPT_TOKENS (default 8192) so intermediate_size=12288
+        # fp32 clamped_relu2 activations stay ~1.5 GiB instead of 16-43 GiB.
+        _mlp_chunk = int(os.environ.get("EXL3_MLP_CKPT_TOKENS", "8192"))
+        if torch.is_grad_enabled() and _mlp_chunk > 0:
+            _seq_dim = 1 if x.dim() == 3 else 0
+            _n = x.shape[_seq_dim]
+            if _n > _mlp_chunk:
+                _chunks = []
+                for _i in range(0, _n, _mlp_chunk):
+                    _xc = x.narrow(_seq_dim, _i, min(_mlp_chunk, _n - _i))
+                    def _run_c(_xin):
+                        _o = None
+                        for _up, _down in zip(ups, downs):
+                            _d = _down(self._ungated_act(activation, _up(_xin), act_limit))
+                            _o = _d if _o is None else _o + _d
+                        return _o
+                    _chunks.append(torch.utils.checkpoint.checkpoint(
+                        _run_c, _xc, use_reentrant=False))
+                return torch.cat(_chunks, dim=_seq_dim)
         out = None
         for up, down in zip(ups, downs):
             d = down(self._ungated_act(activation, up(x), act_limit))
