@@ -3984,29 +3984,21 @@ class NativeLlamaQLoRA(nn.Module):
         )
         if _use_two_lvl:
             _seg = max(2, int(round(len(plan) ** 0.5)))
+            _dummy = torch.zeros(1, device=cur_device, requires_grad=True)
             with save_ctx:
                 for _s in range(0, len(plan), _seg):
                     _chunk = plan[_s:_s + _seg]
-                    _seen = [False]
-                    def _run_seg(_h, _chunk=_chunk, _seen=_seen):
-                        _recomp = _seen[0]
-                        _seen[0] = True
-                        if not _recomp:
-                            with torch.no_grad():
-                                for _bi, _inst in _chunk:
-                                    _meta = self._block_meta[_bi]
-                                    _entry = self.blocks[_bi]
-                                    _dev = self._block_devices[_bi]
-                                    _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, False, _inst)
-                            return _h
-                        with self._sync_offloader.hooks():
+                    def _run_seg(_h, _d, _chunk=_chunk):
+                        _recomp = torch.is_grad_enabled()
+                        _inner_ctx = self._sync_offloader.hooks() if _recomp else contextlib.nullcontext()
+                        with _inner_ctx:
                             for _bi, _inst in _chunk:
                                 _meta = self._block_meta[_bi]
                                 _entry = self.blocks[_bi]
                                 _dev = self._block_devices[_bi]
-                                _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, True, _inst)
+                                _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, _recomp, _inst)
                         return _h
-                    hidden = torch.utils.checkpoint.checkpoint(_run_seg, hidden, use_reentrant=False)
+                    hidden = torch.utils.checkpoint.checkpoint(_run_seg, hidden, _dummy, use_reentrant=True)
         else:
           with save_ctx:
             for ei, (bi, inst) in enumerate(plan):
