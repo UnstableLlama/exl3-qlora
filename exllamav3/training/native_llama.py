@@ -2267,6 +2267,7 @@ class NativeLlamaQLoRA(nn.Module):
         normed2, post2 = self._site_in(hidden, entry, "mlp")
         residual = alt if alt is not None else (hidden if hidden.dim() == 3 else None)
         mlp_out = self._mlp_out(meta, entry, normed2, residual=residual, input_ids=input_ids)
+        del normed2, residual, alt
         return self._site_out(hidden, mlp_out, entry, "mlp", post2)
 
     def _block_forward(self, meta, entry, hidden, position_ids, attn_bias,
@@ -2345,7 +2346,9 @@ class NativeLlamaQLoRA(nn.Module):
                 indices,
                 float(meta["sm_scale"]),
             )                                                   # [b, t, nq, hd_v]
+            del indices
             ctx = o.reshape(bsz, t, nq * hd_v)
+            del o
         elif attn_mode == "flash":
             # FlashAttention-2 (autograd-capable upstream flash_attn): O(t) memory,
             # never materializes the [b, nq, t, t] score matrix. Takes [b, t, nh, hd]
@@ -2475,11 +2478,13 @@ class NativeLlamaQLoRA(nn.Module):
         # bf16 in a training run regardless of ctx's dtype -- no fp32 upcast of the
         # residual stream here (that is what the old `.float()` was costing).
         attn_out = entry.o_proj(ctx)
+        del q, k, v, ctx, normed, out_gate, head_gate
         alt = self._alt_mlp_input(hidden, entry)    # pre-attention (NemoChonk shortcut MoE)
         # Sandwich post-norm (Gemma): x = x + post_norm(attn_out). Plain pre-norm
         # archs have no post-norm -> straight residual add. Hyper-connection
         # block: the per-stream inject (_site_out).
         hidden = self._site_out(hidden, attn_out, entry, "attn", post)
+        del attn_out, post
 
         # --- gated MLP (SwiGLU / GeGLU) / MoE ---
         # `hidden` here is the post-attention residual stream -- exactly what
@@ -2487,6 +2492,7 @@ class NativeLlamaQLoRA(nn.Module):
         # Gemma4 MoE's alt residual channel (a [b, t, d] residual; on a Wide
         # Residual stack the shortcut MoE reads `alt` instead).
         hidden = self._mlp_half(meta, entry, hidden, alt)
+        del alt
 
         # Gemma's learned per-layer scalar on the whole residual stream (block end).
         # None for plain archs -> no-op. Compounds over layers, so omitting it on
@@ -4094,20 +4100,29 @@ class NativeLlamaQLoRA(nn.Module):
         if _use_two_lvl:
             _seg = max(2, int(round(len(plan) ** 0.5)))
             _dummy = torch.zeros(1, device=cur_device, requires_grad=True)
+            _outer_hb = [hidden]
+            del hidden
             with save_ctx:
                 for _s in range(0, len(plan), _seg):
                     _chunk = plan[_s:_s + _seg]
                     def _run_seg(_h, _d, _chunk=_chunk):
                         _recomp = torch.is_grad_enabled()
                         _inner_ctx = self._sync_offloader.hooks() if _recomp else contextlib.nullcontext()
+                        _seg_hb = [_h]
+                        del _h
                         with _inner_ctx:
                             for _bi, _inst in _chunk:
                                 _meta = self._block_meta[_bi]
                                 _entry = self.blocks[_bi]
                                 _dev = self._block_devices[_bi]
-                                _h = self._run_block(_meta, _entry, _h, position_ids, _dev, ctx, _recomp, _inst)
-                        return _h
-                    hidden = torch.utils.checkpoint.checkpoint(_run_seg, hidden, _dummy, use_reentrant=True)
+                                _seg_hb.append(self._run_block(
+                                    _meta, _entry, _seg_hb.pop(), position_ids, _dev, ctx, _recomp, _inst
+                                ))
+                        return _seg_hb.pop()
+                    _outer_hb.append(torch.utils.checkpoint.checkpoint(
+                        _run_seg, _outer_hb.pop(), _dummy, use_reentrant=True
+                    ))
+            hidden = _outer_hb.pop()
         else:
           with save_ctx:
             for ei, (bi, inst) in enumerate(plan):

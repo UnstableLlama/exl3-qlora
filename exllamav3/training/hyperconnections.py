@@ -194,21 +194,78 @@ def mhc_head(streams: torch.Tensor, spec: dict) -> torch.Tensor:
 # spec carries the module's own precomputed alpha / w / gamma.) A write-less
 # reader is the final readout and the shortcut-MoE input.
 
+class _WideReadFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, alpha: torch.Tensor):
+        # x: [b, t, H, d] fp32/fp64, alpha: [H] frozen -> [b, t, d]
+        ctx.alpha = alpha
+        H = x.shape[2]
+        y = x[:, :, 0] * alpha[0]
+        for s in range(1, H):
+            y.add_(x[:, :, s], alpha=float(alpha[s]))
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        alpha = ctx.alpha
+        H = alpha.numel()
+        dx = torch.empty(
+            (grad_y.shape[0], grad_y.shape[1], H, grad_y.shape[2]),
+            device=grad_y.device, dtype=grad_y.dtype,
+        )
+        for s in range(H):
+            torch.mul(grad_y, alpha[s], out=dx[:, :, s])
+        return dx, None
+
+
+class _WideWriteFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, out: torch.Tensor, gamma: torch.Tensor, w: torch.Tensor):
+        # x: [b, t, H, d] fp32/fp64, out: [b, t, d], gamma/w: [H] frozen -> [b, t, H, d]
+        ctx.gamma = gamma
+        ctx.w = w
+        ctx.out_dtype = out.dtype
+        H = x.shape[2]
+        y = torch.empty_like(x)
+        out_f = out.to(x.dtype)
+        for s in range(H):
+            torch.mul(x[:, :, s], gamma[s], out=y[:, :, s])
+            y[:, :, s].add_(out_f, alpha=float(w[s]))
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        gamma, w = ctx.gamma, ctx.w
+        H = grad_y.shape[2]
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.empty_like(grad_y)
+            for s in range(H):
+                torch.mul(grad_y[:, :, s], gamma[s], out=dx[:, :, s])
+        dout = None
+        if ctx.needs_input_grad[1]:
+            acc = grad_y[:, :, 0] * w[0]
+            for s in range(1, H):
+                acc.add_(grad_y[:, :, s], alpha=float(w[s]))
+            dout = acc.to(ctx.out_dtype)
+        return dx, dout, None, None
+
+
 def wide_read(streams: torch.Tensor, spec: dict) -> torch.Tensor:
     """``[b, t, H, d]`` streams -> the ``[b, t, d]`` read, fp32 (fp64 kept
     for gradcheck)."""
     x = streams if streams.dtype == torch.float64 else streams.float()
-    alpha = spec["alpha"].to(device=x.device, dtype=x.dtype).view(1, 1, -1, 1)
-    return (x * alpha).sum(dim=2)
+    alpha = spec["alpha"].to(device=x.device, dtype=x.dtype).view(-1)
+    return _WideReadFn.apply(x, alpha)
 
 
 def wide_write(streams: torch.Tensor, out: torch.Tensor, spec: dict) -> torch.Tensor:
     """The site's residual update for the sublayer output ``out`` ``[b, t,
     d]``: per-stream retention, then the gained write. Out of place."""
     x = streams if streams.dtype == torch.float64 else streams.float()
-    gamma = spec["gamma"].to(device=x.device, dtype=x.dtype).view(1, 1, -1, 1)
-    w = spec["w"].to(device=x.device, dtype=x.dtype).view(1, 1, -1, 1)
-    return x * gamma + w * out.to(x.dtype).unsqueeze(2)
+    gamma = spec["gamma"].to(device=x.device, dtype=x.dtype).view(-1)
+    w = spec["w"].to(device=x.device, dtype=x.dtype).view(-1)
+    return _WideWriteFn.apply(x, out, gamma, w)
 
 
 # --- identity HyperConnection (Hy4 Flash) ----------------------------------
