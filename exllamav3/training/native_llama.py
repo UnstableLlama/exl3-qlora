@@ -3547,24 +3547,41 @@ class NativeLlamaQLoRA(nn.Module):
 
 
     def _run_with_qa_tick(self, qa_tick, fn, *args):
+        with _qa.pin_qa_tick(getattr(self, "_qa_state", None), qa_tick):
+            return fn(*args)
+
+    def _ckpt_block(self, qa_tick, fn, *args):
+        """Checkpoint one decoder block. On ultra-long sequences (>=90k tokens)
+        with sync activation offload, use reentrant checkpointing so single-block
+        backward recompute can offload internal saved tensors (e.g. FLA/GDP) to
+        CPU RAM without colliding with use_reentrant=False saved_tensors_hooks."""
         _sync = getattr(self, "_sync_offloader", None)
-        _inner_thr = int(os.environ.get("EXL3_INNER_OFFLOAD_TOKENS", "48000"))
-        _use_inner = (
+        _inner_thr = int(os.environ.get("EXL3_INNER_OFFLOAD_TOKENS", "90000"))
+        _h = args[2] if (len(args) >= 3 and torch.is_tensor(args[2])) else None
+        if (
             _sync is not None
             and self.offload_activations
             and self.offload_mode == "sync"
-            and torch.is_grad_enabled()
             and _inner_thr > 0
-            and len(args) >= 3
-            and torch.is_tensor(args[2])
-            and args[2].dim() >= 2
-            and args[2].shape[1] >= _inner_thr
+            and _h is not None
+            and _h.dim() >= 2
+            and _h.shape[1] >= _inner_thr
+        ):
+            _dummy = torch.zeros(1, device=_h.device, requires_grad=True)
+            _pre, _post = args[:2], args[3:]
+            def _recomp_fn(_hidden, _d):
+                with _qa.pin_qa_tick(getattr(self, "_qa_state", None), qa_tick):
+                    if torch.is_grad_enabled():
+                        with _sync.hooks():
+                            return fn(*_pre, _hidden, *_post)
+                    return fn(*_pre, _hidden, *_post)
+            return torch.utils.checkpoint.checkpoint(
+                _recomp_fn, _h, _dummy, use_reentrant=True
+            )
+        return torch.utils.checkpoint.checkpoint(
+            self._run_with_qa_tick, qa_tick, fn, *args,
+            use_reentrant=False,
         )
-        with _qa.pin_qa_tick(getattr(self, "_qa_state", None), qa_tick):
-            if _use_inner:
-                with _sync.hooks():
-                    return fn(*args)
-            return fn(*args)
 
     def _run_block(self, meta, entry, hidden, position_ids, dev, ctx, ckpt, inst=0):
         """One decoder block (trunk or MTP head) on ``hidden``, dispatching on
@@ -3577,10 +3594,9 @@ class NativeLlamaQLoRA(nn.Module):
             # no flash kernel for this form), block-state residual sites.
             am = ctx.get("attention_mask")
             if ckpt:
-                return torch.utils.checkpoint.checkpoint(
-                    self._run_with_qa_tick, qa_tick, self._inkling_forward,
+                return self._ckpt_block(
+                    qa_tick, self._inkling_forward,
                     meta, entry, hidden, position_ids, am, inst,
-                    use_reentrant=False,
                 )
             return self._run_with_qa_tick(
                 qa_tick, self._inkling_forward, meta, entry, hidden, position_ids, am, inst)
@@ -3589,10 +3605,9 @@ class NativeLlamaQLoRA(nn.Module):
             # (packing is rejected up front -- the recurrence would carry
             # state across packed document boundaries).
             if ckpt:
-                return torch.utils.checkpoint.checkpoint(
-                    self._run_with_qa_tick, qa_tick, self._gdn_forward,
+                return self._ckpt_block(
+                    qa_tick, self._gdn_forward,
                     meta, entry, hidden,
-                    use_reentrant=False,
                 )
             return self._run_with_qa_tick(qa_tick, self._gdn_forward, meta, entry, hidden)
         if meta.get("kind", "attn") == "hy4_mla":
@@ -3600,10 +3615,9 @@ class NativeLlamaQLoRA(nn.Module):
             am = ctx.get("attention_mask")
             ids = ctx.get("input_ids")
             if ckpt:
-                return torch.utils.checkpoint.checkpoint(
-                    self._run_with_qa_tick, qa_tick, self._hy4_mla_forward,
+                return self._ckpt_block(
+                    qa_tick, self._hy4_mla_forward,
                     meta, entry, hidden, position_ids, am, ids,
-                    use_reentrant=False,
                 )
             return self._run_with_qa_tick(
                 qa_tick, self._hy4_mla_forward, meta, entry, hidden, position_ids, am, ids)
@@ -3613,10 +3627,9 @@ class NativeLlamaQLoRA(nn.Module):
             am = ctx.get("attention_mask")
             ids = ctx.get("input_ids")
             if ckpt:
-                return torch.utils.checkpoint.checkpoint(
-                    self._run_with_qa_tick, qa_tick, self._dsv4_forward,
+                return self._ckpt_block(
+                    qa_tick, self._dsv4_forward,
                     meta, entry, hidden, position_ids, am, ids,
-                    use_reentrant=False,
                 )
             return self._run_with_qa_tick(
                 qa_tick, self._dsv4_forward, meta, entry, hidden, position_ids, am, ids)
@@ -3624,10 +3637,9 @@ class NativeLlamaQLoRA(nn.Module):
             # ShortConv block (LFM2): causal conv, no RoPE, no
             # attention bias, no packing (rejected up front).
             if ckpt:
-                return torch.utils.checkpoint.checkpoint(
-                    self._run_with_qa_tick, qa_tick, self._shortconv_forward,
+                return self._ckpt_block(
+                    qa_tick, self._shortconv_forward,
                     meta, entry, hidden,
-                    use_reentrant=False,
                 )
             return self._run_with_qa_tick(qa_tick, self._shortconv_forward, meta, entry, hidden)
         mode = self._attn_mode_for(meta, ctx["mem_eff"])
@@ -3647,10 +3659,10 @@ class NativeLlamaQLoRA(nn.Module):
         pack_ctx = ctx["pack_ctx"]
         pack = pack_ctx if (mode in ("flash", "sdpa") and pack_ctx is not None) else None
         if ckpt:
-            return torch.utils.checkpoint.checkpoint(
-                self._run_with_qa_tick, qa_tick, self._block_forward,
+            return self._ckpt_block(
+                qa_tick, self._block_forward,
                 meta, entry, hidden, position_ids, attn_bias,
-                mode, pack, use_reentrant=False,
+                mode, pack,
             )
         return self._run_with_qa_tick(
             qa_tick, self._block_forward, meta, entry, hidden, position_ids, attn_bias, mode, pack)
