@@ -2638,10 +2638,11 @@ class NativeLlamaQLoRA(nn.Module):
         # T > EXL3_MLP_CKPT_TOKENS (default 8192) so intermediate_size=12288
         # fp32 clamped_relu2 activations stay ~1.5 GiB instead of 16-43 GiB.
         _mlp_chunk = int(os.environ.get("EXL3_MLP_CKPT_TOKENS", "8192"))
-        if torch.is_grad_enabled() and _mlp_chunk > 0:
+        if _mlp_chunk > 0:
             _seq_dim = 1 if x.dim() == 3 else 0
             _n = x.shape[_seq_dim]
             if _n > _mlp_chunk:
+                _grad = torch.is_grad_enabled()
                 _chunks = []
                 for _i in range(0, _n, _mlp_chunk):
                     _xc = x.narrow(_seq_dim, _i, min(_mlp_chunk, _n - _i))
@@ -2651,8 +2652,11 @@ class NativeLlamaQLoRA(nn.Module):
                             _d = _down(self._ungated_act(activation, _up(_xin), act_limit))
                             _o = _d if _o is None else _o + _d
                         return _o
-                    _chunks.append(torch.utils.checkpoint.checkpoint(
-                        _run_c, _xc, use_reentrant=False))
+                    if _grad:
+                        _chunks.append(torch.utils.checkpoint.checkpoint(
+                            _run_c, _xc, use_reentrant=False))
+                    else:
+                        _chunks.append(_run_c(_xc))
                 return torch.cat(_chunks, dim=_seq_dim)
         out = None
         for up, down in zip(ups, downs):
@@ -3057,13 +3061,19 @@ class NativeLlamaQLoRA(nn.Module):
             )                                                  # [b, t*P, nv] fp32 each
             x = gdn_causal_conv1d_silu(qkv.transpose(1, 2), meta["conv1d_weight"],
                                        meta["conv1d_bias"]).transpose(1, 2)
+            del qkv
             q, k, v = gdp_expand_qkv(x, nk, nv, dk, dv, P)
+            del x
             core = self._gdn_delta_rule(q, k, v, g, beta)      # [b, t*P, nv, dv]
-            core = core[:, P - 1::P]                           # the last step of each token
+            del q, k, v, g, beta
+            core = core[:, P - 1::P].contiguous()              # drop the full [b, t*P] view
             core = gdn_gated_rmsnorm(core, entry.gdn_norm_spec, z)
+            del z
             attn_out = entry.o_proj(core.reshape(bsz, t, v_dim))
+            del core
             alt = self._alt_mlp_input(hidden, entry)           # pre-attention streams
             hidden = self._site_out(hidden, attn_out, entry, "attn", post)
+            del attn_out, normed, post
             return self._mlp_half(meta, entry, hidden, alt)
         qkv = entry.qkv_proj(normed)                       # [b, t, 2*k_dim + v_dim]
         if meta.get("kda"):

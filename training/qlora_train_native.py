@@ -3803,7 +3803,7 @@ def _run_main():
     # Baseline eval at step 0 (the adapter is a no-op at init, B=0, so this is the
     # base model's held-out loss) -- a reference point for the trained numbers.
     _FAIL_CTX["phase"] = "baseline_eval"
-    if val_examples or val2_examples:
+    if (val_examples or val2_examples) and not resume_step:
         start_val = evaluate()
         start_eval2 = eval_loss(val2_examples) if val2_examples else None
         parts = []
