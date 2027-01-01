@@ -263,8 +263,9 @@ class _OffloadedCheckpointFn(torch.autograd.Function):
         del x_packed
         x_holder = [None]
         if x_req_grad:
-            _leaf_x = torch.zeros(1, device=x.device, requires_grad=True)
-            x_box = [_GradCaptureFn.apply(x, _leaf_x, x_holder)]
+            with torch.enable_grad():
+                _leaf_x = torch.zeros(1, device=x.device, requires_grad=True)
+                x_box = [_GradCaptureFn.apply(x, _leaf_x, x_holder)]
             del x, _leaf_x
         else:
             x_box = [x]
@@ -276,8 +277,9 @@ class _OffloadedCheckpointFn(torch.autograd.Function):
             aux = offloader._unpack(aux_packed)
             del aux_packed
             if aux_req_grad:
-                _leaf_a = torch.zeros(1, device=aux.device, requires_grad=True)
-                aux_box = [_GradCaptureFn.apply(aux, _leaf_a, aux_holder)]
+                with torch.enable_grad():
+                    _leaf_a = torch.zeros(1, device=aux.device, requires_grad=True)
+                    aux_box = [_GradCaptureFn.apply(aux, _leaf_a, aux_holder)]
                 del aux, _leaf_a
             else:
                 aux_box = [aux]
