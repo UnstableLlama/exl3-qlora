@@ -3547,7 +3547,23 @@ class NativeLlamaQLoRA(nn.Module):
 
 
     def _run_with_qa_tick(self, qa_tick, fn, *args):
+        _sync = getattr(self, "_sync_offloader", None)
+        _inner_thr = int(os.environ.get("EXL3_INNER_OFFLOAD_TOKENS", "48000"))
+        _use_inner = (
+            _sync is not None
+            and self.offload_activations
+            and self.offload_mode == "sync"
+            and torch.is_grad_enabled()
+            and _inner_thr > 0
+            and len(args) >= 3
+            and torch.is_tensor(args[2])
+            and args[2].dim() >= 2
+            and args[2].shape[1] >= _inner_thr
+        )
         with _qa.pin_qa_tick(getattr(self, "_qa_state", None), qa_tick):
+            if _use_inner:
+                with _sync.hooks():
+                    return fn(*args)
             return fn(*args)
 
     def _run_block(self, meta, entry, hidden, position_ids, dev, ctx, ckpt, inst=0):
